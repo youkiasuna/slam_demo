@@ -1,5 +1,8 @@
 """即時建圖節點：深度影像 + TF（map → camera_optical_frame）→ /map（nav_msgs/OccupancyGrid）。
 
+另外把每張深度影像取樣成點雲 /camera/obstacle_points（相機座標），給 Nav2 的障礙層與 collision monitor
+做即時近距離避障：即時看到的障礙物是相對於車子的，不受全域地圖漂移影響。
+
 深度來源由參數決定：模擬時可用 Gazebo 真值深度（上限基準），部署時改成單目深度模型的輸出。
 相機位姿從 TF 查，所以位姿來源就是 slam_tf_bridge 發布的 SLAM 位姿。
 """
@@ -16,7 +19,8 @@ from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
-from sensor_msgs.msg import CameraInfo, Image
+from sensor_msgs.msg import CameraInfo, Image, PointCloud2
+from sensor_msgs_py import point_cloud2
 from tf2_ros import Buffer, TransformException, TransformListener
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -44,6 +48,8 @@ class LiveMapper(Node):
         self.declare_parameter("max_range", 4.0)
         self.declare_parameter("robot_radius", 0.2)
         self.declare_parameter("publish_period", 1.0)
+        self.declare_parameter("cloud_stride", 8)
+        self.declare_parameter("cloud_max_range", 3.0)
         g = lambda name: self.get_parameter(name).value
         self.spec = GridSpec(g("resolution"), tuple(g("origin_xy")), tuple(int(v) for v in g("size_xy")))
         self.mapper = OccupancyMapper(self.spec, MapperParams(pixel_stride=g("pixel_stride"), max_range=g("max_range")))
@@ -54,6 +60,8 @@ class LiveMapper(Node):
         self.tf_listener = TransformListener(self.tf_buffer, self)
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
         self.map_pub = self.create_publisher(OccupancyGrid, "/map", latched)
+        self.cloud_pub = self.create_publisher(PointCloud2, "/camera/obstacle_points", qos_profile_sensor_data)
+        self.cloud_stride, self.cloud_max_range = g("cloud_stride"), g("cloud_max_range")
         self.create_subscription(CameraInfo, g("camera_info_topic"), self.on_info, 10)
         self.create_subscription(Image, g("depth_topic"), self.on_depth, qos_profile_sensor_data)
         self.create_timer(g("publish_period"), self.publish_map)
@@ -64,9 +72,22 @@ class LiveMapper(Node):
             self.intrinsics = (msg.k[0], msg.k[4], msg.k[2], msg.k[5])
             self.get_logger().info(f"相機內參 {self.intrinsics}")
 
+    def publish_cloud(self, depth: np.ndarray, msg: Image) -> None:
+        fx, fy, cx, cy = self.intrinsics
+        s = self.cloud_stride
+        v, u = np.mgrid[s // 2:depth.shape[0]:s, s // 2:depth.shape[1]:s]
+        z = depth[v, u]
+        ok = np.isfinite(z) & (z > 0.1) & (z < self.cloud_max_range)
+        pts = np.stack([(u[ok] - cx) / fx * z[ok], (v[ok] - cy) / fy * z[ok], z[ok]], axis=1).astype(np.float32)
+        header = msg.header
+        header.frame_id = self.camera_frame
+        self.cloud_pub.publish(point_cloud2.create_cloud_xyz32(header, pts))
+
     def on_depth(self, msg: Image) -> None:
         if self.intrinsics is None or msg.encoding != "32FC1":
             return
+        depth = np.frombuffer(msg.data, dtype=np.float32).reshape(msg.height, msg.step // 4)[:, : msg.width]
+        self.publish_cloud(depth, msg)
         stamp = Time.from_msg(msg.header.stamp)
         try:
             t_cam = self.tf_buffer.lookup_transform(self.map_frame, self.camera_frame, stamp, Duration(seconds=0.2))
@@ -74,7 +95,6 @@ class LiveMapper(Node):
         except TransformException:
             self.skipped += 1
             return
-        depth = np.frombuffer(msg.data, dtype=np.float32).reshape(msg.height, msg.step // 4)[:, : msg.width]
         self.mapper.integrate(depth, self.intrinsics, transform_to_matrix(t_cam))
         base = transform_to_matrix(t_base)
         self.mapper.mark_free_disk((base[0, 3], base[1, 3]), self.robot_radius)

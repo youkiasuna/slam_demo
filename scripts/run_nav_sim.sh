@@ -62,7 +62,7 @@ start mapper.log python nav/live_mapper.py --ros-args -p use_sim_time:=true -p d
 start pose_logger.log python tools/pose_logger.py --topic /slam/odom --type odometry \
   --out "$RUN/slam_base.tum" --stats "$RUN/pose_logger.json"
 start record.log ros2 bag record --use-sim-time -s mcap --storage-preset-profile zstd_fast -o "$RUN/bag" \
-  /clock /sim/truth_odom /slam/odom /cmd_vel /map /tf_static
+  /clock /sim/truth_odom /slam/odom /cmd_vel /cmd_vel_nav /collision_monitor_state /map /tf_static
 
 # --- 建圖圈 -----------------------------------------------------------------
 echo "建圖圈開始：$(date +%T)"
@@ -93,7 +93,8 @@ else:
 EOF
 
 # --- Nav2 導航 --------------------------------------------------------------
-start nav2.log ros2 launch "$ROOT/nav/launch/nav.launch.py" params_file:="$ROOT/nav/config/nav2_params.yaml"
+sed "s|__BT_XML__|$ROOT/nav/config/navigate_to_pose.xml|" "$ROOT/nav/config/nav2_params.yaml" > "$RUN/nav2_params.yaml"
+start nav2.log ros2 launch "$ROOT/nav/launch/nav.launch.py" params_file:="$RUN/nav2_params.yaml"
 sleep 15
 set +e
 python nav/run_goals.py --goals "$GOALS" --out "$RUN/goals_log.json" --timeout 150

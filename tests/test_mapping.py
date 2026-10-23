@@ -142,3 +142,18 @@ def test_ray_over_low_obstacle_does_not_clear_it():
         mapper.integrate(depth, INTR, t)
     cell = tuple(spec.world_to_cell(np.array([[1.01, 0.0]]))[0])
     assert mapper.grid()[cell] == OCCUPIED
+
+
+def test_inverse_affine_fit_recovers_depth():
+    import rescale_depth as rd
+    t = camera_pose()
+    depth = render_wall(t, wall_top=3.0)
+    rng = np.random.default_rng(1)
+    wall = np.stack([np.full(100, 2.0), rng.uniform(-0.8, 0.8, 100), rng.uniform(0.2, 0.9, 100)], 1)
+    floor = np.stack([rng.uniform(0.6, 1.9, 100), rng.uniform(-0.3, 0.3, 100), np.zeros(100)], 1)
+    pts = np.concatenate([wall, floor])   # 深度要有範圍，兩個參數才分得開
+    a, b = 0.02, 0.1
+    disparity = np.where(np.isfinite(depth), (1.0 / depth - b) / a, 0.0)   # 反深度 = a·視差 + b
+    fit, n = rd.frame_inverse_affine(pts, t, disparity, INTR)
+    assert n >= 15
+    assert fit[0] == pytest.approx(a, rel=0.05) and fit[1] == pytest.approx(b, abs=0.02)

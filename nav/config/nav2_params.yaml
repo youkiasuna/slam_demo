@@ -16,6 +16,7 @@ bt_navigator:
     default_server_timeout: 20
     wait_for_service_timeout: 1000
     navigators: ["navigate_to_pose"]
+    default_nav_to_pose_bt_xml: "__BT_XML__"   # run_nav_sim.sh 會換成 nav/config/navigate_to_pose.xml 的絕對路徑
     navigate_to_pose:
       plugin: "nav2_bt_navigator::NavigateToPoseNavigator"
 
@@ -42,7 +43,7 @@ controller_server:
       yaw_goal_tolerance: 6.28   # 不要求終點朝向，避免最後原地轉
     FollowPath:
       plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
-      desired_linear_vel: 0.25
+      desired_linear_vel: 0.18
       lookahead_dist: 0.6
       min_lookahead_dist: 0.35
       max_lookahead_dist: 0.9
@@ -75,16 +76,31 @@ local_costmap:
       width: 3
       height: 3
       resolution: 0.05
-      robot_radius: 0.22
+      footprint: "[[0.21, 0.16], [0.21, -0.16], [-0.21, -0.16], [-0.21, 0.16]]"   # 含輪子的實際車身
       transform_tolerance: 0.3
-      plugins: ["static_layer", "inflation_layer"]
+      # 即時深度障礙層：不受全域地圖漂移影響，負責近距離避障
+      plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: true
+      obstacle_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        enabled: true
+        observation_sources: depth_points
+        depth_points:
+          topic: /camera/obstacle_points
+          data_type: "PointCloud2"
+          marking: true
+          clearing: true
+          min_obstacle_height: 0.08
+          max_obstacle_height: 1.0
+          obstacle_max_range: 2.5
+          raytrace_max_range: 3.0
+          expected_update_rate: 1.0
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 4.0
-        inflation_radius: 0.45
+        cost_scaling_factor: 3.0
+        inflation_radius: 0.6
       always_send_full_costmap: true
 
 global_costmap:
@@ -95,18 +111,32 @@ global_costmap:
       publish_frequency: 1.0
       global_frame: map
       robot_base_frame: base_link
-      robot_radius: 0.22
+      footprint: "[[0.21, 0.16], [0.21, -0.16], [-0.21, -0.16], [-0.21, 0.16]]"   # 含輪子的實際車身
       resolution: 0.05
       track_unknown_space: true
       transform_tolerance: 0.3
-      plugins: ["static_layer", "inflation_layer"]
+      plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: true
+      obstacle_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        enabled: true
+        observation_sources: depth_points
+        depth_points:
+          topic: /camera/obstacle_points
+          data_type: "PointCloud2"
+          marking: true
+          clearing: true
+          min_obstacle_height: 0.08
+          max_obstacle_height: 1.0
+          obstacle_max_range: 2.5
+          raytrace_max_range: 3.0
+          expected_update_rate: 1.0
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 4.0
-        inflation_radius: 0.45
+        cost_scaling_factor: 3.0
+        inflation_radius: 0.6
       always_send_full_costmap: true
 
 planner_server:
@@ -144,3 +174,45 @@ behavior_server:
     max_rotational_vel: 0.8
     min_rotational_vel: 0.2
     rotational_acc_lim: 2.0
+
+# 緊急煞車：控制器輸出 /cmd_vel_nav → collision monitor → /cmd_vel。
+# 車前方停止區內只要有即時深度點，就把速度歸零；減速區內降到 40%。
+collision_monitor:
+  ros__parameters:
+    use_sim_time: true
+    base_frame_id: base_link
+    odom_frame_id: odom
+    cmd_vel_in_topic: cmd_vel_nav
+    cmd_vel_out_topic: cmd_vel
+    state_topic: collision_monitor_state
+    transform_tolerance: 0.3
+    source_timeout: 2.0
+    # 關閉：開啟時要在點雲時間點查 odom → base_link，但 SLAM 位姿比深度晚約 35 ms，
+    # 查詢會失敗而被判定「來源無效」，導致車子轉一下停一下
+    base_shift_correction: false
+    stop_pub_timeout: 2.0
+    polygons: ["StopZone", "SlowZone"]
+    StopZone:
+      type: polygon
+      points: "[[0.45, 0.22], [0.45, -0.22], [0.10, -0.22], [0.10, 0.22]]"   # 比車身（半寬 0.16）寬
+      action_type: stop
+      min_points: 4
+      visualize: true
+      polygon_pub_topic: polygon_stop
+      enabled: true
+    SlowZone:
+      type: polygon
+      points: "[[0.80, 0.30], [0.80, -0.30], [0.10, -0.30], [0.10, 0.30]]"
+      action_type: slowdown
+      min_points: 4
+      slowdown_ratio: 0.3
+      visualize: true
+      polygon_pub_topic: polygon_slowdown
+      enabled: true
+    observation_sources: ["depth_points"]
+    depth_points:
+      type: pointcloud
+      topic: /camera/obstacle_points
+      min_height: 0.08
+      max_height: 1.0
+      enabled: true

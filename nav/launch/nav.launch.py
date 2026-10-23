@@ -1,7 +1,7 @@
 """精簡版 Nav2：只啟動控制、規劃、恢復行為、BT 導航與生命週期管理。
 
 用法：ros2 launch nav/launch/nav.launch.py params_file:=nav/config/nav2_params.yaml
-控制器直接輸出 /cmd_vel（不經 velocity_smoother）。
+控制器輸出 /cmd_vel_nav，經 collision monitor（即時深度點雲緊急煞車）後才到 /cmd_vel。
 """
 
 from launch import LaunchDescription
@@ -10,10 +10,11 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 NODES = [
-    ("nav2_controller", "controller_server", [("cmd_vel", "/cmd_vel")]),
+    ("nav2_controller", "controller_server", [("cmd_vel", "/cmd_vel_nav")]),
     ("nav2_planner", "planner_server", []),
-    ("nav2_behaviors", "behavior_server", [("cmd_vel", "/cmd_vel")]),
+    ("nav2_behaviors", "behavior_server", [("cmd_vel", "/cmd_vel_nav")]),
     ("nav2_bt_navigator", "bt_navigator", []),
+    ("nav2_collision_monitor", "collision_monitor", []),
 ]
 
 

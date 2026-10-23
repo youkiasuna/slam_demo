@@ -5,6 +5,9 @@ OpenVINS 追蹤的特徵點有公尺尺度（points_slam、points_msckf，global
   2. 比對特徵點深度 z 與預測深度 d：scale = median(z / d)
   3. 特徵點太少時沿用前一張的 scale；scale 做指數平滑避免跳動
 輸出校正後的 <ns>.npy 與每張的 scale 統計。
+
+--mode inverse_affine：給相對反深度模型（例如 Depth Anything V2）用，擬合 1/z = a·視差 + b，
+兩個參數各自做指數平滑。
 """
 
 from __future__ import annotations
@@ -49,6 +52,39 @@ def nearest(times: list[float], t: float) -> int | None:
     return min(cands, key=lambda i: abs(times[i] - t)) if cands else None
 
 
+def project_points(points_g, t_global_cam, image, intr, max_depth=6.0):
+    """特徵點投影到影像：回傳 (特徵點深度 z, 該像素的模型輸出值)。"""
+    fx, fy, cx, cy = intr
+    t_cam_global = np.linalg.inv(t_global_cam)
+    pc = points_g @ t_cam_global[:3, :3].T + t_cam_global[:3, 3]
+    pc = pc[(pc[:, 2] > 0.2) & (pc[:, 2] < max_depth)]
+    u = np.round(fx * pc[:, 0] / pc[:, 2] + cx).astype(int)
+    v = np.round(fy * pc[:, 1] / pc[:, 2] + cy).astype(int)
+    h, w = image.shape
+    ok = (u >= 0) & (u < w) & (v >= 0) & (v < h)
+    return pc[ok, 2], image[v[ok], u[ok]].astype(np.float64)
+
+
+def frame_inverse_affine(points_g, t_global_cam, disparity, intr, min_points=15):
+    """擬合 1/z = a·disp + b（最小平方，依殘差剔除離群點後重擬）。回傳 ((a, b), 點數) 或 (None, 點數)。
+    特徵點的深度需要有一定範圍，否則兩個參數無法分開。"""
+    z, disp = project_points(points_g, t_global_cam, disparity, intr)
+    if len(z) < min_points:
+        return None, int(len(z))
+    inv = 1.0 / z
+    if np.ptp(disp) < 1e-6:
+        return None, int(len(z))            # 所有點的視差一樣，兩個參數無法分開
+    a, b = np.polyfit(disp, inv, 1)
+    resid = np.abs(inv - (a * disp + b))
+    keep = resid <= 3 * (np.median(resid) + 1e-9)   # 依殘差剔除離群點後再擬合一次
+    if keep.sum() < min_points:
+        return None, int(keep.sum())
+    a, b = np.polyfit(disp[keep], inv[keep], 1)
+    if a <= 0:
+        return None, int(keep.sum())
+    return (float(a), float(b)), int(keep.sum())
+
+
 def frame_scale(points_g, t_global_cam, depth, intr, max_depth=6.0):
     """回傳 (z / d 的中位數, 使用的點數)；點不夠時回傳 (None, n)。"""
     fx, fy, cx, cy = intr
@@ -73,6 +109,8 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--smooth", type=float, default=0.3, help="scale 指數平滑的新值權重")
     parser.add_argument("--max-gap-s", type=float, default=0.1)
+    parser.add_argument("--mode", choices=("scale", "inverse_affine"), default="scale",
+                        help="scale：公尺深度模型（DA3）；inverse_affine：相對反深度模型（DA-V2）")
     args = parser.parse_args()
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     cam = manifest["camera"]
@@ -87,14 +125,23 @@ def main() -> int:
         i, j = nearest(poses_t, t), nearest(clouds_t, t)
         raw, n = None, 0
         if i is not None and j is not None and abs(poses_t[i] - t) < args.max_gap_s and abs(clouds_t[j] - t) < args.max_gap_s:
-            raw, n = frame_scale(clouds[j], poses[i] @ t_ic, depth, intr)
+            fit = frame_scale if args.mode == "scale" else frame_inverse_affine
+            raw, n = fit(clouds[j], poses[i] @ t_ic, depth, intr)
         if raw is not None:
-            scale = raw if scale is None else (1 - args.smooth) * scale + args.smooth * raw
-        per_frame.append({"t": t, "raw_scale": raw, "points": n, "scale": scale})
-        if scale is not None:
-            np.save(args.out / path.name, (depth * scale).astype(np.float16))
-    used = [f["raw_scale"] for f in per_frame if f["raw_scale"] is not None]
-    summary = {"frames": len(per_frame), "frames_with_scale": len(used),
+            raw_arr = np.atleast_1d(np.asarray(raw, dtype=np.float64))
+            scale = raw_arr if scale is None else (1 - args.smooth) * scale + args.smooth * raw_arr
+        per_frame.append({"t": t, "raw_scale": None if raw is None else np.atleast_1d(raw).tolist(), "points": n,
+                          "scale": None if scale is None else scale.tolist()})
+        if scale is None:
+            continue
+        if args.mode == "scale":
+            out = depth * scale[0]
+        else:
+            inv = scale[0] * depth + scale[1]
+            out = np.where(inv > 1.0 / 30.0, 1.0 / np.maximum(inv, 1e-6), 0.0)   # 超過 30 m 或無效 → 0
+        np.save(args.out / path.name, out.astype(np.float16))
+    used = [f["raw_scale"][0] for f in per_frame if f["raw_scale"] is not None]
+    summary = {"mode": args.mode, "frames": len(per_frame), "frames_with_scale": len(used),
                "scale_median": float(np.median(used)) if used else None,
                "scale_p10_p90": [float(np.percentile(used, 10)), float(np.percentile(used, 90))] if used else None,
                "points_median": float(np.median([f["points"] for f in per_frame])) if per_frame else 0}
