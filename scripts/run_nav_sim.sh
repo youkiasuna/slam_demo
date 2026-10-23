@@ -58,6 +58,12 @@ read -r sx sy syaw < <(python -c "import json;m=json.load(open('$RUN/world.json'
 read -r ix iy iz < <(python -c "import json;m=json.load(open('$RUN/world.json'));print(*m['imu']['xyz_in_base'])")
 start tf_bridge.log python nav/slam_tf_bridge.py --ros-args -p use_sim_time:=true \
   -p imu_xyz_in_base:="[$ix, $iy, $iz]" -p start_xy_yaw:="[$sx, $sy, $syaw]"
+if [[ "$DEPTH_TOPIC" == "/camera/depth_est" ]]; then
+  # 純相機：即時單目深度（DA3 + VIO 尺度校正，GPU），取代 Gazebo 真值深度
+  PIXI="$(command -v pixi || echo "$HOME/.pixi/bin/pixi")"
+  start depth_node.log "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python depth/live_depth_node.py \
+    --ros-args -p use_sim_time:=true
+fi
 start mapper.log python nav/live_mapper.py --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC"
 RELOC="${RELOC:-1}"   # 1：建圖圈存關鍵幀、導航時對建圖圈重新定位
 if [[ "$RELOC" == 1 ]]; then
@@ -66,7 +72,7 @@ fi
 start pose_logger.log python tools/pose_logger.py --topic /slam/odom --type odometry \
   --out "$RUN/slam_base.tum" --stats "$RUN/pose_logger.json"
 start record.log ros2 bag record --use-sim-time -s mcap --storage-preset-profile zstd_fast -o "$RUN/bag" \
-  /clock /sim/truth_odom /slam/odom /cmd_vel /cmd_vel_nav /collision_monitor_state /map /tf_static /reloc/correction
+  /clock /sim/truth_odom /slam/odom /cmd_vel /cmd_vel_nav /collision_monitor_state /map /tf_static /reloc/correction /camera/depth_est/status
 
 # --- 建圖圈 -----------------------------------------------------------------
 echo "建圖圈開始：$(date +%T)"

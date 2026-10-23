@@ -103,6 +103,8 @@ torchvision = "*"
 addict = "*"
 evo = "*"
 matplotlib = "*"
+# 學習式特徵匹配（DISK + LightGlue），評估重新定位用
+kornia = "*"
 # 即時深度節點需要 ROS（訂閱影像、TF、VIO 特徵點，發布深度）
 ros-jazzy-rclpy = "*"
 ros-jazzy-sensor-msgs = "*"

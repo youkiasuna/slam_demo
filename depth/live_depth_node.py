@@ -47,7 +47,7 @@ class LiveDepth(Node):
         p("camera_frame", "camera_optical_frame")
         p("vio_frame", "odom")            # OpenVINS 的 global 在 TF 樹裡就是 odom
         p("rate_hz", 5.0)
-        p("process_res", 504)
+        p("process_res", 378)   # VIO 校正後各解析度精度幾乎相同（更新紀錄 010），用最快的
         p("rescale", True)
         p("smoothing", 0.3)
         g = lambda name: self.get_parameter(name).value
@@ -107,7 +107,11 @@ class LiveDepth(Node):
                 pass
         if raw is not None:
             self.scale = raw if self.scale is None else (1 - self.smoothing) * self.scale + self.smoothing * raw
-        scale = self.scale if (self.rescale and self.scale is not None) else 1.0
+        if self.rescale and self.scale is None:
+            # 還沒有 VIO 特徵點可校正：DA3 原始深度約高估 1.5 倍，寫進地圖會留下錯誤的障礙物，先不發布
+            self.status_pub.publish(String(data=json.dumps({"infer_ms": round(infer_ms, 1), "waiting_for_scale": True})))
+            return
+        scale = self.scale if self.rescale else 1.0
         out = Image()
         out.header.stamp, out.header.frame_id = msg.header.stamp, self.camera_frame
         out.height, out.width = depth.shape
