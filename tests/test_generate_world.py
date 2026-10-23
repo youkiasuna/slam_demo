@@ -1,0 +1,84 @@
+import json
+import math
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sim"))
+import generate_world as gw  # noqa: E402
+
+
+def _generate(tmp_path, **kwargs):
+    manifest = gw.generate_world(tmp_path / "world", **kwargs)
+    world = ET.parse(manifest["files"]["sdf"]).getroot().find("world")
+    return manifest, world
+
+
+def test_same_seed_is_reproducible(tmp_path):
+    a = gw.generate_world(tmp_path / "a", seed=5)
+    b = gw.generate_world(tmp_path / "b", seed=5)
+    assert a["obstacles"] == b["obstacles"]
+    assert Path(a["files"]["sdf"]).read_text() == Path(b["files"]["sdf"]).read_text()
+
+
+def test_loop_layout_keeps_corridor_clear(tmp_path):
+    for seed in range(10):
+        manifest = gw.generate_world(tmp_path / f"s{seed}", seed=seed)
+        for o in manifest["obstacles"]:
+            assert not gw._in_loop_corridor(o["x"], o["y"], o["sx"], o["sy"])
+
+
+def test_imu_noise_matches_rate(tmp_path):
+    manifest, world = _generate(tmp_path, imu_rate_hz=200.0)
+    sensor = world.find("./model[@name='rover']/link[@name='base_link']/sensor[@name='imu']")
+    assert sensor.find("update_rate").text == "200"
+    gyro = float(sensor.find("imu/angular_velocity/x/noise/stddev").text)
+    expected = gw.MPU6050_NOISE["gyro_noise_density"] * math.sqrt(200.0)
+    assert gyro == pytest.approx(expected, rel=1e-4)
+    assert manifest["imu"]["gyro_stddev"] == pytest.approx(expected)
+
+
+def test_imu_mount_is_consistent_between_sdf_and_urdf(tmp_path):
+    manifest, world = _generate(tmp_path, imu_mount="phone")
+    pose = world.find("./model[@name='rover']/link[@name='base_link']/sensor[@name='imu']/pose").text
+    assert [float(v) for v in pose.split()[:3]] == pytest.approx(gw.CAMERA_XYZ)
+    urdf = ET.parse(manifest["files"]["urdf"]).getroot()
+    origin = urdf.find("./joint[@name='imu_joint']/origin").get("xyz")
+    assert [float(v) for v in origin.split()] == pytest.approx(gw.CAMERA_XYZ)
+
+
+def test_camera_intrinsics_follow_fov(tmp_path):
+    manifest, _ = _generate(tmp_path, camera_width=640, camera_hfov_rad=1.2)
+    cam = manifest["camera"]
+    assert cam["fx"] == pytest.approx(320 / math.tan(0.6))
+    assert cam["cx"] == 320 and cam["cy"] == 240
+
+
+def test_no_depth_removes_depth_sensor(tmp_path):
+    _, world = _generate(tmp_path, with_depth=False)
+    assert world.find(".//sensor[@name='depth_camera']") is None
+    assert world.find(".//sensor[@name='rgb_camera']") is not None
+
+
+def test_texture_can_be_disabled(tmp_path):
+    textured, _ = _generate(tmp_path / "t", texture=True)
+    plain, _ = _generate(tmp_path / "p", texture=False)
+    assert textured["texture_patches"] > 300
+    assert plain["texture_patches"] == 0
+
+
+def test_manifest_is_valid_json(tmp_path):
+    manifest, _ = _generate(tmp_path)
+    loaded = json.loads((tmp_path / "world.json").read_text(encoding="utf-8"))
+    assert loaded["seed"] == manifest["seed"]
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"layout": "maze"}, {"imu_mount": "head"}, {"obstacles": 99},
+    {"imu_rate_hz": 10}, {"start_xy_yaw": (3.9, 0.0, 0.0)},
+])
+def test_rejects_invalid_arguments(tmp_path, kwargs):
+    with pytest.raises(ValueError):
+        gw.generate_world(tmp_path / "bad", **kwargs)

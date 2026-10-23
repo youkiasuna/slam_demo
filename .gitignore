@@ -1,0 +1,10 @@
+.pixi/
+outputs/
+third_party/
+build/
+install/
+log/
+__pycache__/
+*.py[cod]
+*.mp4
+*.mcap

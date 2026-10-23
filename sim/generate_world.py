@@ -1,0 +1,317 @@
+"""產生可重現的 Gazebo 房間：差速車、單目相機、MPU6050 等級的 IMU、帶紋理的牆面與地板。
+
+同一個 seed 一定產生相同的障礙物與紋理。輸出：
+  <output>.sdf   Gazebo 世界
+  <output>.urdf  robot_state_publisher 用的機構描述（base_link / camera / imu 的固定 TF）
+  <output>.json  場景清單：障礙物、資料收集路線、相機內參、IMU 噪聲參數
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+TEMPLATE = ROOT / "templates" / "world.sdf"
+
+ROOM_HALF_M = 4.0
+WALL_INNER_M = ROOM_HALF_M - 0.1
+CAMERA_XYZ = (0.18, 0.0, 0.16)
+# 資料收集路線：沿牆內側繞一圈的矩形走廊；loop 版面不在走廊內放障礙物
+LOOP_HALF_M = 2.8
+LOOP_CORRIDOR_HALF_M = 0.7
+# 障礙物之間至少留這麼寬，讓車（對角約 0.44 m）有機會穿過
+OBSTACLE_GAP_M = 0.5
+
+# MPU6050 資料表：gyro 0.005 °/s/√Hz、accel 400 µg/√Hz。
+# 車上震動與溫漂會更差，所以連續噪聲密度取資料表的 2 倍；
+# bias 為開機靜止校正後殘留的量（每次執行固定一個隨機值）。
+MPU6050_NOISE = {
+    "gyro_noise_density": 2 * math.radians(0.005),      # rad/s/√Hz
+    "accel_noise_density": 2 * 400e-6 * 9.80665,         # m/s²/√Hz
+    "gyro_bias_stddev": math.radians(0.2),               # rad/s
+    "accel_bias_stddev": 0.1,                            # m/s²
+}
+
+IMU_MOUNTS = {
+    # MPU6050 裝在 ESP32 上，ESP32 放在車身中央
+    "chassis": (0.0, 0.0, 0.08),
+    # 手機內建 IMU：和相機在同一個位置
+    "phone": CAMERA_XYZ,
+}
+
+
+def _sub(parent: ET.Element, tag: str, text: str | None = None, **attrib: str) -> ET.Element:
+    element = ET.SubElement(parent, tag, attrib)
+    if text is not None:
+        element.text = text
+    return element
+
+
+def _fmt(values) -> str:
+    return " ".join(f"{v:.6g}" for v in values)
+
+
+def imu_discrete_stddev(rate_hz: float) -> dict:
+    """把連續噪聲密度換成 Gazebo 每筆樣本的標準差。"""
+    root_rate = math.sqrt(rate_hz)
+    return {
+        "gyro_stddev": MPU6050_NOISE["gyro_noise_density"] * root_rate,
+        "accel_stddev": MPU6050_NOISE["accel_noise_density"] * root_rate,
+    }
+
+
+def _configure_imu(world: ET.Element, rate_hz: float, mount: str) -> dict:
+    sensor = world.find("./model[@name='rover']/link[@name='base_link']/sensor[@name='imu']")
+    sensor.find("update_rate").text = f"{rate_hz:g}"
+    sensor.find("pose").text = _fmt((*IMU_MOUNTS[mount], 0, 0, 0))
+    discrete = imu_discrete_stddev(rate_hz)
+    imu = _sub(sensor, "imu")
+    for group, stddev, bias in (
+        ("angular_velocity", discrete["gyro_stddev"], MPU6050_NOISE["gyro_bias_stddev"]),
+        ("linear_acceleration", discrete["accel_stddev"], MPU6050_NOISE["accel_bias_stddev"]),
+    ):
+        block = _sub(imu, group)
+        for axis in "xyz":
+            noise = _sub(_sub(block, axis), "noise", type="gaussian")
+            _sub(noise, "mean", "0")
+            _sub(noise, "stddev", f"{stddev:.6g}")
+            _sub(noise, "bias_mean", "0")
+            _sub(noise, "bias_stddev", f"{bias:.6g}")
+    return discrete
+
+
+def _configure_camera(world: ET.Element, width: int, height: int, rate_hz: float,
+                      hfov_rad: float, pitch_deg: float, with_depth: bool) -> dict:
+    link = world.find("./model[@name='rover']/link[@name='camera_link']")
+    link.find("pose").text = _fmt((*CAMERA_XYZ, 0, math.radians(pitch_deg), 0))
+    for name in ("rgb_camera", "depth_camera"):
+        sensor = link.find(f"sensor[@name='{name}']")
+        if name == "depth_camera" and not with_depth:
+            link.remove(sensor)
+            continue
+        sensor.find("update_rate").text = f"{rate_hz:g}"
+        camera = sensor.find("camera")
+        camera.find("horizontal_fov").text = f"{hfov_rad:.6g}"
+        camera.find("image/width").text = str(width)
+        camera.find("image/height").text = str(height)
+    fx = width / 2 / math.tan(hfov_rad / 2)
+    return {"width": width, "height": height, "rate_hz": rate_hz,
+            "fx": fx, "fy": fx, "cx": width / 2, "cy": height / 2,
+            "horizontal_fov_rad": hfov_rad, "pitch_deg": pitch_deg}
+
+
+def _add_patch(link: ET.Element, name: str, pose, size, rgba) -> None:
+    visual = _sub(link, "visual", name=name)
+    _sub(visual, "pose", _fmt((*pose, 0, 0, 0)))
+    _sub(_sub(_sub(visual, "geometry"), "box"), "size", _fmt(size))
+    material = _sub(visual, "material")
+    _sub(material, "ambient", _fmt((*rgba, 1)))
+    _sub(material, "diffuse", _fmt((*rgba, 1)))
+
+
+def _random_color(rng: random.Random) -> tuple[float, float, float]:
+    # 混合深淺色，讓特徵點偵測器有足夠的對比
+    if rng.random() < 0.5:
+        level = rng.uniform(0.02, 0.25)
+        return (level, level, level)
+    return tuple(rng.uniform(0.05, 0.95) for _ in range(3))
+
+
+def _add_texture(world: ET.Element, rng: random.Random) -> int:
+    """在牆面與地板貼上不碰撞的色塊。素面場景會讓特徵點式 SLAM 跟丟。"""
+    count = 0
+    floor = world.find("./model[@name='floor']/link")
+    step = 0.55
+    cells = int(2 * WALL_INNER_M / step)
+    for row in range(cells):
+        for col in range(cells):
+            if rng.random() < 0.35:
+                continue
+            x = -WALL_INNER_M + (col + 0.5) * step + rng.uniform(-0.15, 0.15)
+            y = -WALL_INNER_M + (row + 0.5) * step + rng.uniform(-0.15, 0.15)
+            size = (rng.uniform(0.06, 0.30), rng.uniform(0.06, 0.30), 0.004)
+            _add_patch(floor, f"tex_{count:04d}", (x, y, 0.002), size, _random_color(rng))
+            count += 1
+
+    walls = (("wall_north", 1, -1), ("wall_south", 1, 1), ("wall_east", 0, -1), ("wall_west", 0, 1))
+    for wall_name, normal_axis, inward in walls:
+        link = world.find(f"./model[@name='{wall_name}']/link")
+        for row in range(8):
+            for col in range(18):
+                if rng.random() < 0.2:
+                    continue
+                along = -3.85 + col * 0.45 + rng.uniform(-0.1, 0.1)
+                height = -1.35 + row * 0.33 + rng.uniform(-0.06, 0.06)  # 牆中心在 z=1.5
+                width, tall = rng.uniform(0.08, 0.38), rng.uniform(0.06, 0.26)
+                if normal_axis == 1:
+                    pose, size = (along, inward * 0.103, height), (width, 0.006, tall)
+                else:
+                    pose, size = (inward * 0.103, along, height), (0.006, width, tall)
+                _add_patch(link, f"tex_{count:04d}", pose, size, _random_color(rng))
+                count += 1
+    return count
+
+
+def _in_loop_corridor(x: float, y: float, sx: float, sy: float) -> bool:
+    """障礙物（含尺寸）是否侵入資料收集路線的走廊。"""
+    inner = LOOP_HALF_M - LOOP_CORRIDOR_HALF_M
+    return abs(x) + sx / 2 > inner or abs(y) + sy / 2 > inner
+
+
+def _place_obstacles(world: ET.Element, rng: random.Random, count: int, layout: str,
+                     start_xy: tuple[float, float]) -> list[dict]:
+    obstacles: list[dict] = []
+    attempts = 0
+    while len(obstacles) < count and attempts < count * 200 + 1:
+        attempts += 1
+        x, y = rng.uniform(-3.25, 3.25), rng.uniform(-3.25, 3.25)
+        sx, sy, height = rng.uniform(0.3, 0.8), rng.uniform(0.3, 0.8), rng.uniform(0.35, 1.6)
+        if layout == "loop" and _in_loop_corridor(x, y, sx, sy):
+            continue
+        if math.dist((x, y), start_xy) < 1.0:
+            continue
+        if any(abs(x - o["x"]) < (sx + o["sx"]) / 2 + OBSTACLE_GAP_M
+               and abs(y - o["y"]) < (sy + o["sy"]) / 2 + OBSTACLE_GAP_M
+               for o in obstacles):
+            continue
+        color = _random_color(rng)
+        item = {"name": f"obstacle_{len(obstacles):02d}", "x": round(x, 3), "y": round(y, 3),
+                "sx": round(sx, 3), "sy": round(sy, 3), "height": round(height, 3)}
+        obstacles.append(item)
+        model = _sub(world, "model", name=item["name"])
+        _sub(model, "static", "true")
+        _sub(model, "pose", _fmt((item["x"], item["y"], item["height"] / 2, 0, 0, 0)))
+        link = _sub(model, "link", name="link")
+        box_size = _fmt((item["sx"], item["sy"], item["height"]))
+        _sub(_sub(_sub(_sub(link, "collision", name="collision"), "geometry"), "box"), "size", box_size)
+        visual = _sub(link, "visual", name="visual")
+        _sub(_sub(_sub(visual, "geometry"), "box"), "size", box_size)
+        material = _sub(visual, "material")
+        _sub(material, "ambient", _fmt((*color, 1)))
+        _sub(material, "diffuse", _fmt((*color, 1)))
+        # 四個側面各貼兩塊色塊
+        for side, (nx, ny) in enumerate(((1, 0), (-1, 0), (0, 1), (0, -1))):
+            for k in range(2):
+                z = rng.uniform(-item["height"] / 2 + 0.1, item["height"] / 2 - 0.1)
+                along = rng.uniform(-0.3, 0.3) * (item["sy"] if nx else item["sx"])
+                px = nx * (item["sx"] / 2 + 0.003) if nx else along
+                py = ny * (item["sy"] / 2 + 0.003) if ny else along
+                w = rng.uniform(0.06, 0.16)
+                size = (0.004, w, w * rng.uniform(0.6, 1.5)) if nx else (w, 0.004, w * rng.uniform(0.6, 1.5))
+                _add_patch(link, f"tex_{side}_{k}", (px, py, z), size, _random_color(rng))
+    if len(obstacles) != count:
+        raise RuntimeError(f"只放得下 {len(obstacles)} / {count} 個障礙物")
+    return obstacles
+
+
+def _robot_urdf(imu_xyz, pitch_deg: float) -> ET.ElementTree:
+    robot = ET.Element("robot", name="rover")
+    for name in ("base_link", "camera_link", "camera_optical_frame", "imu_link"):
+        _sub(robot, "link", name=name)
+    joints = (
+        ("camera_joint", "base_link", "camera_link", CAMERA_XYZ, (0, math.radians(pitch_deg), 0)),
+        # REP 103 光學座標：z 朝前、x 朝右、y 朝下
+        ("camera_optical_joint", "camera_link", "camera_optical_frame", (0, 0, 0),
+         (-math.pi / 2, 0, -math.pi / 2)),
+        ("imu_joint", "base_link", "imu_link", imu_xyz, (0, 0, 0)),
+    )
+    for name, parent, child, xyz, rpy in joints:
+        joint = _sub(robot, "joint", name=name, type="fixed")
+        _sub(joint, "parent", link=parent)
+        _sub(joint, "child", link=child)
+        _sub(joint, "origin", xyz=_fmt(xyz), rpy=_fmt(rpy))
+    return ET.ElementTree(robot)
+
+
+def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str = "loop",
+                   texture: bool = True, imu_mount: str = "chassis", imu_rate_hz: float = 200.0,
+                   camera_width: int = 640, camera_height: int = 480, camera_rate_hz: float = 20.0,
+                   camera_hfov_rad: float = 1.2, camera_pitch_deg: float = 0.0,
+                   with_depth: bool = True,
+                   start_xy_yaw: tuple[float, float, float] = (-LOOP_HALF_M, -LOOP_HALF_M, math.pi / 2),
+                   ) -> dict:
+    if layout not in ("loop", "random"):
+        raise ValueError("layout 必須是 loop 或 random")
+    if imu_mount not in IMU_MOUNTS:
+        raise ValueError(f"imu_mount 必須是 {sorted(IMU_MOUNTS)} 之一")
+    if not 0 <= obstacles <= 30:
+        raise ValueError("obstacles 必須介於 0 到 30")
+    if not (50 <= imu_rate_hz <= 1000 and 5 <= camera_rate_hz <= 60):
+        raise ValueError("IMU 頻率需介於 50–1000 Hz，相機 5–60 Hz")
+    start_x, start_y, start_yaw = start_xy_yaw
+    if max(abs(start_x), abs(start_y)) > ROOM_HALF_M - 0.5:
+        raise ValueError("出生點離牆至少 0.5 m")
+
+    tree = ET.parse(TEMPLATE)
+    world = tree.getroot().find("world")
+    rng = random.Random(seed)
+    imu_discrete = _configure_imu(world, imu_rate_hz, imu_mount)
+    camera = _configure_camera(world, camera_width, camera_height, camera_rate_hz,
+                               camera_hfov_rad, camera_pitch_deg, with_depth)
+    placed = _place_obstacles(world, rng, obstacles, layout, (start_x, start_y))
+    texture_count = _add_texture(world, random.Random(seed ^ 0x7E57)) if texture else 0
+    world.find("./model[@name='rover']/pose").text = _fmt((start_x, start_y, 0.067, 0, 0, start_yaw))
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    sdf_path, urdf_path, json_path = (output.with_suffix(s) for s in (".sdf", ".urdf", ".json"))
+    ET.indent(tree, space="  ")
+    tree.write(sdf_path, encoding="utf-8", xml_declaration=True)
+    urdf = _robot_urdf(IMU_MOUNTS[imu_mount], camera_pitch_deg)
+    ET.indent(urdf, space="  ")
+    urdf.write(urdf_path, encoding="utf-8", xml_declaration=True)
+
+    r = LOOP_HALF_M
+    manifest = {
+        "seed": seed,
+        "room_half_m": ROOM_HALF_M,
+        "layout": layout,
+        "obstacles": placed,
+        "texture_patches": texture_count,
+        "start_xy_yaw": [start_x, start_y, start_yaw],
+        "loop_route_world": [[-r, -r], [-r, r], [r, r], [r, -r], [-r, -r]] if layout == "loop" else None,
+        "camera": camera,
+        "camera_xyz_in_base": list(CAMERA_XYZ),
+        "imu": {"mount": imu_mount, "xyz_in_base": list(IMU_MOUNTS[imu_mount]),
+                "rate_hz": imu_rate_hz, **MPU6050_NOISE, **imu_discrete},
+        "with_depth": with_depth,
+        "files": {"sdf": str(sdf_path), "urdf": str(urdf_path)},
+    }
+    json_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return manifest
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--output", type=Path, required=True, help="輸出路徑（副檔名會被取代）")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--obstacles", type=int, default=8)
+    parser.add_argument("--layout", choices=("loop", "random"), default="loop",
+                        help="loop：保留繞牆一圈的走廊給資料收集；random：障礙物可放在任何地方")
+    parser.add_argument("--no-texture", action="store_true", help="素面牆與地板（對照組）")
+    parser.add_argument("--imu-mount", choices=sorted(IMU_MOUNTS), default="chassis")
+    parser.add_argument("--imu-rate", type=float, default=200.0)
+    parser.add_argument("--camera-width", type=int, default=640)
+    parser.add_argument("--camera-height", type=int, default=480)
+    parser.add_argument("--camera-rate", type=float, default=20.0)
+    parser.add_argument("--camera-hfov", type=float, default=1.2, help="水平視角（rad）")
+    parser.add_argument("--camera-pitch-deg", type=float, default=0.0, help="正值為朝下")
+    parser.add_argument("--no-depth", action="store_true", help="不產生真值深度相機")
+    args = parser.parse_args()
+    manifest = generate_world(
+        args.output, seed=args.seed, obstacles=args.obstacles, layout=args.layout,
+        texture=not args.no_texture, imu_mount=args.imu_mount, imu_rate_hz=args.imu_rate,
+        camera_width=args.camera_width, camera_height=args.camera_height,
+        camera_rate_hz=args.camera_rate, camera_hfov_rad=args.camera_hfov,
+        camera_pitch_deg=args.camera_pitch_deg, with_depth=not args.no_depth)
+    print(f"已產生 {manifest['files']['sdf']}：{len(manifest['obstacles'])} 個障礙物、"
+          f"{manifest['texture_patches']} 塊紋理（seed={args.seed}）")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
