@@ -19,6 +19,7 @@ from pathlib import Path
 import numpy as np
 import rclpy
 from nav_msgs.msg import OccupancyGrid
+from std_msgs.msg import Bool
 from rclpy.duration import Duration
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
@@ -71,6 +72,8 @@ class LiveMapper(Node):
         self.cloud_stride, self.cloud_max_range = g("cloud_stride"), g("cloud_max_range")
         self.create_subscription(CameraInfo, g("camera_info_topic"), self.on_info, 10)
         self.latest_depth = None
+        self.anchored = True   # VIO 重啟到重新錨定之間，位姿相對地圖是錯的，暫停整合
+        self.create_subscription(Bool, "/slam/anchored", lambda m: setattr(self, "anchored", m.data), 10)
         sensor_group, map_group = MutuallyExclusiveCallbackGroup(), MutuallyExclusiveCallbackGroup()
         self.create_subscription(Image, g("depth_topic"), self.on_depth, qos_profile_sensor_data,
                                  callback_group=sensor_group)
@@ -98,12 +101,13 @@ class LiveMapper(Node):
         if self.intrinsics is None or msg.encoding != "32FC1":
             return
         depth = np.frombuffer(msg.data, dtype=np.float32).reshape(msg.height, msg.step // 4)[:, : msg.width]
-        self.publish_cloud(depth, msg)
+        if self.anchored:   # 未錨定時位姿相對地圖是錯的，點雲會在 costmap 標出錯位的障礙物
+            self.publish_cloud(depth, msg)
         self.latest_depth = (depth, msg.header.stamp)   # 建圖只處理最新一張
 
     def integrate_latest(self) -> None:
         item, self.latest_depth = self.latest_depth, None
-        if item is None:
+        if item is None or not self.anchored:
             return
         depth, stamp_msg = item
         stamp = Time.from_msg(stamp_msg)

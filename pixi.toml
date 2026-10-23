@@ -47,6 +47,7 @@ validate-world = { cmd = "gz sdf -k outputs/worlds/seed_42.sdf", depends-on = ["
 record = "bash scripts/record_sim.sh"
 build-openvins = "bash scripts/build_openvins.sh"
 matrix = "bash scripts/run_matrix.sh"
+fault-matrix = "bash scripts/run_fault_matrix.sh"
 nav-sim = "bash scripts/run_nav_sim.sh"
 phone = "python phone/phone_bridge.py"
 

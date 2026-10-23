@@ -1,0 +1,46 @@
+# ESP32 小車韌體
+
+MPU6050 IMU 串流 + 差速馬達控制，全部走 UDP；主機端是 `hw/esp32_bridge.py`。
+
+## 接線
+
+| 元件 | 腳位 |
+| --- | --- |
+| L298N 左輪 | ENA=14、IN1=27、IN2=26 |
+| L298N 右輪 | ENB=32、IN3=25、IN4=33 |
+| MPU6050 | SDA=21、SCL=22、INT=19、VCC=3.3V、GND |
+
+馬達腳位與舊版 `lingbot_map/car/car/esp32_motor_control.ino` 相同。不同之處：ENA/ENB 改成 PWM 調速（舊版固定拉高，只能全速）。
+INT 腳一定要接：IMU 時間戳在資料就緒中斷裡記錄，精度決定 VIO 能不能用。
+
+## 燒錄
+
+1. 複製 `secrets.example.h` 成 `secrets.h`，填入 WiFi 帳密（`secrets.h` 不會進 git）。
+2. Arduino IDE 安裝 ESP32 板（esp32 by Espressif，2.x 或 3.x 都可以），開發板選 ESP32 Dev Module。
+3. 燒錄後開序列埠（115200），會印出 IP。
+
+## 主機端
+
+```bash
+pixi run python hw/esp32_bridge.py --ros-args -p esp32_ip:=<序列埠印出的 IP>
+```
+
+- 每 5 秒印出 IMU 頻率（應約 200 Hz）、遺失封包數、最短往返時間。
+- `track_width`、`max_wheel_speed`、`min_duty` 要實測後設定（見 `hw/esp32_bridge.py`）。
+
+## 安全
+
+- 超過 300 ms 沒收到指令就停車；WiFi 斷線也停車。主機節點結束時會先送一次 0。
+- 實體急停：最可靠的做法是在馬達電池線上串一個開關，直接斷電。
+  若另外接常閉開關到 GND，把韌體的 `ESTOP_PIN` 設成該腳位（開路 = 急停）。
+- 第一次測試先把車架空，確認左右輪方向正確（`cmd_vel` 正的線速度兩輪都要往前）。
+
+## 時間戳
+
+- MPU6050 內部低通濾波（44 Hz）有約 4.9 ms 群延遲；這個固定延遲加上 WiFi 的不對稱延遲，
+  由 OpenVINS 的線上時間差校正（`calib_cam_timeoffset: true`）或 Kalibr 吸收。
+- 階段 5 的故障注入矩陣（`scripts/run_fault_matrix.sh`）量測時間偏移、抖動對 VIO 的影響，用來確認這套同步方式夠不夠。
+
+## 狀態
+
+未在實體硬體上測試，也還沒編譯驗證。封包格式由 `tests/test_hw.py` 檢查與主機端一致。

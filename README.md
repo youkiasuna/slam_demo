@@ -44,9 +44,9 @@
 | 1 | Gazebo 場景：紋理、MPU6050 噪聲 IMU、資料收集路線、錄影 | 完成 |
 | 2 | SLAM 比較：ORB-SLAM3 vs OpenVINS（ATE / RPE / 尺度 / 延遲 / 跟丟） | 完成：選定 OpenVINS |
 | 3 | 建圖：SLAM 位姿 + 深度 → occupancy grid，與真值比較 | 進行中：DA3 + VIO 尺度校正 |
-| 4 | 導航：RViz 點目標 → Nav2 → 到達，5 個目標來回無碰撞 | 進行中：已 0 碰撞，到達率受 VIO 漂移限制 |
-| 5 | 故障注入：IMU 時間偏移與抖動、掉幀、WiFi 延遲 | 未開始 |
-| 6 | 實機：ESP32 IMU 韌體、手機串流、Kalibr 校正、監督下試車 | 手機串流程式完成，待實機測試 |
+| 4 | 導航：RViz 點目標 → Nav2 → 到達，5 個目標來回無碰撞 | 進行中：已 0 碰撞；VIO 失效偵測與自動恢復完成，基準待跑 |
+| 5 | 故障注入：IMU 時間偏移與抖動、掉幀、WiFi 延遲 | 工具完成，矩陣待跑 |
+| 6 | 實機：ESP32 IMU 韌體、手機串流、Kalibr 校正、監督下試車 | 手機串流、ESP32 韌體與橋接節點完成，待實機測試 |
 
 ## 環境
 
@@ -75,8 +75,10 @@ pixi run test                     # 單元測試
 | `pixi run matrix` | 階段 2 測試矩陣：多份錄影 × OpenVINS / ORB-SLAM3，彙整到 `outputs/reports/` |
 | `bash scripts/run_openvins.sh <run>` | 對一份錄影跑 OpenVINS 並評估（`OV_SET` 可臨時覆蓋參數） |
 | `bash scripts/run_orbslam3.sh <run>` | 對一份錄影跑 ORB-SLAM3 並評估 |
-| `pixi run nav-sim` | 閉環：建圖圈 → Nav2 導航到 5 個目標 → 評估（`RELOC`、`EXCITE`、`DEPTH_TOPIC`） |
+| `pixi run nav-sim` | 閉環：建圖圈 → Nav2 導航到 5 個目標 → 評估（`RELOC`、`EXCITE`、`GUARD`、`DEPTH_TOPIC`；`TEST_FAULT_S` 強制觸發一次 VIO 失效） |
 | `bash scripts/nav_benchmark.sh` | 同一設定連續跑 N 次閉環並彙整（`REPEATS`、`LABEL`） |
+| `pixi run fault-matrix` | 階段 5：對錄影注入時間偏移、抖動、掉幀、延遲，離線跑 OpenVINS 並彙整 |
+| `pixi run python hw/esp32_bridge.py` | 實機：ESP32 小車 UDP ↔ ROS（`-p esp32_ip:=...`），韌體見 `firmware/esp32_car/` |
 | `pixi run phone` | 手機串流：手機 Chrome 開 `https://<電腦IP>:8443`，影像與 IMU 發布成 ROS 話題 |
 
 ### 場景產生器選項

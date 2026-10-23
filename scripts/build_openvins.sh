@@ -16,6 +16,8 @@ cd "$SRC"
 if git diff --quiet; then
   git checkout -q "$COMMIT"
   git apply "$ROOT/patches/open_vins_jazzy.patch"
+  # 靜止中初始化後也要發布位姿（VIO 失效恢復時車子是停著的）
+  git apply "$ROOT/patches/open_vins_zupt_output.patch"
 fi
 
 cd "$WS"

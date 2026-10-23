@@ -6,8 +6,12 @@
 
 錯誤修正的防線（更新紀錄 011）：
   - 一致性：連續兩次的解彼此吻合（consistency_m、consistency_deg 內）才接受，發布兩者平均
-  - 累計上限：累計修正量 ≤ budget_base_m + budget_per_m × 行駛距離（VIO 合理的漂移量）
+  - 累計上限：累計修正量 ≤ budget_base_m + budget_per_m × 行駛距離（VIO 合理的漂移量）；
+    VIO 重啟、重新錨定後的前 fresh_window_m 公尺改用 fresh_budget_per_m
   - 關鍵幀暖機：深度開始輸出後的前 keyframe_warmup_s 秒不存關鍵幀（單目深度的尺度係數還在收斂）
+
+VIO 重啟後的全域模式（收到 /vio_guard/reset）：VIO 換了新座標，不再依當下位姿挑候選，
+改為比對全部關鍵幀、取匹配最多的幾張做 PnP，求 map → odom 錨點；連續 anchor_votes 次一致才發布 /reloc/anchor。
 
 切換：ros2 service call /relocalizer/localize std_srvs/srv/SetBool "{data: true}"
 深度來源與建圖相同（模擬時為真值深度，部署時為校正後的單目深度）。
@@ -17,6 +21,7 @@ from __future__ import annotations
 
 import math
 import sys
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,6 +34,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
+from std_msgs.msg import Empty
 from std_srvs.srv import SetBool
 from tf2_ros import Buffer, TransformException, TransformListener
 
@@ -63,6 +69,14 @@ def consistent(a, b, max_m: float, max_deg: float) -> bool:
             and abs(math.degrees(math.atan2(math.sin(a[1] - b[1]), math.cos(a[1] - b[1])))) <= max_deg)
 
 
+def correction_budget(cfg: dict, traveled: float, fresh: bool) -> float:
+    """累計修正量上限（公尺）。fresh：VIO 重啟後，前 fresh_window_m 公尺用較大的漂移率。"""
+    budget = cfg["budget_base_m"] + cfg["budget_per_m"] * traveled
+    if fresh:
+        budget += (cfg["fresh_budget_per_m"] - cfg["budget_per_m"]) * min(traveled, cfg["fresh_window_m"])
+    return budget
+
+
 def needs_keyframe(t_map_cam: np.ndarray, last: np.ndarray | None, dist_m: float, angle_deg: float) -> bool:
     if last is None:
         return True
@@ -92,14 +106,22 @@ class Relocalizer(Node):
         p("consistency_deg", 3.0)
         p("budget_base_m", 0.3)
         p("budget_per_m", 0.03)
+        # VIO 重啟後（靜止中初始化，尺度與 bias 還沒收斂）漂移較快：重新錨定後的前 fresh_window_m 公尺放寬上限
+        p("fresh_budget_per_m", 0.08)
+        p("fresh_window_m", 20.0)
         p("keyframe_warmup_s", 10.0)
+        p("anchor_votes", 3)
         g = lambda name: self.get_parameter(name).value
         self.cfg = {k: g(k) for k in ("keyframe_dist_m", "keyframe_angle_deg", "localize_period_s", "search_radius_m",
                                       "min_inliers", "max_correction_m", "max_correction_deg", "smoothing",
-                                      "consistency_m", "consistency_deg", "budget_base_m", "budget_per_m",
-                                      "keyframe_warmup_s")}
+                                      "consistency_m", "consistency_deg", "budget_base_m", "budget_per_m", "fresh_budget_per_m", "fresh_window_m",
+                                      "keyframe_warmup_s", "anchor_votes")}
+        self.global_mode = False
+        self.global_stats: Counter[str] = Counter()
+        self.anchor_votes: list[np.ndarray] = []
         self.pending = None            # 上一次通過其他檢查、等待第二次確認的修正 (shift_xy, yaw)
         self.cumulative = np.zeros(3)  # 累計已發布的修正 (x, y, yaw)
+        self.fresh = False             # 是否為 VIO 重啟、重新錨定之後
         self.traveled = 0.0
         self.last_vio_xy = None
         self.first_depth_t = None
@@ -116,6 +138,8 @@ class Relocalizer(Node):
         self.tf_buffer = Buffer(cache_time=Duration(seconds=10.0))
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.pub = self.create_publisher(PoseStamped, "/reloc/correction", 10)
+        self.anchor_pub = self.create_publisher(PoseStamped, "/reloc/anchor", 10)
+        self.create_subscription(Empty, "/vio_guard/reset", self.on_reset, 10)
         self.create_subscription(CameraInfo, g("camera_info_topic"), self.on_info, 10)
         self.create_subscription(Image, g("image_topic"), self.on_image, qos_profile_sensor_data)
         self.create_subscription(Image, g("depth_topic"), self.on_depth, qos_profile_sensor_data)
@@ -127,6 +151,79 @@ class Relocalizer(Node):
         response.message = f"{'定位' if self.localizing else '建圖'}模式，關鍵幀 {len(self.keyframes)} 個"
         self.get_logger().info(response.message)
         return response
+
+    def on_reset(self, _msg: Empty) -> None:
+        self.global_mode = True
+        self.global_stats = Counter()
+        self.anchor_votes = []
+        self.pending = None
+        self.get_logger().warn("VIO 重啟：進入全域重新定位模式")
+
+    def odom_camera(self, stamp) -> np.ndarray | None:
+        try:
+            tf = self.tf_buffer.lookup_transform("odom", self.camera_frame, Time.from_msg(stamp), Duration(seconds=0.2))
+        except TransformException:
+            return None
+        return transform_to_matrix(tf)
+
+    def global_localize(self, gray, stamp) -> str:
+        """比對全部關鍵幀，求 map 座標下的相機位姿，換算成 map → odom 錨點。回傳這次的結果（記錄用）。"""
+        if not self.keyframes:
+            return "沒有關鍵幀"
+        t_odom_cam = self.odom_camera(stamp)
+        if t_odom_cam is None:
+            return "等待 VIO 位姿"   # 新的 VIO 還沒初始化
+        kps, desc = self.orb.detectAndCompute(gray, None)
+        if desc is None:
+            return "沒有特徵點"
+        scored = []
+        for kf in self.keyframes:
+            good = [p[0] for p in self.matcher.knnMatch(desc, kf.descriptors, k=2)
+                    if len(p) == 2 and p[0].distance < 0.75 * p[1].distance]
+            scored.append((len(good), kf, good))
+        scored.sort(key=lambda x: -x[0])
+        obj, img = [], []
+        for _, kf, good in scored[:4]:
+            for m in good:
+                p3 = kf.points_map[m.trainIdx]
+                if np.all(np.isfinite(p3)):
+                    obj.append(p3)
+                    img.append(kps[m.queryIdx].pt)
+        if len(obj) < self.cfg["min_inliers"]:
+            return "匹配太少"
+        obj, img = np.array(obj, np.float64), np.array(img, np.float64)
+        ok, rvec, tvec, inliers = cv2.solvePnPRansac(obj, img, self.intr, None, reprojectionError=3.0,
+                                                     iterationsCount=300, confidence=0.99, flags=cv2.SOLVEPNP_EPNP)
+        if not ok or inliers is None or len(inliers) < self.cfg["min_inliers"]:
+            return "PnP 內點太少"
+        r, _ = cv2.Rodrigues(rvec)
+        t_map_cam = np.linalg.inv(se3(r, tvec[:, 0]))
+        anchor = t_map_cam @ np.linalg.inv(t_odom_cam)
+        anchor4 = se3(rot_z(yaw_of(anchor[:3, :3])), (anchor[0, 3], anchor[1, 3], 0.0))
+        if self.anchor_votes and not all(
+                consistent((v[:2, 3], yaw_of(v[:3, :3])), (anchor4[:2, 3], yaw_of(anchor4[:3, :3])),
+                           self.cfg["consistency_m"], self.cfg["consistency_deg"]) for v in self.anchor_votes):
+            self.anchor_votes = []
+        self.anchor_votes.append(anchor4)
+        self.get_logger().info(f"全域重新定位：內點 {len(inliers)}，一致票數 {len(self.anchor_votes)}/{self.cfg['anchor_votes']}")
+        if len(self.anchor_votes) < self.cfg["anchor_votes"]:
+            return "投票"
+        xy = np.mean([v[:2, 3] for v in self.anchor_votes], axis=0)
+        yaw = float(np.mean([yaw_of(v[:3, :3]) for v in self.anchor_votes]))
+        msg = PoseStamped()
+        msg.header.stamp, msg.header.frame_id = stamp, "map"
+        msg.pose.position.x, msg.pose.position.y = float(xy[0]), float(xy[1])
+        qx, qy, qz, qw = matrix_to_quat(rot_z(yaw))
+        msg.pose.orientation.x, msg.pose.orientation.y, msg.pose.orientation.z, msg.pose.orientation.w = qx, qy, qz, qw
+        self.anchor_pub.publish(msg)
+        self.global_mode = False
+        self.anchor_votes = []
+        self.cumulative[:] = 0.0
+        self.traveled = 0.0
+        self.fresh = True
+        self.last_vio_xy = None
+        self.get_logger().info(f"發布新錨點 ({xy[0]:.2f}, {xy[1]:.2f}, {np.degrees(yaw):.1f}°)，回到一般模式")
+        return "發布錨點"
 
     def on_info(self, msg: CameraInfo) -> None:
         if self.intr is None:
@@ -159,11 +256,19 @@ class Relocalizer(Node):
             return
         img = np.frombuffer(image.data, np.uint8).reshape(image.height, image.step)[:, : image.width * 3]
         gray = cv2.cvtColor(img.reshape(image.height, image.width, 3), cv2.COLOR_RGB2GRAY)
+        now = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if self.global_mode:
+            # VIO 重啟後：當下的 map 位姿不可信，只做全域重新定位
+            if now - self.last_try >= self.cfg["localize_period_s"]:
+                self.last_try = now
+                self.global_stats[self.global_localize(gray, msg.header.stamp)] += 1
+                if sum(self.global_stats.values()) % 10 == 0:
+                    self.get_logger().info(f"全域重新定位嘗試統計：{dict(self.global_stats)}")
+            return
         t_map_cam = self.camera_pose(msg)
         if t_map_cam is None:
             return
         depth = np.frombuffer(msg.data, np.float32).reshape(msg.height, msg.step // 4)[:, : msg.width]
-        now = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         if self.first_depth_t is None:
             self.first_depth_t = now
         if self.last_vio_xy is not None:
@@ -246,7 +351,7 @@ class Relocalizer(Node):
         shift_xy = (shift_xy + self.pending[0]) / 2
         yaw = (yaw + self.pending[1]) / 2
         self.pending = None
-        budget = self.cfg["budget_base_m"] + self.cfg["budget_per_m"] * self.traveled
+        budget = correction_budget(self.cfg, self.traveled, self.fresh)
         applied = self.cumulative[:2] + self.cfg["smoothing"] * shift_xy
         if np.linalg.norm(applied) > budget:
             self.stats["over_budget"] += 1

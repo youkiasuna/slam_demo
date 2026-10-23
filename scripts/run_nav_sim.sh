@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 階段 4 閉環測試：Gazebo → OpenVINS（即時）→ TF 橋接 → 即時建圖 → 建圖圈 → Nav2 導航到多個目標 → 評估。
 # 在 pixi 環境內執行：pixi run nav-sim
-# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）RUN_NAME FORCE_GPU
+# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）RUN_NAME FORCE_GPU
 #
 # 真值的用途只有兩個：建圖圈用它開車（代替實際上人工遙控繞場）、事後評估。
 # SLAM、建圖、Nav2 都只看相機與 IMU。
@@ -56,9 +56,13 @@ python tools/check_topics.py --timeout 90 | tee "$RUN/topic_check.json"
 
 # --- SLAM、TF、建圖 ---------------------------------------------------------
 python tools/make_openvins_config.py --manifest "$RUN/world.json" --out "$RUN/openvins" >/dev/null
-start openvins.log ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
-  -p use_sim_time:=true -p verbosity:=WARNING -p use_stereo:=false -p max_cameras:=1 \
-  -p config_path:="$RUN/openvins/estimator_config.yaml"
+# 用迴圈包住 OpenVINS：vio_guard 判定失效時會結束它，這裡自動重啟（車子靜止時由 ZUPT 初始化）
+start openvins.log bash -c 'while true; do
+  ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
+    -p use_sim_time:=true -p verbosity:=WARNING -p use_stereo:=false -p max_cameras:=1 \
+    -p config_path:="$0"
+  echo "OpenVINS 結束，1 秒後重啟"; sleep 1
+done' "$RUN/openvins/estimator_config.yaml"
 read -r sx sy syaw < <(python -c "import json;m=json.load(open('$RUN/world.json'));print(*m['start_xy_yaw'])")
 read -r ix iy iz < <(python -c "import json;m=json.load(open('$RUN/world.json'));print(*m['imu']['xyz_in_base'])")
 start tf_bridge.log python nav/slam_tf_bridge.py --ros-args -p use_sim_time:=true \
@@ -78,7 +82,7 @@ fi
 start pose_logger.log python tools/pose_logger.py --topic /slam/odom --type odometry \
   --out "$RUN/slam_base.tum" --stats "$RUN/pose_logger.json"
 start record.log ros2 bag record --use-sim-time -s mcap --storage-preset-profile zstd_fast -o "$RUN/bag" \
-  /clock /sim/truth_odom /slam/odom /cmd_vel /cmd_vel_nav /collision_monitor_state /map /tf_static /reloc/correction /camera/depth_est/status
+  /clock /sim/truth_odom /slam/odom /cmd_vel /cmd_vel_nav /collision_monitor_state /map /tf_static /reloc/correction /reloc/anchor /vio_guard/state /camera/depth_est/status
 
 # --- 建圖圈 -----------------------------------------------------------------
 echo "建圖圈開始：$(date +%T)"
@@ -114,6 +118,13 @@ fi
 
 # --- Nav2 導航 --------------------------------------------------------------
 sed "s|__BT_XML__|$ROOT/nav/config/navigate_to_pose.xml|" "$ROOT/nav/config/nav2_params.yaml" > "$RUN/nav2_params.yaml"
+GUARD="${GUARD:-1}"   # 1：VIO 健康監測與失效恢復（collision monitor → vio_guard → /cmd_vel）
+if [[ "$GUARD" == 1 ]]; then
+  sed -i "s|    cmd_vel_out_topic: cmd_vel$|    cmd_vel_out_topic: cmd_vel_safe|" "$RUN/nav2_params.yaml"
+  start vio_guard.log python nav/vio_guard.py --ros-args -p use_sim_time:=true \
+    -p openvins_match:="config_path:=$RUN/openvins/estimator_config.yaml" \
+    -p test_fault_after_nav_s:="${TEST_FAULT_S:--1.0}"
+fi
 EXCITE="${EXCITE:-0}"   # 1：導航時注入速度激勵（控制器 → excitation → collision monitor）
 if [[ "$EXCITE" == 1 ]]; then
   sed -i "s|    cmd_vel_in_topic: cmd_vel_nav|    cmd_vel_in_topic: cmd_vel_exc|" "$RUN/nav2_params.yaml"
@@ -138,6 +149,7 @@ if ! nav2_ready; then
   nav2_ready || echo "Nav2 重啟後仍未就緒" | tee -a "$RUN/nav2_restart.txt"
 fi
 set +e
+ros2 topic pub --once /vio_guard/nav_started std_msgs/msg/Empty "{}" > /dev/null 2>&1 || true
 python nav/run_goals.py --goals "$GOALS" --out "$RUN/goals_log.json" --timeout 150
 nav_rc=$?
 set -e

@@ -9,3 +9,4 @@ __pycache__/
 *.mp4
 *.mcap
 phone/certs/
+firmware/esp32_car/secrets.h

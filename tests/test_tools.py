@@ -147,3 +147,14 @@ def test_availability_counts_late_start():
     half = PoseTrajectory3D(poses_se3=est.poses_se3[300:], timestamps=est.timestamps[300:])
     report, _ = eval_slam.evaluate(truth, half, head_align_s=15, gap_s=0.5)
     assert report["availability"] == pytest.approx(0.5, abs=0.02)
+
+
+def test_fault_injector_jitter_keeps_order():
+    import numpy as np
+
+    from fault_injector import jittered
+
+    t = np.arange(0, 2_000_000_000, 5_000_000, dtype=np.int64)   # 200 Hz、2 秒
+    out = jittered(t, 5.0, np.random.default_rng(0))
+    assert np.all(np.diff(out) > 0)
+    assert 3.0 < np.std(out - t) / 1e6 < 7.0

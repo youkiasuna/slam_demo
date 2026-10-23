@@ -3,11 +3,12 @@
 輸入：SLAM 的 IMU 位姿（nav_msgs/Odometry，frame 為 SLAM 的 global）。
 輸出：
   TF map → odom      由已知出發點決定（SLAM 的 global 視為 odom）；收到 /reloc/correction 時平滑套用修正
-  TF odom → base_link 每筆 SLAM 位姿（z 平移調整成 odom 的 z = 0 為地面）
-  TF odom → vio_global 靜態：VIO 原本的 global 座標（VIO 3D 特徵點用這個座標系）
+  TF odom → base_link 每筆 SLAM 位姿，平面約束：z 固定為 base_link 離地高度，其餘 5 個自由度照 VIO
+  TF odom → vio_global 每筆一起發布，只有 z 平移：VIO 原本的 global 座標（VIO 3D 特徵點用這個座標系），
+                       使 vio_global → base_link 恰好等於 VIO 的原始位姿
 
-VIO 的 global 原點是 IMU 初始化時的位置，z = 0 在 IMU 高度而不是地面；建圖與障礙層的高度門檻都假設
-z = 0 是地面，所以用已知的 base_link 離地高度把 odom 往下移（更新紀錄 013）。
+建圖與障礙層的高度門檻都假設 z = 0 是地面。VIO 的 global 原點在 IMU 初始化的位置，而且 z 會漂移
+（更新紀錄 014：導航中漂了 0.16 m，地板被當成障礙物），所以室內平地上直接把 base_link 的高度固定。
   /slam/odom          nav_msgs/Odometry（odom → base_link）
 
 SLAM 初始化時車子靜止在出發點，所以用第一筆位姿把 global 對齊到地圖：只對齊航向與平移（4 自由度），
@@ -21,10 +22,11 @@ import math
 import numpy as np
 import rclpy
 from geometry_msgs.msg import PoseStamped, TransformStamped
+from std_msgs.msg import Bool, Empty
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
-from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
+from tf2_ros import TransformBroadcaster
 
 
 def quat_to_matrix(q) -> np.ndarray:
@@ -67,6 +69,13 @@ def map_from_global(t_global_base: np.ndarray, start_xy_yaw: tuple[float, float,
     return se3(r, p)
 
 
+def planar_odom(t_vio_base: np.ndarray, base_height: float) -> tuple[np.ndarray, np.ndarray]:
+    """回傳 (T_odom_vio, T_odom_base)。T_odom_vio 只有 z 平移，讓 base_link 的 z 等於離地高度；
+    T_odom_vio⁻¹ · T_odom_base 恰好是 VIO 的原始位姿。"""
+    t_odom_vio = se3(np.eye(3), (0.0, 0.0, base_height - t_vio_base[2, 3]))
+    return t_odom_vio, t_odom_vio @ t_vio_base
+
+
 def blend_correction(full: np.ndarray, alpha: float, t_map_global: np.ndarray) -> np.ndarray:
     """套用 alpha 比例的 4 自由度修正：alpha = 1 為完整修正，0 為不修正。"""
     yaw = yaw_of(full[:3, :3])
@@ -102,16 +111,34 @@ class SlamTfBridge(Node):
         self.start = tuple(self.get_parameter("start_xy_yaw").value)
         self.t_map_global = None
         self.tf = TransformBroadcaster(self)
-        self.static_tf = StaticTransformBroadcaster(self)
         self.odom_pub = self.create_publisher(Odometry, "/slam/odom", 20)
         self.smoothing = self.get_parameter("correction_smoothing").value
         self.min_period = 1.0 / self.get_parameter("max_rate_hz").value
         self.last_stamp = -1.0
         self.base_height = self.get_parameter("base_height_m").value
-        self.z_offset = None
         self.create_subscription(Odometry, self.get_parameter("slam_odom_topic").value, self.on_slam, 50)
         self.create_subscription(PoseStamped, "/reloc/correction", self.on_correction, 10)
+        # VIO 重啟後的重新錨定（vio_guard → reset；relocalizer → anchor）
+        self.anchored = True
+        self.anchored_pub = self.create_publisher(Bool, "/slam/anchored", 10)
+        self.create_subscription(Empty, "/vio_guard/reset", self.on_reset, 10)
+        self.create_subscription(PoseStamped, "/reloc/anchor", self.on_anchor, 10)
         self.corrections = 0
+
+    def on_reset(self, _msg: Empty) -> None:
+        """VIO 重啟：新的 global 座標與舊的無關，保留目前的 map → odom 直到收到新錨點。"""
+        self.anchored = False
+        self.last_stamp = -1.0
+        self.anchored_pub.publish(Bool(data=False))
+        self.get_logger().warn("VIO 重啟，等待重新錨定")
+
+    def on_anchor(self, msg: PoseStamped) -> None:
+        """relocalizer 在全域模式求得的 map → odom（4 自由度）。"""
+        q, p = msg.pose.orientation, msg.pose.position
+        self.t_map_global = se3(rot_z(yaw_of(quat_to_matrix(q))), (p.x, p.y, 0.0))
+        self.anchored = True
+        self.anchored_pub.publish(Bool(data=True))
+        self.get_logger().info(f"重新錨定：map → odom = ({p.x:.2f}, {p.y:.2f})")
 
     def on_correction(self, msg: PoseStamped) -> None:
         """重新定位的修正量（左乘到 map 座標）；只取航向與平移，依 smoothing 部分套用。"""
@@ -129,20 +156,15 @@ class SlamTfBridge(Node):
             return
         self.last_stamp = stamp
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
-        t_global_base = se3(quat_to_matrix(q), (p.x, p.y, p.z)) @ self.t_imu_base
-        if self.z_offset is None:
-            # 初始化時車子靜止在地面上：讓 base_link 的 z 等於離地高度
-            self.z_offset = self.base_height - t_global_base[2, 3]
-            shift = se3(np.eye(3), (0.0, 0.0, -self.z_offset))
-            self.static_tf.sendTransform(to_transform(shift, "odom", "vio_global", msg.header.stamp))
-        t_global_base = t_global_base.copy()
-        t_global_base[2, 3] += self.z_offset          # 以下的 global 指 odom（z = 0 為地面）
-        if self.t_map_global is None:
+        t_odom_vio, t_global_base = planar_odom(se3(quat_to_matrix(q), (p.x, p.y, p.z)) @ self.t_imu_base,
+                                                self.base_height)   # 以下的 global 指 odom（z = 0 為地面）
+        if self.t_map_global is None and self.anchored:
             self.t_map_global = map_from_global(t_global_base, self.start)
-            self.get_logger().info(f"map → odom 已設定（出發點 {self.start}，高度修正 {self.z_offset:+.3f} m）")
+            self.get_logger().info(f"map → odom 已設定（出發點 {self.start}，高度修正 {t_odom_vio[2, 3]:+.3f} m）")
         self.last_global_base = t_global_base
         self.tf.sendTransform([to_transform(self.t_map_global, "map", "odom", msg.header.stamp),
-                               to_transform(t_global_base, "odom", "base_link", msg.header.stamp)])
+                               to_transform(t_global_base, "odom", "base_link", msg.header.stamp),
+                               to_transform(t_odom_vio, "odom", "vio_global", msg.header.stamp)])
         odom = Odometry()
         odom.header.stamp = msg.header.stamp
         odom.header.frame_id, odom.child_frame_id = "odom", "base_link"

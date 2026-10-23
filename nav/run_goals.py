@@ -18,6 +18,8 @@ from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.parameter import Parameter
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from std_msgs.msg import String
 
 STATUS = {GoalStatus.STATUS_SUCCEEDED: "succeeded", GoalStatus.STATUS_ABORTED: "aborted",
           GoalStatus.STATUS_CANCELED: "canceled"}
@@ -27,6 +29,22 @@ class GoalRunner(Node):
     def __init__(self):
         super().__init__("goal_runner", parameter_overrides=[Parameter("use_sim_time", value=True)])
         self.client = ActionClient(self, NavigateToPose, "navigate_to_pose")
+        # vio_guard 的狀態：恢復期間不送新目標；目標若在恢復期間失敗，恢復後重送
+        self.guard_state = "ok"
+        self.recovered_during_goal = False
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
+        self.create_subscription(String, "/vio_guard/state", self.on_guard, latched)
+
+    def on_guard(self, msg: String) -> None:
+        if msg.data != "ok":
+            self.recovered_during_goal = True
+        self.guard_state = msg.data
+
+    def wait_until_healthy(self, timeout_s: float = 120.0) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while self.guard_state != "ok" and time.monotonic() < deadline:
+            rclpy.spin_once(self, timeout_sec=0.2)
+        return self.guard_state == "ok"
 
     def now_s(self) -> float:
         return self.get_clock().now().nanoseconds * 1e-9
@@ -80,12 +98,26 @@ def main() -> int:
     results = []
     for x, y in goals:
         node.get_logger().info(f"前往 ({x:.2f}, {y:.2f})")
-        for attempt in range(6):   # Nav2 剛啟動時可能還沒進入 active，會拒絕目標
+        recoveries = 0
+        for attempt in range(8):
+            node.wait_until_healthy()
+            node.recovered_during_goal = False
             r = node.go(x, y, args.timeout)
-            if r["status"] != "rejected":
-                break
-            node.get_logger().warn("目標被拒絕，5 秒後重試")
-            time.sleep(5.0)
+            if r["status"] == "rejected":   # Nav2 剛啟動時可能還沒進入 active
+                node.get_logger().warn("目標被拒絕，5 秒後重試")
+                time.sleep(5.0)
+                continue
+            if r["status"] != "succeeded":
+                # guard 的狀態可能比 Nav2 的 abort 晚到，稍等再判斷
+                end = time.monotonic() + 2.0
+                while time.monotonic() < end:
+                    rclpy.spin_once(node, timeout_sec=0.1)
+            if r["status"] != "succeeded" and node.recovered_during_goal and recoveries < 2:
+                recoveries += 1
+                node.get_logger().warn("目標在 VIO 恢復期間失敗，等恢復後重送")
+                continue
+            break
+        r["vio_recoveries"] = recoveries
         node.get_logger().info(f"  → {r['status']}（{r['end_s'] - r['start_s']:.1f} s）")
         results.append(r)
         args.out.write_text(json.dumps({"results": results}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

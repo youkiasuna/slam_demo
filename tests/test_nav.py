@@ -9,7 +9,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 import eval_nav  # noqa: E402
-from nav.slam_tf_bridge import map_from_global, matrix_to_quat, quat_to_matrix, rot_z, se3, yaw_of  # noqa: E402
+from nav.slam_tf_bridge import (map_from_global, matrix_to_quat, planar_odom, quat_to_matrix, rot_z, se3,  # noqa: E402
+                                 to_transform, yaw_of)
 
 MANIFEST = {"room_half_m": 4.0, "obstacles": [{"x": 0.0, "y": 0.0, "sx": 1.0, "sy": 1.0}]}
 
@@ -100,3 +101,78 @@ def test_consistent_corrections():
     assert consistent((np.array([0.3, 0.1]), 0.02), (np.array([0.35, 0.05]), 0.03), 0.15, 3.0)
     assert not consistent((np.array([0.3, 0.1]), 0.02), (np.array([0.6, 0.1]), 0.02), 0.15, 3.0)
     assert not consistent((np.array([0.0, 0.0]), 0.0), (np.array([0.0, 0.0]), math.radians(10)), 0.15, 3.0)
+
+
+def test_speed_mismatch_detector():
+    from nav.vio_guard import SpeedMismatchDetector
+    d = SpeedMismatchDetector(window_s=1.5, margin=0.15)
+    # 正常：VIO 與指令相符
+    for k in range(40):
+        t = k * 0.05
+        d.add_vio(t, 0.20)
+        d.add_cmd(t, 0.18)
+    assert not d.faulty()
+    # 車子停了（指令 0），VIO 還以為在動
+    d.reset()
+    for k in range(40):
+        t = 10 + k * 0.05
+        d.add_vio(t, 0.36)
+        d.add_cmd(t, 0.0)
+    assert d.faulty()
+    # 資料時間太短不判定
+    d.reset()
+    for k in range(10):
+        d.add_vio(20 + k * 0.02, 0.5)
+        d.add_cmd(20 + k * 0.02, 0.0)
+    assert not d.faulty()
+
+
+def test_kill_matching_spares_unrelated_processes():
+    """只結束 run_subscribe_msckf 且含設定路徑的程序；同樣含路徑的其他程序（例如 vio_guard 自己）不動。"""
+    import subprocess
+    import time
+
+    from nav.vio_guard import kill_matching
+
+    cfg = "/tmp/slam_demo_test_kill/estimator_config.yaml"
+    sleeper = "import time; time.sleep(30)"
+    target = subprocess.Popen(["bash", "-c", f"exec -a run_subscribe_msckf {sys.executable} -c '{sleeper}' config_path:={cfg}"])
+    bystander = subprocess.Popen([sys.executable, "-c", sleeper, f"openvins_match:=config_path:={cfg}"])
+    try:
+        time.sleep(0.2)
+        killed = kill_matching(f"config_path:={cfg}")
+        assert killed == [target.pid]
+        assert target.wait(timeout=5) != 0
+        assert bystander.poll() is None
+    finally:
+        for p in (target, bystander):
+            p.kill()
+            p.wait()
+
+
+def test_correction_budget_fresh_window():
+    from nav.relocalizer import correction_budget
+
+    cfg = {"budget_base_m": 0.3, "budget_per_m": 0.03, "fresh_budget_per_m": 0.08, "fresh_window_m": 20.0}
+    assert correction_budget(cfg, 10.0, False) == pytest.approx(0.6)
+    assert correction_budget(cfg, 10.0, True) == pytest.approx(1.1)
+    # 超過視窗後恢復一般成長率
+    assert correction_budget(cfg, 30.0, True) - correction_budget(cfg, 20.0, True) == pytest.approx(0.3)
+
+
+def test_planar_odom_tf_chain():
+    """base_link 高度固定為離地高度；經由 TF 查 vio_global → base_link 要等於 VIO 原始位姿（更新紀錄 014 修正方向錯誤）。"""
+    from builtin_interfaces.msg import Time
+    from tf2_ros import Buffer
+
+    t_vio_base = se3(rot_z(0.3) @ np.array([[1, 0, 0], [0, math.cos(0.05), -math.sin(0.05)], [0, math.sin(0.05), math.cos(0.05)]]),
+                     (1.0, 2.0, -0.21))   # z 已漂移
+    t_odom_vio, t_odom_base = planar_odom(t_vio_base, 0.067)
+    assert t_odom_base[2, 3] == pytest.approx(0.067)
+    np.testing.assert_allclose(t_odom_base[:3, :3], t_vio_base[:3, :3])
+    stamp = Time(sec=1)
+    buf = Buffer()
+    buf.set_transform(to_transform(t_odom_vio, "odom", "vio_global", stamp), "test")
+    buf.set_transform(to_transform(t_odom_base, "odom", "base_link", stamp), "test")
+    tr = buf.lookup_transform("vio_global", "base_link", stamp).transform.translation
+    np.testing.assert_allclose([tr.x, tr.y, tr.z], t_vio_base[:3, 3], atol=1e-9)
