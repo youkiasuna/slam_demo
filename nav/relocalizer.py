@@ -4,6 +4,11 @@
 定位階段：定期拿當下影像與附近關鍵幀匹配 → 由關鍵幀深度得到 3D 點 → PnP 求當下相機在 map 座標的位姿 →
 與 VIO 推得的位姿比較，得到修正量（只修航向與平移，4 自由度，保留 VIO 的重力方向）→ 發布新的 map → odom。
 
+錯誤修正的防線（更新紀錄 011）：
+  - 一致性：連續兩次的解彼此吻合（consistency_m、consistency_deg 內）才接受，發布兩者平均
+  - 累計上限：累計修正量 ≤ budget_base_m + budget_per_m × 行駛距離（VIO 合理的漂移量）
+  - 關鍵幀暖機：深度開始輸出後的前 keyframe_warmup_s 秒不存關鍵幀（單目深度的尺度係數還在收斂）
+
 切換：ros2 service call /relocalizer/localize std_srvs/srv/SetBool "{data: true}"
 深度來源與建圖相同（模擬時為真值深度，部署時為校正後的單目深度）。
 """
@@ -52,6 +57,12 @@ def correction_4dof(t_map_cam_reloc: np.ndarray, t_map_cam_vio: np.ndarray) -> n
     return se3(r, t)
 
 
+def consistent(a, b, max_m: float, max_deg: float) -> bool:
+    """兩次修正 (shift_xy, yaw) 是否吻合。"""
+    return (float(np.linalg.norm(np.asarray(a[0]) - np.asarray(b[0]))) <= max_m
+            and abs(math.degrees(math.atan2(math.sin(a[1] - b[1]), math.cos(a[1] - b[1])))) <= max_deg)
+
+
 def needs_keyframe(t_map_cam: np.ndarray, last: np.ndarray | None, dist_m: float, angle_deg: float) -> bool:
     if last is None:
         return True
@@ -77,9 +88,21 @@ class Relocalizer(Node):
         p("max_correction_m", 1.5)
         p("max_correction_deg", 20.0)
         p("smoothing", 0.5)
+        p("consistency_m", 0.15)
+        p("consistency_deg", 3.0)
+        p("budget_base_m", 0.3)
+        p("budget_per_m", 0.03)
+        p("keyframe_warmup_s", 10.0)
         g = lambda name: self.get_parameter(name).value
         self.cfg = {k: g(k) for k in ("keyframe_dist_m", "keyframe_angle_deg", "localize_period_s", "search_radius_m",
-                                      "min_inliers", "max_correction_m", "max_correction_deg", "smoothing")}
+                                      "min_inliers", "max_correction_m", "max_correction_deg", "smoothing",
+                                      "consistency_m", "consistency_deg", "budget_base_m", "budget_per_m",
+                                      "keyframe_warmup_s")}
+        self.pending = None            # 上一次通過其他檢查、等待第二次確認的修正 (shift_xy, yaw)
+        self.cumulative = np.zeros(3)  # 累計已發布的修正 (x, y, yaw)
+        self.traveled = 0.0
+        self.last_vio_xy = None
+        self.first_depth_t = None
         self.camera_frame = g("camera_frame")
         self.orb = cv2.ORB_create(nfeatures=1000, fastThreshold=12)
         self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
@@ -89,7 +112,7 @@ class Relocalizer(Node):
         self.images: dict[int, np.ndarray] = {}
         self.last_kf_pose = None
         self.last_try = -math.inf
-        self.stats = {"attempts": 0, "accepted": 0, "rejected": 0}
+        self.stats = {"attempts": 0, "accepted": 0, "rejected": 0, "inconsistent": 0, "over_budget": 0}
         self.tf_buffer = Buffer(cache_time=Duration(seconds=10.0))
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.pub = self.create_publisher(PoseStamped, "/reloc/correction", 10)
@@ -139,11 +162,18 @@ class Relocalizer(Node):
         if t_map_cam is None:
             return
         depth = np.frombuffer(msg.data, np.float32).reshape(msg.height, msg.step // 4)[:, : msg.width]
+        now = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if self.first_depth_t is None:
+            self.first_depth_t = now
+        if self.last_vio_xy is not None:
+            self.traveled += float(np.linalg.norm(t_map_cam[:2, 3] - self.last_vio_xy))
+        self.last_vio_xy = t_map_cam[:2, 3].copy()
         if not self.localizing:
+            if now - self.first_depth_t < self.cfg["keyframe_warmup_s"]:
+                return
             if needs_keyframe(t_map_cam, self.last_kf_pose, self.cfg["keyframe_dist_m"], self.cfg["keyframe_angle_deg"]):
                 self.add_keyframe(gray, depth, t_map_cam)
             return
-        now = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         if now - self.last_try >= self.cfg["localize_period_s"]:
             self.last_try = now
             self.localize(gray, t_map_cam, msg.header.stamp)
@@ -204,6 +234,27 @@ class Relocalizer(Node):
             self.stats["rejected"] += 1
             self.get_logger().warn(f"修正量過大，忽略（{shift:.2f} m、{dyaw:.1f}°、內點 {len(idx)}）")
             return
+        # 以車子目前位置為中心的修正：平移 shift_xy、旋轉 yaw
+        shift_xy = corr[:2, 3] + corr[:2, :2] @ here[:2] - here[:2]
+        yaw = yaw_of(corr[:3, :3])
+        if self.pending is None or not consistent(self.pending, (shift_xy, yaw),
+                                                  self.cfg["consistency_m"], self.cfg["consistency_deg"]):
+            self.pending = (shift_xy, yaw)
+            self.stats["inconsistent"] += 1
+            return
+        shift_xy = (shift_xy + self.pending[0]) / 2
+        yaw = (yaw + self.pending[1]) / 2
+        self.pending = None
+        budget = self.cfg["budget_base_m"] + self.cfg["budget_per_m"] * self.traveled
+        applied = self.cumulative[:2] + self.cfg["smoothing"] * shift_xy
+        if np.linalg.norm(applied) > budget:
+            self.stats["over_budget"] += 1
+            self.get_logger().warn(f"累計修正 {np.linalg.norm(applied):.2f} m 超過上限 {budget:.2f} m，忽略")
+            return
+        self.cumulative[:2] = applied
+        self.cumulative[2] += self.cfg["smoothing"] * yaw
+        r = rot_z(yaw)
+        corr = se3(r, np.array([*(here[:2] + shift_xy), 0.0]) - r @ np.array([here[0], here[1], 0.0]))
         self.stats["accepted"] += 1
         msg = PoseStamped()
         msg.header.stamp, msg.header.frame_id = stamp, "map"

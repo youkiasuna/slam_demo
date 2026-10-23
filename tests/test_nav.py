@@ -93,3 +93,10 @@ def test_excitation_keeps_curvature():
     assert min(ks) == pytest.approx(0.5, abs=0.02) and max(ks) == pytest.approx(1.5, abs=0.02)
     v, w, k = 0.18, 0.3, ks[7]
     assert (w * k) / (v * k) == pytest.approx(w / v)   # 曲率不變
+
+
+def test_consistent_corrections():
+    from nav.relocalizer import consistent
+    assert consistent((np.array([0.3, 0.1]), 0.02), (np.array([0.35, 0.05]), 0.03), 0.15, 3.0)
+    assert not consistent((np.array([0.3, 0.1]), 0.02), (np.array([0.6, 0.1]), 0.02), 0.15, 3.0)
+    assert not consistent((np.array([0.0, 0.0]), 0.0), (np.array([0.0, 0.0]), math.radians(10)), 0.15, 3.0)
