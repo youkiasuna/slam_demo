@@ -87,6 +87,8 @@ def main() -> int:
         new_stamps = jittered(new_stamps, args.imu_jitter_ms, rng)
     out = []
     for k, i in enumerate(imu_idx):
+        if new_stamps[k] <= 0:   # 模擬時間從 0 開始：開頭幾筆加上抖動或負偏移後會變負數，ROS 時間不接受
+            continue
         set_stamp(imu_msgs[k], int(new_stamps[k]))
         # 錄影時間跟著時間戳走，播放順序才會和新的時間戳一致
         out.append((IMU, serialize_message(imu_msgs[k]), int(records[i][2] + new_stamps[k] - imu_stamps[k])))

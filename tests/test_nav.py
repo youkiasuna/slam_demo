@@ -176,3 +176,16 @@ def test_planar_odom_tf_chain():
     buf.set_transform(to_transform(t_odom_base, "odom", "base_link", stamp), "test")
     tr = buf.lookup_transform("vio_global", "base_link", stamp).transform.translation
     np.testing.assert_allclose([tr.x, tr.y, tr.z], t_vio_base[:3, 3], atol=1e-9)
+
+
+def test_partial_loop_correction():
+    from nav.slam_tf_bridge import partial_loop_correction
+
+    c, s, yaw = (1.0, -2.0), (0.3, -0.4), math.radians(5.0)
+    np.testing.assert_allclose(partial_loop_correction(c, s, yaw, 0.0), np.eye(4), atol=1e-12)
+    full = partial_loop_correction(c, s, yaw, 1.0)
+    # 迴環位置本身被平移 s，航向轉 yaw
+    np.testing.assert_allclose(full @ np.array([1.0, -2.0, 0.5, 1.0]), [1.3, -2.4, 0.5, 1.0], atol=1e-12)
+    assert yaw_of(full[:3, :3]) == pytest.approx(yaw)
+    half = partial_loop_correction(c, s, yaw, 0.5)
+    np.testing.assert_allclose(half @ np.array([1.0, -2.0, 0.0, 1.0]), [1.15, -2.2, 0.0, 1.0], atol=1e-12)

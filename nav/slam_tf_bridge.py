@@ -76,6 +76,15 @@ def planar_odom(t_vio_base: np.ndarray, base_height: float) -> tuple[np.ndarray,
     return t_odom_vio, t_odom_vio @ t_vio_base
 
 
+def partial_loop_correction(center_xy, shift_xy, yaw: float, f: float) -> np.ndarray:
+    """迴環修正的部分套用（4 自由度，左乘到 map 座標）。完整修正 D 把 p 映到 c + s + R(p − c)，
+    c 是偵測到迴環時車子的位置；比例 f 時用 c + f·s + R(f·yaw)(p − c)。f = 0 不動，f = 1 為完整修正。
+    建圖圈上的位姿依走過的距離比例 f 修正（漂移大致隨距離累積）。"""
+    c = np.array([center_xy[0], center_xy[1], 0.0])
+    r = rot_z(f * yaw)
+    return se3(r, c + f * np.array([shift_xy[0], shift_xy[1], 0.0]) - r @ c)
+
+
 def blend_correction(full: np.ndarray, alpha: float, t_map_global: np.ndarray) -> np.ndarray:
     """套用 alpha 比例的 4 自由度修正：alpha = 1 為完整修正，0 為不修正。"""
     yaw = yaw_of(full[:3, :3])

@@ -4,7 +4,8 @@
 在 pixi depth 環境執行（同時有 ROS 與 PyTorch）：
   pixi run -e depth python depth/live_depth_node.py --ros-args -p use_sim_time:=true
 
-訂閱：/camera/image_raw、/camera/camera_info、/ov_msckf/points_slam、/ov_msckf/points_msckf、TF
+訂閱：/camera/image_raw、/camera/camera_info、/ov_msckf/points_slam、/ov_msckf/points_msckf、TF、/vio_guard/reset
+校正用最近 points_window_s 秒累積的 VIO 3D 點（只用最新一筆時每張只有 4–8 個點投影得進畫面，更新紀錄 015）。
 發布：/camera/depth_est（32FC1，frame camera_optical_frame，時間戳與輸入影像相同）
       /camera/depth_est/status（std_msgs/String，JSON：推論時間、校正係數、使用的特徵點數）
 """
@@ -15,6 +16,7 @@ import json
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -25,7 +27,7 @@ from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image, PointCloud2
 from sensor_msgs_py import point_cloud2
-from std_msgs.msg import String
+from std_msgs.msg import Empty, String
 from tf2_ros import Buffer, TransformException, TransformListener
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,13 +52,15 @@ class LiveDepth(Node):
         p("process_res", 378)   # VIO 校正後各解析度精度幾乎相同（更新紀錄 010），用最快的
         p("rescale", True)
         p("smoothing", 0.3)
+        p("points_window_s", 1.0)   # 離線比較：0 s AbsRel 0.155、1 s 0.105、2 s 0.108、4 s 0.110（更新紀錄 015）
         p("torch_threads", 2)   # PyTorch 預設用滿所有核心，會和 OpenVINS 搶 CPU（更新紀錄 013）
         g = lambda name: self.get_parameter(name).value
         self.camera_frame, self.vio_frame = g("camera_frame"), g("vio_frame")
         self.process_res, self.rescale, self.smoothing = g("process_res"), g("rescale"), g("smoothing")
         self.k = None
         self.latest_image = None
-        self.points = {}
+        self.points: deque[tuple[float, np.ndarray]] = deque()   # (時間戳, VIO global 座標的 3D 點)
+        self.points_window = g("points_window_s")
         self.scale = None
         self.lock = threading.Lock()
         import cv2
@@ -73,7 +77,9 @@ class LiveDepth(Node):
         self.create_subscription(CameraInfo, g("camera_info_topic"), self.on_info, 10)
         self.create_subscription(Image, g("image_topic"), self.on_image, qos_profile_sensor_data)
         for topic in ("/ov_msckf/points_slam", "/ov_msckf/points_msckf"):
-            self.create_subscription(PointCloud2, topic, lambda m, t=topic: self.on_points(t, m), 10)
+            self.create_subscription(PointCloud2, topic, self.on_points, 10)
+        # VIO 重啟後座標系換了，累積的點不能再用
+        self.create_subscription(Empty, "/vio_guard/reset", lambda _m: self.points.clear(), 10)
         self.create_timer(1.0 / g("rate_hz"), self.tick)
         self.get_logger().info("就緒")
 
@@ -85,9 +91,12 @@ class LiveDepth(Node):
         with self.lock:
             self.latest_image = msg
 
-    def on_points(self, topic: str, msg: PointCloud2) -> None:
+    def on_points(self, msg: PointCloud2) -> None:
         pts = point_cloud2.read_points_numpy(msg, field_names=("x", "y", "z"), skip_nans=True)
-        self.points[topic] = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+        t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        self.points.append((t, np.asarray(pts, dtype=np.float64).reshape(-1, 3)))
+        while self.points and t - self.points[0][0] > self.points_window:
+            self.points.popleft()
 
     def tick(self) -> None:
         with self.lock:
@@ -106,7 +115,7 @@ class LiveDepth(Node):
             try:
                 tf = self.tf_buffer.lookup_transform(self.vio_frame, self.camera_frame, Time.from_msg(msg.header.stamp),
                                                      Duration(seconds=0.1))
-                pts = np.concatenate(list(self.points.values()))
+                pts = np.concatenate([q for _, q in list(self.points)])
                 intr = (self.k[0, 0], self.k[1, 1], self.k[0, 2], self.k[1, 2])
                 raw, n = frame_scale(pts, transform_to_matrix(tf), depth, intr)
             except TransformException:

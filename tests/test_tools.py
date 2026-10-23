@@ -158,3 +158,38 @@ def test_fault_injector_jitter_keeps_order():
     out = jittered(t, 5.0, np.random.default_rng(0))
     assert np.all(np.diff(out) > 0)
     assert 3.0 < np.std(out - t) / 1e6 < 7.0
+
+
+def test_calibrate_camera_recovers_synthetic_intrinsics():
+    import cv2
+
+    from calibrate_camera import board_points, calibrate, detect
+
+    w, h, cols, rows, sq = 640, 480, 9, 6, 0.03
+    k = np.array([[500.0, 0, 322.0], [0, 500.0, 238.0], [0, 0, 1]])
+    # 棋盤格貼圖：每格 40 像素，外圍留一格白邊
+    px = 40
+    tex = np.full(((rows + 3) * px, (cols + 3) * px), 255, np.uint8)
+    for i in range(rows + 1):
+        for j in range(cols + 1):
+            if (i + j) % 2 == 0:
+                tex[(i + 1) * px:(i + 2) * px, (j + 1) * px:(j + 2) * px] = 0
+    # 貼圖像素 → 棋盤座標（公尺）：內角點 (0,0) 在貼圖 (2px, 2px)
+    tex_to_board = np.array([[sq / px, 0, -2 * sq], [0, sq / px, -2 * sq], [0, 0, 1]])
+    rng = np.random.default_rng(0)
+    corners = []
+    for _ in range(15):
+        rvec = rng.normal(0, 0.35, 3)
+        tvec = np.array([rng.uniform(-0.15, 0.0), rng.uniform(-0.1, 0.0), rng.uniform(0.45, 0.7)])
+        r, _ = cv2.Rodrigues(rvec)
+        hom = k @ np.column_stack([r[:, 0], r[:, 1], tvec]) @ tex_to_board
+        img = cv2.warpPerspective(tex, hom, (w, h), borderValue=255)
+        c = detect(img, cols, rows)
+        if c is not None:
+            corners.append(c)
+    assert len(corners) >= 10
+    res = calibrate(corners, cols, rows, sq, (w, h))
+    assert res["fx"] == pytest.approx(500.0, rel=0.01)
+    assert res["cx"] == pytest.approx(322.0, abs=3.0)
+    assert res["rms_px"] < 0.5
+    assert board_points(cols, rows, sq)[-1, 0] == pytest.approx(8 * sq)

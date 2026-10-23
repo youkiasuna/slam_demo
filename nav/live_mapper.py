@@ -7,19 +7,25 @@
 兩者在不同執行緒。否則整合跟不上深度頻率時，訊息在佇列裡堆積，點雲會晚 1–2 秒，
 collision monitor 判定來源過期而反覆煞車（更新紀錄 012）。
 
+迴環修正：建圖圈期間每張整合過的深度另存一份降取樣（每 4 像素取 1，float16）與位姿；收到 /reloc/loop_closed
+後依走過的距離比例修正位姿，從頭重建地圖（與 relocalizer 修正關鍵幀用同一個公式）。
+
 深度來源由參數決定：模擬時可用 Gazebo 真值深度（上限基準），部署時改成單目深度模型的輸出。
 相機位姿從 TF 查，所以位姿來源就是 slam_tf_bridge 發布的 SLAM 位姿。
 """
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
 import rclpy
 from nav_msgs.msg import OccupancyGrid
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, String
 from rclpy.duration import Duration
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
@@ -32,7 +38,21 @@ from tf2_ros import Buffer, TransformException, TransformListener
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mapping.occupancy import GridSpec, MapperParams, OccupancyMapper  # noqa: E402
-from nav.slam_tf_bridge import quat_to_matrix, se3  # noqa: E402
+from nav.slam_tf_bridge import partial_loop_correction, quat_to_matrix, se3  # noqa: E402
+
+RECORD_STRIDE = 4   # 迴環重建用的深度降取樣倍數
+
+
+def record_depth(depth: np.ndarray) -> np.ndarray:
+    """每 RECORD_STRIDE 像素取一點（從第 0 個像素起），float16 省記憶體。
+    重播時 pixel_stride 為原本的 1/RECORD_STRIDE（8 → 2），取到的正好是原圖第 4 + 8k 個像素，與即時建圖相同。"""
+    return depth[::RECORD_STRIDE, ::RECORD_STRIDE].astype(np.float16)
+
+
+def record_intrinsics(intrinsics: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+    """降取樣後影像的內參：原像素 S·i 對應新像素 i。"""
+    fx, fy, cx, cy = intrinsics
+    return fx / RECORD_STRIDE, fy / RECORD_STRIDE, cx / RECORD_STRIDE, cy / RECORD_STRIDE
 
 
 def transform_to_matrix(tf) -> np.ndarray:
@@ -58,6 +78,7 @@ class LiveMapper(Node):
         self.declare_parameter("integrate_period", 0.2)
         self.declare_parameter("cloud_stride", 8)
         self.declare_parameter("cloud_max_range", 3.0)
+        self.declare_parameter("record_max_frames", 3000)   # 約 10 分鐘（5 Hz），每張約 38 KB
         g = lambda name: self.get_parameter(name).value
         self.spec = GridSpec(g("resolution"), tuple(g("origin_xy")), tuple(int(v) for v in g("size_xy")))
         self.mapper = OccupancyMapper(self.spec, MapperParams(pixel_stride=g("pixel_stride"), max_range=g("max_range")))
@@ -80,6 +101,11 @@ class LiveMapper(Node):
         self.create_timer(g("integrate_period"), self.integrate_latest, callback_group=map_group)
         self.create_timer(g("publish_period"), self.publish_map, callback_group=map_group)
         self.skipped = 0
+        # 迴環修正用的紀錄：(降取樣深度, T_map_cam, base 的 xy, 走過的距離)
+        self.record: list[tuple[np.ndarray, np.ndarray, np.ndarray, float]] = []
+        self.recording = True
+        self.record_max = g("record_max_frames")
+        self.create_subscription(String, "/reloc/loop_closed", self.on_loop_closed, 10, callback_group=map_group)
 
     def on_info(self, msg: CameraInfo) -> None:
         if self.intrinsics is None:
@@ -117,9 +143,35 @@ class LiveMapper(Node):
         except TransformException:
             self.skipped += 1
             return
-        self.mapper.integrate(depth, self.intrinsics, transform_to_matrix(t_cam))
+        t_map_cam = transform_to_matrix(t_cam)
+        self.mapper.integrate(depth, self.intrinsics, t_map_cam)
         base = transform_to_matrix(t_base)
         self.mapper.mark_free_disk((base[0, 3], base[1, 3]), self.robot_radius)
+        if self.recording and len(self.record) < self.record_max:
+            xy = base[:2, 3].copy()
+            dist = self.record[-1][3] + float(np.linalg.norm(xy - self.record[-1][2])) if self.record else 0.0
+            self.record.append((record_depth(depth), t_map_cam, xy, dist))
+
+    def on_loop_closed(self, msg: String) -> None:
+        """依迴環修正量重建地圖。只做一次；之後不再記錄。"""
+        if not self.record:
+            return
+        d = json.loads(msg.data)
+        t0 = time.monotonic()
+        self.recording = False
+        total = max(self.record[-1][3], 1e-6)
+        intr = record_intrinsics(self.intrinsics)
+        params = dataclasses.replace(self.mapper.params, pixel_stride=max(1, self.mapper.params.pixel_stride // RECORD_STRIDE))
+        rebuilt = OccupancyMapper(self.spec, params)
+        for depth, t_map_cam, xy, dist in self.record:
+            c = partial_loop_correction(d["center"], d["shift_xy"], d["yaw"], min(dist / total, 1.0))
+            rebuilt.integrate(depth.astype(np.float32), intr, c @ t_map_cam)
+            p = c @ np.array([xy[0], xy[1], 0.0, 1.0])
+            rebuilt.mark_free_disk((p[0], p[1]), self.robot_radius)
+        self.mapper.logodds, self.mapper.frames = rebuilt.logodds, rebuilt.frames
+        self.get_logger().info(f"迴環修正：用 {len(self.record)} 張深度重建地圖（{time.monotonic() - t0:.1f} s）")
+        self.record = []
+        self.publish_map()
 
     def publish_map(self) -> None:
         if self.mapper.frames == 0:

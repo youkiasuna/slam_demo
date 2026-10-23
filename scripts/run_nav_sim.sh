@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 階段 4 閉環測試：Gazebo → OpenVINS（即時）→ TF 橋接 → 即時建圖 → 建圖圈 → Nav2 導航到多個目標 → 評估。
 # 在 pixi 環境內執行：pixi run nav-sim
-# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）RUN_NAME FORCE_GPU
+# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）RUN_NAME FORCE_GPU
 #
 # 真值的用途只有兩個：建圖圈用它開車（代替實際上人工遙控繞場）、事後評估。
 # SLAM、建圖、Nav2 都只看相機與 IMU。
@@ -112,6 +112,27 @@ else:
     print("沒有收到 /map")
 EOF
 
+LOOP="${LOOP:-0}"   # 1：建圖圈結束時迴環修正（需要 RELOC=1；建圖圈回到出發點附近）。驗證前預設關閉
+if [[ "$RELOC" == 1 && "$LOOP" == 1 ]]; then
+  ros2 service call /relocalizer/close_loop std_srvs/srv/Trigger | tail -1
+  python - "$RUN" <<'EOF'
+import json, sys, time
+from pathlib import Path
+import rclpy
+from std_msgs.msg import String
+rclpy.init()
+node = rclpy.create_node("loop_wait")
+got = {}
+node.create_subscription(String, "/reloc/loop_closed", lambda m: got.setdefault("msg", m.data), 10)
+end = time.monotonic() + 20
+while "msg" not in got and time.monotonic() < end:
+    rclpy.spin_once(node, timeout_sec=0.2)
+result = json.loads(got["msg"]) if "msg" in got else {"closed": False}
+(Path(sys.argv[1]) / "loop_closure.json").write_text(json.dumps(result, indent=2) + "\n")
+print("迴環修正：", result)
+time.sleep(1.0 if "msg" in got else 0.0)   # 讓 live_mapper 開始重建
+EOF
+fi
 if [[ "$RELOC" == 1 ]]; then
   ros2 service call /relocalizer/localize std_srvs/srv/SetBool "{data: true}" | tail -1
 fi

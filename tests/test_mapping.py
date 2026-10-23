@@ -157,3 +157,19 @@ def test_inverse_affine_fit_recovers_depth():
     fit, n = rd.frame_inverse_affine(pts, t, disparity, INTR)
     assert n >= 15
     assert fit[0] == pytest.approx(a, rel=0.05) and fit[1] == pytest.approx(b, abs=0.02)
+
+
+def test_loop_rebuild_from_downsampled_depth_matches_full():
+    """迴環重建用的降取樣深度（每 4 像素、pixel_stride 2）取到與原解析度 pixel_stride 8 相同的像素，地圖應幾乎相同。"""
+    from nav.live_mapper import RECORD_STRIDE, record_depth, record_intrinsics
+
+    full = OccupancyMapper(GridSpec(0.05, (-1.0, -3.0), (100, 120)), MapperParams(pixel_stride=8))
+    small = OccupancyMapper(full.spec, MapperParams(pixel_stride=8 // RECORD_STRIDE))
+    for yaw in np.radians([-30, -10, 10, 30]):
+        t = camera_pose(yaw=yaw)
+        depth = render_wall(t, wall_x=2.025)   # 牆放在格子中間：在格子邊界上時 1e-7 的誤差就會換格
+        full.integrate(depth, INTR, t)
+        small.integrate(record_depth(depth).astype(np.float32), record_intrinsics(INTR), t)
+    a, b = full.grid() == OCCUPIED, small.grid() == OCCUPIED
+    assert a.sum() > 20
+    assert (a & b).sum() / (a | b).sum() > 0.95

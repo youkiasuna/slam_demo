@@ -46,6 +46,13 @@ def load_slam(bag: Path):
     return poses_t, poses, clouds_t, clouds
 
 
+def window_points(clouds_t: list[float], clouds: list[np.ndarray], t: float, window_s: float) -> np.ndarray | None:
+    """時間在 [t − window_s, t] 的點雲合併。VIO 3D 點是 global 座標下的靜止世界點，累積多筆可以讓
+    投影進畫面的點數多很多；window_s = 0 時只用最接近 t 的一筆（舊行為由呼叫端處理）。"""
+    lo, hi = bisect.bisect_left(clouds_t, t - window_s), bisect.bisect_right(clouds_t, t)
+    return np.concatenate(clouds[lo:hi]) if hi > lo else None
+
+
 def nearest(times: list[float], t: float) -> int | None:
     k = bisect.bisect_left(times, t)
     cands = [i for i in (k - 1, k) if 0 <= i < len(times)]
@@ -109,6 +116,7 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--smooth", type=float, default=0.3, help="scale 指數平滑的新值權重")
     parser.add_argument("--max-gap-s", type=float, default=0.1)
+    parser.add_argument("--window-s", type=float, default=0.0, help="累積這麼多秒內的 VIO 點雲一起擬合（0：只用最接近的一筆）")
     parser.add_argument("--mode", choices=("scale", "inverse_affine"), default="scale",
                         help="scale：公尺深度模型（DA3）；inverse_affine：相對反深度模型（DA-V2）")
     args = parser.parse_args()
@@ -124,9 +132,11 @@ def main() -> int:
         depth = np.load(path).astype(np.float32)
         i, j = nearest(poses_t, t), nearest(clouds_t, t)
         raw, n = None, 0
-        if i is not None and j is not None and abs(poses_t[i] - t) < args.max_gap_s and abs(clouds_t[j] - t) < args.max_gap_s:
+        pts = window_points(clouds_t, clouds, t, args.window_s) if args.window_s > 0 else (
+            clouds[j] if j is not None and abs(clouds_t[j] - t) < args.max_gap_s else None)
+        if i is not None and pts is not None and abs(poses_t[i] - t) < args.max_gap_s:
             fit = frame_scale if args.mode == "scale" else frame_inverse_affine
-            raw, n = fit(clouds[j], poses[i] @ t_ic, depth, intr)
+            raw, n = fit(pts, poses[i] @ t_ic, depth, intr)
         if raw is not None:
             raw_arr = np.atleast_1d(np.asarray(raw, dtype=np.float64))
             scale = raw_arr if scale is None else (1 - args.smooth) * scale + args.smooth * raw_arr

@@ -1,0 +1,145 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+  - Class: rviz_common/Views
+    Name: Views
+  - Class: rviz_common/Tool Properties
+    Name: Tool Properties
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid
+      Enabled: true
+      Cell Size: 1
+      Plane Cell Count: 14
+      Reference Frame: map
+      Color: 160; 160; 164
+    - Class: rviz_default_plugins/Map
+      Name: 建圖（/map）
+      Enabled: true
+      Topic:
+        Value: /map
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+        Depth: 1
+      Color Scheme: map
+      Alpha: 0.8
+    - Class: rviz_default_plugins/Map
+      Name: Global costmap
+      Enabled: false
+      Topic:
+        Value: /global_costmap/costmap
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+        Depth: 1
+      Color Scheme: costmap
+      Alpha: 0.5
+    - Class: rviz_default_plugins/Map
+      Name: Local costmap
+      Enabled: true
+      Topic:
+        Value: /local_costmap/costmap
+        Durability Policy: Volatile
+        Reliability Policy: Reliable
+        Depth: 1
+      Color Scheme: costmap
+      Alpha: 0.6
+    - Class: rviz_default_plugins/RobotModel
+      Name: 車
+      Enabled: true
+      Description Source: Topic
+      Description Topic:
+        Value: /robot_description
+        Durability Policy: Transient Local
+    - Class: rviz_default_plugins/TF
+      Name: TF
+      Enabled: true
+      Show Names: false
+      Marker Scale: 0.4
+      Frames:
+        All Enabled: false
+        map:
+          Value: true
+        odom:
+          Value: true
+        base_link:
+          Value: true
+    - Class: rviz_default_plugins/Path
+      Name: 全域路徑（/plan）
+      Enabled: true
+      Topic:
+        Value: /plan
+      Color: 25; 255; 0
+      Line Width: 0.03
+      Line Style: Billboards
+    - Class: rviz_default_plugins/Path
+      Name: 局部路徑
+      Enabled: true
+      Topic:
+        Value: /local_plan
+      Color: 0; 120; 255
+      Line Width: 0.03
+      Line Style: Billboards
+    - Class: rviz_default_plugins/PointCloud2
+      Name: 深度點雲（障礙層輸入）
+      Enabled: true
+      Topic:
+        Value: /camera/obstacle_points
+        Reliability Policy: Best Effort
+      Size (m): 0.03
+      Style: Points
+      Size (Pixels): 3
+      Color Transformer: AxisColor
+      Axis: Z
+      Decay Time: 0
+    - Class: rviz_default_plugins/Odometry
+      Name: SLAM 位姿（/slam/odom）
+      Enabled: true
+      Topic:
+        Value: /slam/odom
+      Keep: 200
+      Position Tolerance: 0.1
+      Angle Tolerance: 0.2
+      Shape:
+        Value: Arrow
+        Shaft Length: 0.2
+        Shaft Radius: 0.02
+        Head Length: 0.06
+        Head Radius: 0.05
+        Color: 255; 25; 0
+    - Class: rviz_default_plugins/Image
+      Name: 相機
+      Enabled: true
+      Topic:
+        Value: /camera/image_raw
+        Reliability Policy: Best Effort
+    - Class: rviz_default_plugins/Polygon
+      Name: 車體範圍
+      Enabled: true
+      Topic:
+        Value: /local_costmap/published_footprint
+      Color: 255; 255; 0
+  Global Options:
+    Fixed Frame: map
+    Background Color: 48; 48; 48
+    Frame Rate: 15
+  Tools:
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/SetGoal
+      Topic:
+        Value: /goal_pose
+    - Class: rviz_default_plugins/Measure
+  Value: true
+  Views:
+    Current:
+      Class: rviz_default_plugins/TopDownOrtho
+      Name: 俯視
+      Scale: 70
+      X: 0
+      Y: 0
+      Target Frame: map
+Window Geometry:
+  Width: 1500
+  Height: 950

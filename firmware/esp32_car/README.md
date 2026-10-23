@@ -43,4 +43,5 @@ pixi run python hw/esp32_bridge.py --ros-args -p esp32_ip:=<序列埠印出的 I
 
 ## 狀態
 
-未在實體硬體上測試，也還沒編譯驗證。封包格式由 `tests/test_hw.py` 檢查與主機端一致。
+`bash scripts/build_firmware.sh` 用 esp32 核心 3.0.7 編譯通過（無警告，程式空間 71%）；核心 2.x 的分支未編譯過。
+未在實體硬體上測試。封包格式由 `tests/test_hw.py` 檢查與主機端一致。

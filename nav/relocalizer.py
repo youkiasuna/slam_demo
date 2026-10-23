@@ -13,12 +13,17 @@
 VIO 重啟後的全域模式（收到 /vio_guard/reset）：VIO 換了新座標，不再依當下位姿挑候選，
 改為比對全部關鍵幀、取匹配最多的幾張做 PnP，求 map → odom 錨點；連續 anchor_votes 次一致才發布 /reloc/anchor。
 
+迴環修正（建圖圈結束、車子回到出發點附近時呼叫 ~/close_loop）：只拿建圖圈前段的關鍵幀做 PnP，
+連續 anchor_votes 次一致後得到整圈累積的漂移 D；關鍵幀依走過的距離比例套用部分修正，map → odom 一次修正到位
+（/reloc/anchor），並發布 /reloc/loop_closed（JSON）讓 live_mapper 用同樣的比例重建地圖。
+
 切換：ros2 service call /relocalizer/localize std_srvs/srv/SetBool "{data: true}"
 深度來源與建圖相同（模擬時為真值深度，部署時為校正後的單目深度）。
 """
 
 from __future__ import annotations
 
+import json
 import math
 import sys
 from collections import Counter
@@ -34,13 +39,13 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
-from std_msgs.msg import Empty
-from std_srvs.srv import SetBool
+from std_msgs.msg import Empty, String
+from std_srvs.srv import SetBool, Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from nav.live_mapper import transform_to_matrix  # noqa: E402
-from nav.slam_tf_bridge import matrix_to_quat, rot_z, se3, yaw_of  # noqa: E402
+from nav.slam_tf_bridge import matrix_to_quat, partial_loop_correction, rot_z, se3, yaw_of  # noqa: E402
 
 
 @dataclass
@@ -49,6 +54,7 @@ class Keyframe:
     keypoints: np.ndarray      # (N, 2) 像素
     descriptors: np.ndarray    # (N, 32) ORB
     points_map: np.ndarray     # (N, 3) map 座標，深度無效的為 nan
+    traveled: float = 0.0      # 建立時建圖圈已走的距離（迴環修正的比例用）
 
 
 def correction_4dof(t_map_cam_reloc: np.ndarray, t_map_cam_vio: np.ndarray) -> np.ndarray:
@@ -111,12 +117,16 @@ class Relocalizer(Node):
         p("fresh_window_m", 20.0)
         p("keyframe_warmup_s", 10.0)
         p("anchor_votes", 3)
+        p("loop_early_frac", 0.3)      # 迴環修正只比對建圖圈前段（走過距離的前 30%）的關鍵幀
+        p("loop_max_m", 2.0)           # 整圈漂移超過這個值視為誤匹配
         g = lambda name: self.get_parameter(name).value
         self.cfg = {k: g(k) for k in ("keyframe_dist_m", "keyframe_angle_deg", "localize_period_s", "search_radius_m",
                                       "min_inliers", "max_correction_m", "max_correction_deg", "smoothing",
                                       "consistency_m", "consistency_deg", "budget_base_m", "budget_per_m", "fresh_budget_per_m", "fresh_window_m",
-                                      "keyframe_warmup_s", "anchor_votes")}
+                                      "keyframe_warmup_s", "anchor_votes", "loop_early_frac", "loop_max_m")}
         self.global_mode = False
+        self.loop_mode = False
+        self.loop_votes: list[tuple[np.ndarray, float]] = []
         self.global_stats: Counter[str] = Counter()
         self.anchor_votes: list[np.ndarray] = []
         self.pending = None            # 上一次通過其他檢查、等待第二次確認的修正 (shift_xy, yaw)
@@ -139,13 +149,23 @@ class Relocalizer(Node):
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.pub = self.create_publisher(PoseStamped, "/reloc/correction", 10)
         self.anchor_pub = self.create_publisher(PoseStamped, "/reloc/anchor", 10)
+        self.loop_pub = self.create_publisher(String, "/reloc/loop_closed", 10)
+        self.create_service(Trigger, "~/close_loop", self.on_close_loop)
         self.create_subscription(Empty, "/vio_guard/reset", self.on_reset, 10)
         self.create_subscription(CameraInfo, g("camera_info_topic"), self.on_info, 10)
         self.create_subscription(Image, g("image_topic"), self.on_image, qos_profile_sensor_data)
         self.create_subscription(Image, g("depth_topic"), self.on_depth, qos_profile_sensor_data)
         self.create_service(SetBool, "~/localize", self.on_localize)
 
+    def on_close_loop(self, _request, response):
+        self.loop_mode, self.loop_votes = True, []
+        response.success = True
+        response.message = f"開始迴環修正（關鍵幀 {len(self.keyframes)} 個，建圖圈 {self.traveled:.1f} m）"
+        self.get_logger().info(response.message)
+        return response
+
     def on_localize(self, request, response):
+        self.loop_mode = False
         self.localizing = bool(request.data)
         response.success = True
         response.message = f"{'定位' if self.localizing else '建圖'}模式，關鍵幀 {len(self.keyframes)} 個"
@@ -274,6 +294,11 @@ class Relocalizer(Node):
         if self.last_vio_xy is not None:
             self.traveled += float(np.linalg.norm(t_map_cam[:2, 3] - self.last_vio_xy))
         self.last_vio_xy = t_map_cam[:2, 3].copy()
+        if self.loop_mode:
+            if now - self.last_try >= self.cfg["localize_period_s"]:
+                self.last_try = now
+                self.close_loop(gray, t_map_cam, msg.header.stamp)
+            return
         if not self.localizing:
             if now - self.first_depth_t < self.cfg["keyframe_warmup_s"]:
                 return
@@ -297,8 +322,91 @@ class Relocalizer(Node):
         pts_cam = rays * z[:, None]
         pts_map = pts_cam @ t_map_cam[:3, :3].T + t_map_cam[:3, 3]
         pts_map[~valid] = np.nan
-        self.keyframes.append(Keyframe(t_map_cam.copy(), uv, desc, pts_map))
+        self.keyframes.append(Keyframe(t_map_cam.copy(), uv, desc, pts_map, self.traveled))
         self.last_kf_pose = t_map_cam
+
+    def pnp(self, gray, keyframes: list[Keyframe]) -> tuple[np.ndarray, int] | None:
+        """當下影像對指定關鍵幀做 PnP，回傳 (T_map_cam, 內點數)。"""
+        kps, desc = self.orb.detectAndCompute(gray, None)
+        if desc is None:
+            return None
+        obj, img = [], []
+        for kf in keyframes:
+            for pair in self.matcher.knnMatch(desc, kf.descriptors, k=2):
+                if len(pair) == 2 and pair[0].distance < 0.75 * pair[1].distance:
+                    p3 = kf.points_map[pair[0].trainIdx]
+                    if np.all(np.isfinite(p3)):
+                        obj.append(p3)
+                        img.append(kps[pair[0].queryIdx].pt)
+        if len(obj) < self.cfg["min_inliers"]:
+            return None
+        obj, img = np.array(obj, np.float64), np.array(img, np.float64)
+        ok, rvec, tvec, inliers = cv2.solvePnPRansac(obj, img, self.intr, None, reprojectionError=3.0,
+                                                     iterationsCount=300, confidence=0.99, flags=cv2.SOLVEPNP_EPNP)
+        if not ok or inliers is None or len(inliers) < self.cfg["min_inliers"]:
+            return None
+        idx = inliers[:, 0]
+        rvec, tvec = cv2.solvePnPRefineLM(obj[idx], img[idx], self.intr, None, rvec, tvec)
+        r, _ = cv2.Rodrigues(rvec)
+        return np.linalg.inv(se3(r, tvec[:, 0])), len(idx)
+
+    def close_loop(self, gray, t_map_cam_vio, stamp) -> None:
+        """對建圖圈前段的關鍵幀定位，求整圈漂移並修正關鍵幀、map → odom，通知 live_mapper 重建地圖。"""
+        if not self.keyframes:
+            return
+        early = [kf for kf in self.keyframes if kf.traveled <= self.cfg["loop_early_frac"] * self.traveled]
+        here = t_map_cam_vio[:3, 3]
+        fwd = t_map_cam_vio[:3, 2]
+        # 漂移可能比一般重新定位大：搜尋半徑放寬到 loop_max_m + 1 m
+        cands = [kf for kf in early if np.linalg.norm(kf.t_map_cam[:2, 3] - here[:2]) < self.cfg["loop_max_m"] + 1.0
+                 and float(kf.t_map_cam[:3, 2] @ fwd) > 0.5]
+        cands.sort(key=lambda kf: np.linalg.norm(kf.t_map_cam[:2, 3] - here[:2]))
+        res = self.pnp(gray, cands[:4])
+        if res is None:
+            self.get_logger().info(f"迴環修正：前段關鍵幀 {len(early)} 個、候選 {len(cands)} 個，匹配不足")
+            return
+        corr = correction_4dof(res[0], t_map_cam_vio)
+        shift_xy = corr[:2, 3] + corr[:2, :2] @ here[:2] - here[:2]
+        yaw = yaw_of(corr[:3, :3])
+        if np.linalg.norm(shift_xy) > self.cfg["loop_max_m"]:
+            self.get_logger().warn(f"迴環修正：漂移 {np.linalg.norm(shift_xy):.2f} m 超過上限，忽略")
+            return
+        if self.loop_votes and not all(consistent(v, (shift_xy, yaw), self.cfg["consistency_m"], self.cfg["consistency_deg"])
+                                       for v in self.loop_votes):
+            self.loop_votes = []
+        self.loop_votes.append((shift_xy, yaw))
+        self.get_logger().info(f"迴環修正：漂移 {np.linalg.norm(shift_xy):.2f} m、{math.degrees(yaw):.1f}°（內點 {res[1]}），"
+                               f"一致票數 {len(self.loop_votes)}/{self.cfg['anchor_votes']}")
+        if len(self.loop_votes) < self.cfg["anchor_votes"]:
+            return
+        shift_xy = np.mean([v[0] for v in self.loop_votes], axis=0)
+        yaw = float(np.mean([v[1] for v in self.loop_votes]))
+        center = (float(here[0]), float(here[1]))
+        total = max(self.traveled, 1e-6)
+        for kf in self.keyframes:
+            c = partial_loop_correction(center, shift_xy, yaw, min(kf.traveled / total, 1.0))
+            kf.t_map_cam = c @ kf.t_map_cam
+            kf.points_map = kf.points_map @ c[:3, :3].T + c[:3, 3]
+        try:
+            t_map_odom = transform_to_matrix(self.tf_buffer.lookup_transform("map", "odom", Time.from_msg(stamp),
+                                                                             Duration(seconds=0.2)))
+        except TransformException:
+            self.get_logger().warn("迴環修正：查不到 map → odom，放棄")
+            self.loop_votes = []
+            return
+        anchor = partial_loop_correction(center, shift_xy, yaw, 1.0) @ t_map_odom
+        msg = PoseStamped()
+        msg.header.stamp, msg.header.frame_id = stamp, "map"
+        msg.pose.position.x, msg.pose.position.y = float(anchor[0, 3]), float(anchor[1, 3])
+        q = matrix_to_quat(rot_z(yaw_of(anchor[:3, :3])))
+        msg.pose.orientation.x, msg.pose.orientation.y, msg.pose.orientation.z, msg.pose.orientation.w = q
+        self.anchor_pub.publish(msg)
+        self.loop_pub.publish(String(data=json.dumps({"center": center, "shift_xy": [float(v) for v in shift_xy],
+                                                      "yaw": yaw, "traveled": float(self.traveled)})))
+        self.loop_mode, self.loop_votes = False, []
+        self.cumulative[:] = 0.0
+        self.get_logger().info(f"迴環修正完成：整圈漂移 {np.linalg.norm(shift_xy):.2f} m、{math.degrees(yaw):.1f}°，"
+                               f"已修正 {len(self.keyframes)} 個關鍵幀")
 
     def localize(self, gray, t_map_cam_vio, stamp) -> None:
         self.stats["attempts"] += 1

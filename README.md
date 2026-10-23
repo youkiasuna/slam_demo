@@ -76,8 +76,11 @@ pixi run test                     # 單元測試
 | `bash scripts/run_openvins.sh <run>` | 對一份錄影跑 OpenVINS 並評估（`OV_SET` 可臨時覆蓋參數） |
 | `bash scripts/run_orbslam3.sh <run>` | 對一份錄影跑 ORB-SLAM3 並評估 |
 | `pixi run nav-sim` | 閉環：建圖圈 → Nav2 導航到 5 個目標 → 評估（`RELOC`、`EXCITE`、`GUARD`、`DEPTH_TOPIC`；`TEST_FAULT_S` 強制觸發一次 VIO 失效） |
+| `pixi run bash scripts/view_sim.sh` | 在主機桌面開 Gazebo 畫面與 RViz，觀看正在跑的閉環模擬 |
 | `bash scripts/nav_benchmark.sh` | 同一設定連續跑 N 次閉環並彙整（`REPEATS`、`LABEL`） |
 | `pixi run fault-matrix` | 階段 5：對錄影注入時間偏移、抖動、掉幀、延遲，離線跑 OpenVINS 並彙整 |
+| `pixi run python hw/esp32_selftest.py --ip <IP>` | 實機：ESP32 上線自檢（見 [docs/HARDWARE.md](docs/HARDWARE.md)）；`hw/fake_esp32.py` 可在沒有硬體時試跑 |
+| `pixi run python tools/calibrate_camera.py` | 實機：棋盤格相機內參校正 |
 | `pixi run python hw/esp32_bridge.py` | 實機：ESP32 小車 UDP ↔ ROS（`-p esp32_ip:=...`），韌體見 `firmware/esp32_car/` |
 | `pixi run phone` | 手機串流：手機 Chrome 開 `https://<電腦IP>:8443`，影像與 IMU 發布成 ROS 話題 |
 

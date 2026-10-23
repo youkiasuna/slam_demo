@@ -44,3 +44,35 @@ def test_ping_sync_prefers_min_rtt():
     assert s.offset == pytest.approx(100.0, abs=1e-6)
     assert s.to_host(950.0) == pytest.approx(1050.0, abs=1e-6)
     assert s.min_rtt == pytest.approx(0.004)
+
+
+def test_selftest_against_fake_esp32():
+    """自檢程式對假的 ESP32 跑一輪：同步、IMU 統計都應通過，漂移估計接近設定值。"""
+    import socket
+
+    from hw.esp32_selftest import Link, imu_report, sync_report
+    from hw.fake_esp32 import FakeEsp32
+
+    def free_port():
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        return port
+
+    fake = FakeEsp32(port=free_port(), drift_ppm=50.0).start()
+    try:
+        link = Link("127.0.0.1", fake.sock.getsockname()[1], free_port())
+        link.pump(0.3)
+        link.imu_packets.clear()
+        link.pump(2.5, ping_hz=20.0)
+        imu, sync = imu_report(link.imu_packets), sync_report(link)
+    finally:
+        fake.stop()
+    assert imu["ok"], imu["problems"]
+    assert 190 <= imu["rate_hz"] <= 210
+    assert imu["gravity_m_s2"] == pytest.approx(9.81, abs=0.05)
+    assert "watchdog 停車" in imu["flags"]
+    assert sync["ok"], sync["problems"]
+    # offset = 主機 − ESP32；ESP32 快 50 ppm → 斜率約 −50 ppm（本機往返很短，容許較大誤差）
+    assert sync["clock_drift_ppm"] == pytest.approx(-50.0, abs=30.0)
