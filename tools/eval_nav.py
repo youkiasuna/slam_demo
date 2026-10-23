@@ -81,7 +81,7 @@ def main() -> int:
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     goals = json.loads(args.goals_log.read_text(encoding="utf-8"))["results"]
     truth = load_tum(args.truth)
-    if goals:
+    if goals and goals[0]["start_s"] > 0:
         truth = truth[truth[:, 0] >= goals[0]["start_s"]]   # 只評估導航期間
     report = evaluate(truth, manifest, goals)
     args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

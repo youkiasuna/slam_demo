@@ -3,6 +3,10 @@
 另外把每張深度影像取樣成點雲 /camera/obstacle_points（相機座標），給 Nav2 的障礙層與 collision monitor
 做即時近距離避障：即時看到的障礙物是相對於車子的，不受全域地圖漂移影響。
 
+點雲與建圖分開：收到深度立刻發布點雲；地圖整合由計時器只處理最新一張（舊的丟掉），
+兩者在不同執行緒。否則整合跟不上深度頻率時，訊息在佇列裡堆積，點雲會晚 1–2 秒，
+collision monitor 判定來源過期而反覆煞車（更新紀錄 012）。
+
 深度來源由參數決定：模擬時可用 Gazebo 真值深度（上限基準），部署時改成單目深度模型的輸出。
 相機位姿從 TF 查，所以位姿來源就是 slam_tf_bridge 發布的 SLAM 位姿。
 """
@@ -16,6 +20,8 @@ import numpy as np
 import rclpy
 from nav_msgs.msg import OccupancyGrid
 from rclpy.duration import Duration
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
@@ -48,6 +54,7 @@ class LiveMapper(Node):
         self.declare_parameter("max_range", 4.0)
         self.declare_parameter("robot_radius", 0.2)
         self.declare_parameter("publish_period", 1.0)
+        self.declare_parameter("integrate_period", 0.2)
         self.declare_parameter("cloud_stride", 8)
         self.declare_parameter("cloud_max_range", 3.0)
         g = lambda name: self.get_parameter(name).value
@@ -63,8 +70,12 @@ class LiveMapper(Node):
         self.cloud_pub = self.create_publisher(PointCloud2, "/camera/obstacle_points", qos_profile_sensor_data)
         self.cloud_stride, self.cloud_max_range = g("cloud_stride"), g("cloud_max_range")
         self.create_subscription(CameraInfo, g("camera_info_topic"), self.on_info, 10)
-        self.create_subscription(Image, g("depth_topic"), self.on_depth, qos_profile_sensor_data)
-        self.create_timer(g("publish_period"), self.publish_map)
+        self.latest_depth = None
+        sensor_group, map_group = MutuallyExclusiveCallbackGroup(), MutuallyExclusiveCallbackGroup()
+        self.create_subscription(Image, g("depth_topic"), self.on_depth, qos_profile_sensor_data,
+                                 callback_group=sensor_group)
+        self.create_timer(g("integrate_period"), self.integrate_latest, callback_group=map_group)
+        self.create_timer(g("publish_period"), self.publish_map, callback_group=map_group)
         self.skipped = 0
 
     def on_info(self, msg: CameraInfo) -> None:
@@ -88,7 +99,14 @@ class LiveMapper(Node):
             return
         depth = np.frombuffer(msg.data, dtype=np.float32).reshape(msg.height, msg.step // 4)[:, : msg.width]
         self.publish_cloud(depth, msg)
-        stamp = Time.from_msg(msg.header.stamp)
+        self.latest_depth = (depth, msg.header.stamp)   # 建圖只處理最新一張
+
+    def integrate_latest(self) -> None:
+        item, self.latest_depth = self.latest_depth, None
+        if item is None:
+            return
+        depth, stamp_msg = item
+        stamp = Time.from_msg(stamp_msg)
         try:
             t_cam = self.tf_buffer.lookup_transform(self.map_frame, self.camera_frame, stamp, Duration(seconds=0.2))
             t_base = self.tf_buffer.lookup_transform(self.map_frame, self.base_frame, stamp, Duration(seconds=0.05))
@@ -116,8 +134,10 @@ class LiveMapper(Node):
 def main() -> int:
     rclpy.init()
     node = LiveMapper()
+    executor = MultiThreadedExecutor(num_threads=2)
+    executor.add_node(node)
     try:
-        rclpy.spin(node)
+        executor.spin()
     except KeyboardInterrupt:
         pass
     finally:

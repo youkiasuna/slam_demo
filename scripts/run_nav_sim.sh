@@ -113,8 +113,24 @@ if [[ "$EXCITE" == 1 ]]; then
   sed -i "s|    cmd_vel_in_topic: cmd_vel_nav|    cmd_vel_in_topic: cmd_vel_exc|" "$RUN/nav2_params.yaml"
   start excitation.log python nav/excitation.py --ros-args -p use_sim_time:=true
 fi
+nav2_ready() {  # bt_navigator 進入 active 才算就緒
+  for _ in $(seq 1 60); do
+    ros2 lifecycle get /bt_navigator 2>/dev/null | grep -q "^active" && return 0
+    sleep 1
+  done
+  return 1
+}
 start nav2.log ros2 launch "$ROOT/nav/launch/nav.launch.py" params_file:="$RUN/nav2_params.yaml"
-sleep 15
+NAV2_PID="${PIDS[-1]}"
+if ! nav2_ready; then
+  # 系統負載高時，生命週期切換偶爾逾時而啟動失敗；重啟一次
+  echo "Nav2 60 秒內沒有就緒，重新啟動" | tee -a "$RUN/nav2_restart.txt"
+  kill -TERM -- "-$NAV2_PID" 2>/dev/null || true
+  sleep 5
+  kill -KILL -- "-$NAV2_PID" 2>/dev/null || true
+  start nav2_retry.log ros2 launch "$ROOT/nav/launch/nav.launch.py" params_file:="$RUN/nav2_params.yaml"
+  nav2_ready || echo "Nav2 重啟後仍未就緒" | tee -a "$RUN/nav2_restart.txt"
+fi
 set +e
 python nav/run_goals.py --goals "$GOALS" --out "$RUN/goals_log.json" --timeout 150
 nav_rc=$?

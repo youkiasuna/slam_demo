@@ -69,6 +69,9 @@ def main() -> int:
     node = GoalRunner()
     if not node.client.wait_for_server(timeout_sec=60.0):
         print("等不到 navigate_to_pose 動作伺服器")
+        # 仍寫出紀錄，評估時這幾個目標都算失敗
+        results = [{"goal": [x, y], "status": "no_server", "start_s": 0.0, "end_s": 0.0} for x, y in goals]
+        args.out.write_text(json.dumps({"results": results}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         return 2
     # 用模擬時間計時：還沒收到 /clock 時 now() 是 0，第一個目標會被誤判為逾時
     deadline = time.monotonic() + 30.0

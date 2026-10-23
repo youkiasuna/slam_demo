@@ -39,7 +39,7 @@ controller_server:
     goal_checker:
       plugin: "nav2_controller::SimpleGoalChecker"
       stateful: true
-      xy_goal_tolerance: 0.2
+      xy_goal_tolerance: 0.1
       yaw_goal_tolerance: 6.28   # 不要求終點朝向，避免最後原地轉
     FollowPath:
       plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
@@ -96,7 +96,7 @@ local_costmap:
           max_obstacle_height: 1.0
           obstacle_max_range: 2.5
           raytrace_max_range: 3.0
-          expected_update_rate: 1.0
+          expected_update_rate: 3.0   # 純相機時深度偶爾延遲超過 1 s，costmap 會被判定過期；即時安全由 collision monitor 負責
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 3.0
@@ -132,7 +132,7 @@ global_costmap:
           max_obstacle_height: 1.0
           obstacle_max_range: 2.5
           raytrace_max_range: 3.0
-          expected_update_rate: 1.0
+          expected_update_rate: 3.0   # 純相機時深度偶爾延遲超過 1 s，costmap 會被判定過期；即時安全由 collision monitor 負責
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 3.0
