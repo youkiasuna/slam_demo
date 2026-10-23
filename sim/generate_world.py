@@ -86,7 +86,7 @@ def _configure_imu(world: ET.Element, rate_hz: float, mount: str) -> dict:
 
 
 def _configure_camera(world: ET.Element, width: int, height: int, rate_hz: float,
-                      hfov_rad: float, pitch_deg: float, with_depth: bool) -> dict:
+                      hfov_rad: float, pitch_deg: float, with_depth: bool, depth_rate_hz: float) -> dict:
     link = world.find("./model[@name='rover']/link[@name='camera_link']")
     link.find("pose").text = _fmt((*CAMERA_XYZ, 0, math.radians(pitch_deg), 0))
     for name in ("rgb_camera", "depth_camera"):
@@ -94,7 +94,7 @@ def _configure_camera(world: ET.Element, width: int, height: int, rate_hz: float
         if name == "depth_camera" and not with_depth:
             link.remove(sensor)
             continue
-        sensor.find("update_rate").text = f"{rate_hz:g}"
+        sensor.find("update_rate").text = f"{rate_hz if name == 'rgb_camera' else depth_rate_hz:g}"
         camera = sensor.find("camera")
         camera.find("horizontal_fov").text = f"{hfov_rad:.6g}"
         camera.find("image/width").text = str(width)
@@ -232,7 +232,7 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
                    texture: bool = True, imu_mount: str = "chassis", imu_rate_hz: float = 200.0,
                    camera_width: int = 640, camera_height: int = 480, camera_rate_hz: float = 20.0,
                    camera_hfov_rad: float = 1.2, camera_pitch_deg: float = 0.0,
-                   with_depth: bool = True,
+                   with_depth: bool = True, depth_rate_hz: float = 5.0,
                    start_xy_yaw: tuple[float, float, float] = (-LOOP_HALF_M, -LOOP_HALF_M, math.pi / 2),
                    ) -> dict:
     if layout not in ("loop", "random"):
@@ -252,7 +252,7 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
     rng = random.Random(seed)
     imu_discrete = _configure_imu(world, imu_rate_hz, imu_mount)
     camera = _configure_camera(world, camera_width, camera_height, camera_rate_hz,
-                               camera_hfov_rad, camera_pitch_deg, with_depth)
+                               camera_hfov_rad, camera_pitch_deg, with_depth, depth_rate_hz)
     placed = _place_obstacles(world, rng, obstacles, layout, (start_x, start_y))
     texture_count = _add_texture(world, random.Random(seed ^ 0x7E57)) if texture else 0
     world.find("./model[@name='rover']/pose").text = _fmt((start_x, start_y, 0.067, 0, 0, start_yaw))
@@ -279,6 +279,7 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
         "imu": {"mount": imu_mount, "xyz_in_base": list(IMU_MOUNTS[imu_mount]),
                 "rate_hz": imu_rate_hz, **MPU6050_NOISE, **imu_discrete},
         "with_depth": with_depth,
+        "depth_rate_hz": depth_rate_hz if with_depth else None,
         "files": {"sdf": str(sdf_path), "urdf": str(urdf_path)},
     }
     json_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -301,13 +302,14 @@ def main() -> int:
     parser.add_argument("--camera-hfov", type=float, default=1.2, help="水平視角（rad）")
     parser.add_argument("--camera-pitch-deg", type=float, default=0.0, help="正值為朝下")
     parser.add_argument("--no-depth", action="store_true", help="不產生真值深度相機")
+    parser.add_argument("--depth-rate", type=float, default=5.0, help="真值深度相機頻率（Hz）；建圖不需要和 RGB 一樣快")
     args = parser.parse_args()
     manifest = generate_world(
         args.output, seed=args.seed, obstacles=args.obstacles, layout=args.layout,
         texture=not args.no_texture, imu_mount=args.imu_mount, imu_rate_hz=args.imu_rate,
         camera_width=args.camera_width, camera_height=args.camera_height,
         camera_rate_hz=args.camera_rate, camera_hfov_rad=args.camera_hfov,
-        camera_pitch_deg=args.camera_pitch_deg, with_depth=not args.no_depth)
+        camera_pitch_deg=args.camera_pitch_deg, with_depth=not args.no_depth, depth_rate_hz=args.depth_rate)
     print(f"已產生 {manifest['files']['sdf']}：{len(manifest['obstacles'])} 個障礙物、"
           f"{manifest['texture_patches']} 塊紋理（seed={args.seed}）")
     return 0

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from bag_utils import read_messages, stamp_s
+from bag_utils import bag_topics, read_messages, stamp_s
 
 
 def main() -> int:
@@ -26,6 +26,8 @@ def main() -> int:
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     expected_hz = {"/camera/image_raw": manifest["camera"]["rate_hz"], "/imu/data": manifest["imu"]["rate_hz"],
                    "/sim/truth_odom": 100.0}
+    if manifest.get("depth_rate_hz") and "/sim/depth" in bag_topics(args.bag):
+        expected_hz["/sim/depth"] = manifest["depth_rate_hz"]
     stamps: dict[str, list[float]] = {t: [] for t in expected_hz}
     for topic, msg in read_messages(args.bag, list(expected_hz)):
         stamps[topic].append(stamp_s(msg))

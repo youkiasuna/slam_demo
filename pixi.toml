@@ -9,6 +9,7 @@ platforms = ["linux-64"]
 python = "3.12.*"
 numpy = "*"
 pyyaml = "*"
+aiohttp = "*"
 pytest = "*"
 ros-jazzy-desktop = "*"
 ros-jazzy-ros-gz-bridge = "*"
@@ -46,6 +47,8 @@ validate-world = { cmd = "gz sdf -k outputs/worlds/seed_42.sdf", depends-on = ["
 record = "bash scripts/record_sim.sh"
 build-openvins = "bash scripts/build_openvins.sh"
 matrix = "bash scripts/run_matrix.sh"
+nav-sim = "bash scripts/run_nav_sim.sh"
+phone = "python phone/phone_bridge.py"
 
 # ORB-SLAM3 離線執行（EuRoC 格式），不連 ROS，所以用獨立環境、OpenCV 4 + Eigen 3.4，
 # 避開 ROS Jazzy 的 OpenCV 5 / Eigen 5 相容問題

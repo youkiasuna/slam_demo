@@ -10,6 +10,13 @@ from rclpy.serialization import deserialize_message
 from rosidl_runtime_py.utilities import get_message
 
 
+def bag_topics(bag: Path) -> set[str]:
+    reader = rosbag2_py.SequentialReader()
+    reader.open(rosbag2_py.StorageOptions(uri=str(bag), storage_id="mcap"),
+                rosbag2_py.ConverterOptions("cdr", "cdr"))
+    return {t.name for t in reader.get_all_topics_and_types()}
+
+
 def read_messages(bag: Path, topics: list[str]) -> Iterator[tuple[str, object]]:
     reader = rosbag2_py.SequentialReader()
     reader.open(rosbag2_py.StorageOptions(uri=str(bag), storage_id="mcap"),

@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# 階段 4 閉環測試：Gazebo → OpenVINS（即時）→ TF 橋接 → 即時建圖 → 建圖圈 → Nav2 導航到多個目標 → 評估。
+# 在 pixi 環境內執行：pixi run nav-sim
+# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RUN_NAME FORCE_GPU
+#
+# 真值的用途只有兩個：建圖圈用它開車（代替實際上人工遙控繞場）、事後評估。
+# SLAM、建圖、Nav2 都只看相機與 IMU。
+set -euo pipefail
+export ROS_DOMAIN_ID="${NAV_DOMAIN_ID:-66}"
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+SEED="${SEED:-42}"
+GOALS="${GOALS:-$ROOT/nav/config/goals_loop.json}"
+DEPTH_TOPIC="${DEPTH_TOPIC:-/sim/depth}"
+RUN="$ROOT/outputs/nav/${RUN_NAME:-seed${SEED}}_$(date +%Y%m%d_%H%M%S)"
+mkdir -p "$RUN"
+echo "輸出目錄：$RUN"
+
+busy=$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null \
+  | awk -F', ' '$2 > 1024 {print $1}' || true)
+if [[ -n "$busy" && "${FORCE_GPU:-0}" != "1" ]]; then
+  echo "GPU 正被其他程式使用（PID: $busy），停止。確定要跑請設 FORCE_GPU=1" >&2
+  exit 3
+fi
+
+# 非互動式 bash 放到背景的程式會忽略 SIGINT，一律用 SIGTERM
+PIDS=()
+cleanup() {
+  for pid in "${PIDS[@]}"; do kill -TERM -- "-$pid" 2>/dev/null || true; done
+  sleep 3
+  for pid in "${PIDS[@]}"; do kill -KILL -- "-$pid" 2>/dev/null || true; done
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+start() { local log="$1"; shift; setsid "$@" >"$RUN/$log" 2>&1 & PIDS+=("$!"); }
+
+set +u
+source "$ROOT/third_party/ws/install/setup.bash"
+set -u
+
+# --- 場景與模擬 -------------------------------------------------------------
+python sim/generate_world.py --seed "$SEED" --output "$RUN/world" --depth-rate 5
+start gazebo.log gz sim -r -s --headless-rendering "$RUN/world.sdf" -v 2
+start bridge.log ros2 run ros_gz_bridge parameter_bridge --ros-args -p config_file:="$ROOT/sim/config/bridge.yaml"
+start rsp.log ros2 run robot_state_publisher robot_state_publisher --ros-args \
+  -p use_sim_time:=true -p robot_description:="$(< "$RUN/world.urdf")"
+python tools/check_topics.py --timeout 90 | tee "$RUN/topic_check.json"
+
+# --- SLAM、TF、建圖 ---------------------------------------------------------
+python tools/make_openvins_config.py --manifest "$RUN/world.json" --out "$RUN/openvins" >/dev/null
+start openvins.log ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
+  -p use_sim_time:=true -p verbosity:=WARNING -p use_stereo:=false -p max_cameras:=1 \
+  -p config_path:="$RUN/openvins/estimator_config.yaml"
+read -r sx sy syaw < <(python -c "import json;m=json.load(open('$RUN/world.json'));print(*m['start_xy_yaw'])")
+read -r ix iy iz < <(python -c "import json;m=json.load(open('$RUN/world.json'));print(*m['imu']['xyz_in_base'])")
+start tf_bridge.log python nav/slam_tf_bridge.py --ros-args -p use_sim_time:=true \
+  -p imu_xyz_in_base:="[$ix, $iy, $iz]" -p start_xy_yaw:="[$sx, $sy, $syaw]"
+start mapper.log python nav/live_mapper.py --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC"
+start pose_logger.log python tools/pose_logger.py --topic /slam/odom --type odometry \
+  --out "$RUN/slam_base.tum" --stats "$RUN/pose_logger.json"
+start record.log ros2 bag record --use-sim-time -s mcap --storage-preset-profile zstd_fast -o "$RUN/bag" \
+  /clock /sim/truth_odom /slam/odom /cmd_vel /map /tf_static
+
+# --- 建圖圈 -----------------------------------------------------------------
+echo "建圖圈開始：$(date +%T)"
+python sim/collect_driver.py --manifest "$RUN/world.json" --laps 1 --style smooth --speed 0.05 0.32 3.0 \
+  --summary "$RUN/mapping_drive.json"
+python - "$RUN" <<'EOF'
+import json, sys, time
+from pathlib import Path
+import rclpy
+from nav_msgs.msg import OccupancyGrid
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+run = Path(sys.argv[1])
+rclpy.init()
+node = rclpy.create_node("map_snapshot")
+got = {}
+qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
+node.create_subscription(OccupancyGrid, "/map", lambda m: got.setdefault("map", m), qos)
+end = time.monotonic() + 10
+while "map" not in got and time.monotonic() < end:
+    rclpy.spin_once(node, timeout_sec=0.2)
+if "map" in got:
+    data = list(got["map"].data)
+    stats = {"free": data.count(0), "occupied": data.count(100), "unknown": data.count(-1)}
+    (run / "map_after_mapping.json").write_text(json.dumps(stats, indent=2) + "\n")
+    print("建圖圈後地圖：", stats)
+else:
+    print("沒有收到 /map")
+EOF
+
+# --- Nav2 導航 --------------------------------------------------------------
+start nav2.log ros2 launch "$ROOT/nav/launch/nav.launch.py" params_file:="$ROOT/nav/config/nav2_params.yaml"
+sleep 15
+set +e
+python nav/run_goals.py --goals "$GOALS" --out "$RUN/goals_log.json" --timeout 150
+nav_rc=$?
+set -e
+
+# --- 收尾與評估 -------------------------------------------------------------
+for pid in "${PIDS[@]}"; do kill -TERM -- "-$pid" 2>/dev/null || true; done
+sleep 5
+python tools/export_truth.py --bag "$RUN/bag" --out "$RUN/truth.tum"
+python tools/eval_nav.py --truth "$RUN/truth.tum" --manifest "$RUN/world.json" \
+  --goals-log "$RUN/goals_log.json" --out "$RUN/eval_nav.json" | tail -20
+python tools/eval_slam.py --truth "$RUN/truth.tum" --est "$RUN/slam_base.tum" --manifest "$RUN/world.json" \
+  --sensor base --label slam_live --out-dir "$RUN" > /dev/null || true
+exit "$nav_rc"

@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>手機感測器串流</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f6f7f9; --fg: #1d2330; --card: #fff; --accent: #2e6bd6; --muted: #667085; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #12151b; --fg: #e6e9ef; --card: #1c2029; --accent: #6c9cff; --muted: #9aa3b2; } }
+  body { margin: 0; padding: 16px; font-family: system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+  h1 { font-size: 1.2rem; margin: 0 0 12px; }
+  .card { background: var(--card); border-radius: 10px; padding: 12px; margin-bottom: 12px; }
+  button { font-size: 1.1rem; padding: 12px 20px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; width: 100%; }
+  button.stop { background: #c2410c; }
+  video { width: 100%; border-radius: 8px; background: #000; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  td { padding: 4px 0; } td:last-child { text-align: right; }
+  .muted { color: var(--muted); font-size: 0.85rem; }
+  label { display: block; margin: 6px 0; }
+</style>
+</head>
+<body>
+<h1>手機感測器串流（相機 + IMU）</h1>
+<div class="card">
+  <label>影像頻率 <select id="fps"><option>10</option><option>15</option><option selected>20</option><option>30</option></select> Hz</label>
+  <label>IMU 要求頻率 <select id="imuHz"><option>60</option><option>100</option><option selected>200</option></select> Hz</label>
+  <label>解析度 <select id="res"><option value="640x480" selected>640×480</option><option value="1280x720">1280×720</option></select></label>
+  <button id="btn">開始</button>
+  <p class="muted">手機請固定在車上、使用後鏡頭。螢幕需保持開啟。iPhone 會先詢問動作感測器權限。</p>
+</div>
+<div class="card"><video id="video" playsinline muted></video></div>
+<div class="card">
+  <table>
+    <tr><td>連線</td><td id="sConn">未連線</td></tr>
+    <tr><td>影像實際頻率</td><td id="sFps">—</td></tr>
+    <tr><td>IMU 實際頻率</td><td id="sImu">—</td></tr>
+    <tr><td>IMU 來源</td><td id="sImuSrc">—</td></tr>
+    <tr><td>往返延遲（最小）</td><td id="sRtt">—</td></tr>
+    <tr><td>影像時間來源</td><td id="sTime">—</td></tr>
+  </table>
+</div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let ws = null, stream = null, running = false;
+let imuBuf = [], frameCount = 0, imuCount = 0, lastStatT = performance.now(), minRtt = Infinity;
+let sensors = [];
+let lastGyro = [0, 0, 0];
+
+function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+
+function startSync() {
+  // 每 500 ms 量一次往返時間，讓伺服器估計手機時鐘與電腦時鐘的偏移（取往返最短的樣本）
+  const tick = () => { if (!running) return; send({ type: "ping", t0: performance.now() }); setTimeout(tick, 500); };
+  tick();
+}
+
+function pushImu(t, ax, ay, az, gx, gy, gz) {
+  imuBuf.push([t, ax, ay, az, gx, gy, gz]);
+  imuCount++;
+}
+
+async function startImu(hz) {
+  // 優先用 Generic Sensor API（可要求較高頻率），不支援時退回 devicemotion
+  if ("Accelerometer" in window && "Gyroscope" in window) {
+    try {
+      const acc = new Accelerometer({ frequency: hz });
+      const gyr = new Gyroscope({ frequency: hz });
+      gyr.addEventListener("reading", () => { lastGyro = [gyr.x, gyr.y, gyr.z]; });
+      acc.addEventListener("reading", () => pushImu(acc.timestamp, acc.x, acc.y, acc.z, ...lastGyro));
+      acc.start(); gyr.start();
+      sensors = [acc, gyr];
+      $("sImuSrc").textContent = "Generic Sensor API（rad/s）";
+      return "generic";
+    } catch (e) { console.warn(e); }
+  }
+  if (typeof DeviceMotionEvent !== "undefined" && typeof DeviceMotionEvent.requestPermission === "function") {
+    const r = await DeviceMotionEvent.requestPermission();
+    if (r !== "granted") throw new Error("沒有動作感測器權限");
+  }
+  window.addEventListener("devicemotion", (e) => {
+    const a = e.accelerationIncludingGravity, r = e.rotationRate;
+    if (!a || !r) return;
+    const k = Math.PI / 180;   // devicemotion 的角速度單位是 °/s
+    pushImu(e.timeStamp, a.x, a.y, a.z, r.alpha * k, r.beta * k, r.gamma * k);
+  });
+  $("sImuSrc").textContent = "devicemotion（°/s → rad/s）";
+  return "devicemotion";
+}
+
+function startFrames(video, fps) {
+  const canvas = document.createElement("canvas");
+  const ctx = canvas.getContext("2d");
+  const period = 1000 / fps;
+  let nextT = 0;
+  const hasRvfc = "requestVideoFrameCallback" in HTMLVideoElement.prototype;
+  const onFrame = (now, meta) => {
+    if (!running) return;
+    // 影像時間：有 captureTime 就用（感光時間），否則用畫面到達時間；剩下的固定延遲由 VIO 的時間偏移估計吸收
+    const t = (meta && meta.captureTime) ? meta.captureTime : now;
+    $("sTime").textContent = (meta && meta.captureTime) ? "captureTime（感光時間）" : "到達時間（含固定延遲）";
+    if (t >= nextT) {
+      nextT = t + period * 0.9;
+      canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+      ctx.drawImage(video, 0, 0);
+      canvas.toBlob(async (blob) => {
+        if (!blob || !ws || ws.readyState !== 1 || ws.bufferedAmount > 2e6) return;   // 網路塞住就丟這張
+        const head = new DataView(new ArrayBuffer(16));
+        head.setFloat64(0, t, true); head.setUint32(8, canvas.width, true); head.setUint32(12, canvas.height, true);
+        ws.send(new Blob([head.buffer, blob]));
+        frameCount++;
+      }, "image/jpeg", 0.85);
+    }
+    if (hasRvfc) video.requestVideoFrameCallback(onFrame); else requestAnimationFrame((n) => onFrame(n, null));
+  };
+  if (hasRvfc) video.requestVideoFrameCallback(onFrame); else requestAnimationFrame((n) => onFrame(n, null));
+}
+
+function stats() {
+  if (!running) return;
+  const now = performance.now(), dt = (now - lastStatT) / 1000;
+  $("sFps").textContent = (frameCount / dt).toFixed(1) + " Hz";
+  $("sImu").textContent = (imuCount / dt).toFixed(0) + " Hz";
+  frameCount = 0; imuCount = 0; lastStatT = now;
+  setTimeout(stats, 1000);
+}
+
+async function start() {
+  const fps = +$("fps").value, hz = +$("imuHz").value;
+  const [w, h] = $("res").value.split("x").map(Number);
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: { ideal: "environment" }, width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: Math.max(fps, 30) } },
+    audio: false });
+  const video = $("video");
+  video.srcObject = stream; await video.play();
+  const imuSource = await startImu(hz);
+  ws = new WebSocket(`wss://${location.host}/ws`);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => {
+    $("sConn").textContent = "已連線";
+    running = true;
+    const track = stream.getVideoTracks()[0].getSettings();
+    send({ type: "hello", userAgent: navigator.userAgent, imuSource, video: { width: track.width, height: track.height, frameRate: track.frameRate },
+           timeOrigin: performance.timeOrigin });
+    startSync(); startFrames(video, fps); stats();
+    setInterval(() => { if (imuBuf.length) { send({ type: "imu", samples: imuBuf }); imuBuf = []; } }, 20);
+  };
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.type === "pong") {
+      const t1 = performance.now(), rtt = t1 - m.t0;
+      minRtt = Math.min(minRtt, rtt);
+      $("sRtt").textContent = minRtt.toFixed(1) + " ms";
+      send({ type: "sync", t0: m.t0, t1, ts: m.ts });
+    }
+  };
+  ws.onclose = () => { $("sConn").textContent = "已斷線"; stop(); };
+}
+
+function stop() {
+  running = false;
+  sensors.forEach((s) => s.stop()); sensors = [];
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  if (ws && ws.readyState === 1) ws.close();
+  $("btn").textContent = "開始"; $("btn").classList.remove("stop");
+}
+
+$("btn").onclick = async () => {
+  if (running) { stop(); return; }
+  try { $("btn").textContent = "停止"; $("btn").classList.add("stop"); await start(); }
+  catch (e) { alert("無法開始：" + e.message); stop(); }
+};
+</script>
+</body>
+</html>

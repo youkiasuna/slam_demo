@@ -1,0 +1,116 @@
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "sim"))
+sys.path.insert(0, str(ROOT / "tools"))
+import frames  # noqa: E402
+import generate_world as gw  # noqa: E402
+from mapping.evaluate import dilate, evaluate  # noqa: E402
+from mapping.gt_map import gt_grid  # noqa: E402
+from mapping.occupancy import FREE, OCCUPIED, UNKNOWN, GridSpec, MapperParams, OccupancyMapper  # noqa: E402
+
+W, H, F = 160, 120, 100.0
+INTR = (F, F, W / 2, H / 2)
+# 測試影像焦距小，取樣要密一點，2 m 外相鄰射線間隔才會小於格子
+DENSE = MapperParams(pixel_stride=2)
+
+
+def camera_pose(x=0.0, y=0.0, yaw=0.0, height=0.16):
+    """相機光學座標 → 世界座標；車頭朝 yaw。"""
+    c, s = np.cos(yaw), np.sin(yaw)
+    r_world_base = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+    t = np.eye(4)
+    t[:3, :3] = r_world_base @ frames.R_BASE_OPTICAL
+    t[:3, 3] = (x, y, height)
+    return t
+
+
+def render_wall(t_wc, wall_x=2.0, wall_top=1.0):
+    """解析渲染：x = wall_x 的牆（高 wall_top）加上 z = 0 的地板，其餘看不到（inf）。"""
+    v, u = np.mgrid[0:H, 0:W]
+    d_cam = np.stack([(u - W / 2) / F, (v - H / 2) / F, np.ones_like(u, float)], axis=-1)
+    d_world = d_cam @ t_wc[:3, :3].T
+    o = t_wc[:3, 3]
+    depth = np.full((H, W), np.inf)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        s_wall = (wall_x - o[0]) / d_world[..., 0]
+        z_at_wall = o[2] + s_wall * d_world[..., 2]
+        hit_wall = (s_wall > 0) & (z_at_wall >= 0) & (z_at_wall <= wall_top)
+        s_floor = -o[2] / d_world[..., 2]
+        hit_floor = (s_floor > 0) & (d_world[..., 2] < 0)
+    s = np.where(hit_wall, s_wall, np.inf)
+    s = np.where(hit_floor & (s_floor < s), s_floor, s)
+    depth[np.isfinite(s)] = s[np.isfinite(s)]  # 方向向量的 z 分量為 1，所以 s 就是深度
+    return depth
+
+
+def test_wall_is_occupied_and_space_in_front_is_free():
+    spec = GridSpec(resolution=0.05, origin_xy=(-1.0, -2.0), size_xy=(80, 80))
+    mapper = OccupancyMapper(spec, DENSE)
+    t = camera_pose()
+    for _ in range(3):
+        mapper.integrate(render_wall(t), INTR, t)
+    grid = mapper.grid()
+    cell = lambda x, y: tuple(spec.world_to_cell(np.array([[x, y]]))[0])
+    assert grid[cell(2.01, 0.0)] == OCCUPIED
+    assert grid[cell(1.0, 0.0)] == FREE
+    assert grid[cell(2.6, 0.0)] == UNKNOWN          # 牆後面看不到
+    assert grid[cell(-0.5, 0.0)] == UNKNOWN         # 相機後方
+
+
+def test_wall_taller_than_obstacle_band_is_still_marked():
+    spec = GridSpec(resolution=0.05, origin_xy=(-1.0, -2.0), size_xy=(80, 80))
+    mapper = OccupancyMapper(spec, DENSE)
+    t = camera_pose()
+    for _ in range(3):
+        mapper.integrate(render_wall(t, wall_top=3.0), INTR, t)
+    cell = tuple(spec.world_to_cell(np.array([[2.01, 0.0]]))[0])
+    assert mapper.grid()[cell] == OCCUPIED
+
+
+def test_mark_free_disk():
+    spec = GridSpec(resolution=0.05, origin_xy=(-1.0, -1.0), size_xy=(40, 40))
+    mapper = OccupancyMapper(spec)
+    mapper.mark_free_disk((0.0, 0.0), 0.25)
+    grid = mapper.grid()
+    assert grid[20, 20] == FREE and grid[0, 0] == UNKNOWN
+
+
+def test_gt_grid_has_walls_and_obstacles(tmp_path):
+    manifest = gw.generate_world(tmp_path / "w", seed=42)
+    spec = GridSpec()
+    gt = gt_grid(manifest, spec)
+    cell = lambda x, y: tuple(spec.world_to_cell(np.array([[x, y]]))[0])
+    assert gt[cell(3.95, 0.0)] == OCCUPIED
+    assert gt[cell(-2.8, 0.0)] == FREE
+    assert gt[cell(4.3, 0.0)] == UNKNOWN
+    o = manifest["obstacles"][0]
+    assert gt[cell(o["x"], o["y"])] == OCCUPIED
+
+
+def test_evaluate_perfect_and_unknown():
+    gt = np.full((10, 10), FREE, np.int8)
+    gt[0, :] = OCCUPIED
+    perfect = evaluate(gt.copy(), gt)
+    assert perfect["occ_iou"] == 1.0 and perfect["known_ratio"] == 1.0 and perfect["false_free_rate"] == 0.0
+    empty = evaluate(np.full_like(gt, UNKNOWN), gt)
+    assert empty["known_ratio"] == 0.0 and empty["occ_iou"] == 0.0
+
+
+def test_evaluate_flags_false_free():
+    gt = np.full((10, 10), FREE, np.int8)
+    gt[5, 5] = OCCUPIED
+    pred = np.full_like(gt, FREE)
+    report = evaluate(pred, gt)
+    assert report["false_free_rate"] == pytest.approx(1 / 100)
+
+
+def test_dilate():
+    m = np.zeros((5, 5), bool)
+    m[2, 2] = True
+    assert dilate(m, 1).sum() == 5
