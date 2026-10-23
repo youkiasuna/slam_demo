@@ -45,11 +45,12 @@ class LiveDepth(Node):
         p("camera_info_topic", "/camera/camera_info")
         p("output_topic", "/camera/depth_est")
         p("camera_frame", "camera_optical_frame")
-        p("vio_frame", "odom")            # OpenVINS 的 global 在 TF 樹裡就是 odom
+        p("vio_frame", "vio_global")      # OpenVINS 的原始 global 座標（slam_tf_bridge 發布）；odom 已改成 z = 0 為地面
         p("rate_hz", 5.0)
         p("process_res", 378)   # VIO 校正後各解析度精度幾乎相同（更新紀錄 010），用最快的
         p("rescale", True)
         p("smoothing", 0.3)
+        p("torch_threads", 2)   # PyTorch 預設用滿所有核心，會和 OpenVINS 搶 CPU（更新紀錄 013）
         g = lambda name: self.get_parameter(name).value
         self.camera_frame, self.vio_frame = g("camera_frame"), g("vio_frame")
         self.process_res, self.rescale, self.smoothing = g("process_res"), g("rescale"), g("smoothing")
@@ -58,6 +59,11 @@ class LiveDepth(Node):
         self.points = {}
         self.scale = None
         self.lock = threading.Lock()
+        import cv2
+        import torch
+        cv2.setNumThreads(1)
+        torch.set_num_threads(int(g("torch_threads")))
+        torch.set_num_interop_threads(1)
         self.get_logger().info("載入 DA3 Metric Large…")
         self.model = load_da3()
         self.tf_buffer = Buffer(cache_time=Duration(seconds=10.0))

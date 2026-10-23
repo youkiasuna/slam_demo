@@ -137,10 +137,9 @@ class Relocalizer(Node):
         return msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
 
     def on_image(self, msg: Image) -> None:
-        img = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step)[:, : msg.width * 3]
-        gray = cv2.cvtColor(img.reshape(msg.height, msg.width, 3), cv2.COLOR_RGB2GRAY)
+        # 先只存訊息，等深度到了真的要用才轉灰階（影像 20 Hz、實際只用約 5 Hz）
         t = self.stamp_ns(msg)
-        self.images[t] = gray
+        self.images[t] = msg
         for old in [k for k in self.images if k < t - 2_000_000_000]:
             del self.images[old]
 
@@ -155,9 +154,11 @@ class Relocalizer(Node):
     def on_depth(self, msg: Image) -> None:
         if self.intr is None or msg.encoding != "32FC1":
             return
-        gray = self.images.get(self.stamp_ns(msg))
-        if gray is None:
+        image = self.images.get(self.stamp_ns(msg))
+        if image is None:
             return
+        img = np.frombuffer(image.data, np.uint8).reshape(image.height, image.step)[:, : image.width * 3]
+        gray = cv2.cvtColor(img.reshape(image.height, image.width, 3), cv2.COLOR_RGB2GRAY)
         t_map_cam = self.camera_pose(msg)
         if t_map_cam is None:
             return

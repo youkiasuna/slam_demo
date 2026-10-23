@@ -42,7 +42,12 @@ source "$ROOT/third_party/ws/install/setup.bash"
 set -u
 
 # --- 場景與模擬 -------------------------------------------------------------
-python sim/generate_world.py --seed "$SEED" --output "$RUN/world" --depth-rate 5
+if [[ "$DEPTH_TOPIC" == "/sim/depth" ]]; then
+  python sim/generate_world.py --seed "$SEED" --output "$RUN/world" --depth-rate 5
+else
+  # 純相機：不產生真值深度相機，省下 Gazebo 算圖與橋接的 CPU
+  python sim/generate_world.py --seed "$SEED" --output "$RUN/world" --no-depth
+fi
 start gazebo.log gz sim -r -s --headless-rendering "$RUN/world.sdf" -v 2
 start bridge.log ros2 run ros_gz_bridge parameter_bridge --ros-args -p config_file:="$ROOT/sim/config/bridge.yaml"
 start rsp.log ros2 run robot_state_publisher robot_state_publisher --ros-args \
@@ -61,7 +66,8 @@ start tf_bridge.log python nav/slam_tf_bridge.py --ros-args -p use_sim_time:=tru
 if [[ "$DEPTH_TOPIC" == "/camera/depth_est" ]]; then
   # 純相機：即時單目深度（DA3 + VIO 尺度校正，GPU），取代 Gazebo 真值深度
   PIXI="$(command -v pixi || echo "$HOME/.pixi/bin/pixi")"
-  start depth_node.log "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python depth/live_depth_node.py \
+  start depth_node.log env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+    "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python depth/live_depth_node.py \
     --ros-args -p use_sim_time:=true
 fi
 start mapper.log python nav/live_mapper.py --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC"

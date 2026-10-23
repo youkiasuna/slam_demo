@@ -3,7 +3,9 @@
 <sdf version="1.9">
   <world name="slam_lab">
     <physics name="default_physics" type="ignored">
-      <max_step_size>0.001</max_step_size>
+      <!-- 2.5 ms：/clock 每秒 400 筆（1 ms 時約 750–1000 筆，每個用模擬時間的 Python 節點都要處理，吃掉大量 CPU）；
+           IMU 200 Hz 每 2 步取樣一次（更新紀錄 013） -->
+      <max_step_size>0.0025</max_step_size>
       <real_time_factor>1.0</real_time_factor>
     </physics>
     <gravity>0 0 -9.81</gravity>

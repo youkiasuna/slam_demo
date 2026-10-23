@@ -3,7 +3,11 @@
 輸入：SLAM 的 IMU 位姿（nav_msgs/Odometry，frame 為 SLAM 的 global）。
 輸出：
   TF map → odom      由已知出發點決定（SLAM 的 global 視為 odom）；收到 /reloc/correction 時平滑套用修正
-  TF odom → base_link 每筆 SLAM 位姿
+  TF odom → base_link 每筆 SLAM 位姿（z 平移調整成 odom 的 z = 0 為地面）
+  TF odom → vio_global 靜態：VIO 原本的 global 座標（VIO 3D 特徵點用這個座標系）
+
+VIO 的 global 原點是 IMU 初始化時的位置，z = 0 在 IMU 高度而不是地面；建圖與障礙層的高度門檻都假設
+z = 0 是地面，所以用已知的 base_link 離地高度把 odom 往下移（更新紀錄 013）。
   /slam/odom          nav_msgs/Odometry（odom → base_link）
 
 SLAM 初始化時車子靜止在出發點，所以用第一筆位姿把 global 對齊到地圖：只對齊航向與平移（4 自由度），
@@ -92,6 +96,8 @@ class SlamTfBridge(Node):
         self.declare_parameter("imu_xyz_in_base", [0.0, 0.0, 0.08])
         self.declare_parameter("start_xy_yaw", [0.0, 0.0, 0.0])
         self.declare_parameter("correction_smoothing", 0.5)
+        self.declare_parameter("max_rate_hz", 50.0)
+        self.declare_parameter("base_height_m", 0.067)   # base_link 離地高度（Gazebo 車模；實車需實測）   # OpenVINS 位姿約 150–200 Hz，Nav2 用不到，降頻省 CPU
         self.t_imu_base = np.linalg.inv(se3(np.eye(3), self.get_parameter("imu_xyz_in_base").value))
         self.start = tuple(self.get_parameter("start_xy_yaw").value)
         self.t_map_global = None
@@ -99,6 +105,10 @@ class SlamTfBridge(Node):
         self.static_tf = StaticTransformBroadcaster(self)
         self.odom_pub = self.create_publisher(Odometry, "/slam/odom", 20)
         self.smoothing = self.get_parameter("correction_smoothing").value
+        self.min_period = 1.0 / self.get_parameter("max_rate_hz").value
+        self.last_stamp = -1.0
+        self.base_height = self.get_parameter("base_height_m").value
+        self.z_offset = None
         self.create_subscription(Odometry, self.get_parameter("slam_odom_topic").value, self.on_slam, 50)
         self.create_subscription(PoseStamped, "/reloc/correction", self.on_correction, 10)
         self.corrections = 0
@@ -114,11 +124,22 @@ class SlamTfBridge(Node):
         self.corrections += 1
 
     def on_slam(self, msg: Odometry) -> None:
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if self.t_map_global is not None and stamp - self.last_stamp < self.min_period:
+            return
+        self.last_stamp = stamp
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
         t_global_base = se3(quat_to_matrix(q), (p.x, p.y, p.z)) @ self.t_imu_base
+        if self.z_offset is None:
+            # 初始化時車子靜止在地面上：讓 base_link 的 z 等於離地高度
+            self.z_offset = self.base_height - t_global_base[2, 3]
+            shift = se3(np.eye(3), (0.0, 0.0, -self.z_offset))
+            self.static_tf.sendTransform(to_transform(shift, "odom", "vio_global", msg.header.stamp))
+        t_global_base = t_global_base.copy()
+        t_global_base[2, 3] += self.z_offset          # 以下的 global 指 odom（z = 0 為地面）
         if self.t_map_global is None:
             self.t_map_global = map_from_global(t_global_base, self.start)
-            self.get_logger().info(f"map → odom 已設定（出發點 {self.start}）")
+            self.get_logger().info(f"map → odom 已設定（出發點 {self.start}，高度修正 {self.z_offset:+.3f} m）")
         self.last_global_base = t_global_base
         self.tf.sendTransform([to_transform(self.t_map_global, "map", "odom", msg.header.stamp),
                                to_transform(t_global_base, "odom", "base_link", msg.header.stamp)])
