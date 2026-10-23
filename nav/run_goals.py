@@ -70,10 +70,19 @@ def main() -> int:
     if not node.client.wait_for_server(timeout_sec=60.0):
         print("等不到 navigate_to_pose 動作伺服器")
         return 2
+    # 用模擬時間計時：還沒收到 /clock 時 now() 是 0，第一個目標會被誤判為逾時
+    deadline = time.monotonic() + 30.0
+    while node.now_s() <= 0.0 and time.monotonic() < deadline:
+        rclpy.spin_once(node, timeout_sec=0.1)
     results = []
     for x, y in goals:
         node.get_logger().info(f"前往 ({x:.2f}, {y:.2f})")
-        r = node.go(x, y, args.timeout)
+        for attempt in range(6):   # Nav2 剛啟動時可能還沒進入 active，會拒絕目標
+            r = node.go(x, y, args.timeout)
+            if r["status"] != "rejected":
+                break
+            node.get_logger().warn("目標被拒絕，5 秒後重試")
+            time.sleep(5.0)
         node.get_logger().info(f"  → {r['status']}（{r['end_s'] - r['start_s']:.1f} s）")
         results.append(r)
         args.out.write_text(json.dumps({"results": results}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

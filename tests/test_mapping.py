@@ -114,3 +114,31 @@ def test_dilate():
     m = np.zeros((5, 5), bool)
     m[2, 2] = True
     assert dilate(m, 1).sum() == 5
+
+
+def test_frame_scale_recovers_known_scale():
+    import rescale_depth as rd
+    t = camera_pose()
+    depth = render_wall(t, wall_top=3.0)
+    rng = np.random.default_rng(0)
+    # 牆上隨機取點當成 VIO 特徵點（世界座標）
+    pts = np.stack([np.full(200, 2.0), rng.uniform(-0.8, 0.8, 200), rng.uniform(0.2, 0.9, 200)], 1)
+    pred = np.where(np.isfinite(depth), depth / 1.3, 0.0)   # 預測深度系統性少 1.3 倍
+    scale, n = rd.frame_scale(pts, t, pred, INTR)
+    assert n >= 15
+    assert scale == pytest.approx(1.3, rel=0.03)
+
+
+def test_ray_over_low_obstacle_does_not_clear_it():
+    """看向遠處高牆的射線從矮箱子上方越過，箱子仍要標成 occupied。"""
+    spec = GridSpec(resolution=0.05, origin_xy=(-1.0, -2.0), size_xy=(100, 80))
+    mapper = OccupancyMapper(spec, DENSE)
+    t = camera_pose()
+    box = (1.0, 1.2)   # x 範圍，高 0.3 m 的矮箱子
+    for _ in range(3):
+        wall = render_wall(t, wall_x=3.0, wall_top=3.0)
+        near = render_wall(t, wall_x=box[0], wall_top=0.3)
+        depth = np.where(np.isfinite(near) & (near < wall), near, wall)
+        mapper.integrate(depth, INTR, t)
+    cell = tuple(spec.world_to_cell(np.array([[1.01, 0.0]]))[0])
+    assert mapper.grid()[cell] == OCCUPIED

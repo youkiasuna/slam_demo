@@ -4,7 +4,9 @@
   truth  Gazebo 真值（上限基準）
   slam   SLAM 輸出的 TUM 軌跡；用開頭一段做 4 自由度對齊到 Gazebo 座標（等同實際使用時已知出發點），
          之後的漂移會如實反映在地圖上
-深度來源目前是錄影中的 /sim/depth（Gazebo 真值深度，上限基準）。
+深度來源：
+  預設   錄影中的 /sim/depth（Gazebo 真值深度，上限基準）
+  --depth-dir  單目深度模型預測的 <ns>.npy（depth/predict_depth_da3.py 的輸出）
 """
 
 from __future__ import annotations
@@ -55,6 +57,16 @@ def depth_image(msg) -> np.ndarray:
     return np.frombuffer(msg.data, dtype=np.float32).reshape(msg.height, msg.step // 4)[:, : msg.width]
 
 
+def depth_frames(bag: Path, depth_dir: Path | None):
+    """依時間順序產生 (時間, 深度影像)。"""
+    if depth_dir is None:
+        for _, msg in read_messages(bag, ["/sim/depth"]):
+            yield stamp_s(msg), depth_image(msg)
+        return
+    for path in sorted(depth_dir.glob("*.npy"), key=lambda q: int(q.stem)):
+        yield int(path.stem) * 1e-9, np.load(path).astype(np.float32)
+
+
 def plot(path: Path, pred: np.ndarray, gt: np.ndarray, spec: GridSpec, poses_xy: np.ndarray, title: str) -> None:
     rgb = np.full(pred.shape + (3,), 0.55)               # 灰：unknown
     rgb[pred == FREE] = (1.0, 1.0, 1.0)
@@ -86,6 +98,7 @@ def main() -> int:
     parser.add_argument("--head-align-s", type=float, default=15.0)
     parser.add_argument("--max-pose-gap-s", type=float, default=0.03)
     parser.add_argument("--pixel-stride", type=int, default=8)
+    parser.add_argument("--depth-dir", type=Path, default=None, help="改用預測深度（<ns>.npy）")
     parser.add_argument("--label", required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     args = parser.parse_args()
@@ -101,21 +114,21 @@ def main() -> int:
     spec = GridSpec()
     mapper = OccupancyMapper(spec, MapperParams(pixel_stride=args.pixel_stride))
     used, skipped, used_xy = 0, 0, []
-    for _, msg in read_messages(args.run / "bag", ["/sim/depth"]):
-        t = stamp_s(msg)
+    for t, depth in depth_frames(args.run / "bag", args.depth_dir):
         k = bisect.bisect_left(times, t)
         best = min((i for i in (k - 1, k) if 0 <= i < len(times)), key=lambda i: abs(times[i] - t), default=None)
         if best is None or abs(times[best] - t) > args.max_pose_gap_s:
             skipped += 1
             continue
         t_wb = poses[best]
-        mapper.integrate(depth_image(msg), intrinsics, t_wb @ t_bc)
+        mapper.integrate(depth, intrinsics, t_wb @ t_bc)
         mapper.mark_free_disk(tuple(t_wb[:2, 3]), ROBOT_RADIUS_M)
         used_xy.append(t_wb[:2, 3])
         used += 1
     pred = mapper.grid()
     gt = gt_grid(manifest, spec)
     report = {"label": args.label, "pose": args.pose, "est": str(args.est) if args.est else None,
+              "depth": str(args.depth_dir) if args.depth_dir else "gazebo_truth",
               "depth_frames_used": used, "depth_frames_skipped": skipped, "alignment": alignment,
               **evaluate(pred, gt)}
     args.out_dir.mkdir(parents=True, exist_ok=True)

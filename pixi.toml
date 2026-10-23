@@ -77,3 +77,21 @@ build-orbslam3 = "bash scripts/build_orbslam3.sh"
 
 [environments]
 orbslam = { features = ["orbslam"], no-default-feature = true }
+depth = { features = ["depth"], no-default-feature = true }
+
+# 單目深度模型（GPU）：Depth Anything V2 等，與 ROS 環境分開
+[feature.depth]
+channels = ["https://prefix.dev/conda-forge"]
+
+[feature.depth.system-requirements]
+# 讓 pixi 選 CUDA 版 PyTorch（驅動 580 支援 CUDA 13）
+cuda = "12"
+
+[feature.depth.dependencies]
+python = "3.12.*"
+numpy = "*"
+opencv = "*"
+pytorch-gpu = "*"
+transformers = "*"
+safetensors = "*"
+huggingface_hub = "*"

@@ -3,6 +3,9 @@
 # 在 pixi 環境內執行：pixi run record
 # 可用環境變數調整：SEED IMU_MOUNT IMU_RATE TEXTURE LAPS STYLE SPEED RECORD_DEPTH RUN_NAME FORCE_GPU
 set -euo pipefail
+# 同時跑多個模擬時，每個給不同的 REC_DOMAIN_ID；Gazebo 本身也要用不同的 partition，否則感測器話題會互串
+export ROS_DOMAIN_ID="${REC_DOMAIN_ID:-$ROS_DOMAIN_ID}"
+export GZ_PARTITION="${GZ_PARTITION:-slam_demo_$ROS_DOMAIN_ID}"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"

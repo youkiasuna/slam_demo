@@ -7,6 +7,7 @@
 # SLAM、建圖、Nav2 都只看相機與 IMU。
 set -euo pipefail
 export ROS_DOMAIN_ID="${NAV_DOMAIN_ID:-66}"
+export GZ_PARTITION="${GZ_PARTITION:-slam_demo_$ROS_DOMAIN_ID}"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"

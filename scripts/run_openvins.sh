@@ -42,6 +42,11 @@ setsid python "$ROOT/tools/pose_logger.py" --topic /ov_msckf/poseimu --type pose
   --out "$OUT/estimate.tum" --stats "$OUT/logger_stats.json" >"$OUT/logger.log" 2>&1 &
 LOGGER="$!"
 PIDS+=("$LOGGER")
+# 錄下位姿與 3D 特徵點，給 tools/rescale_depth.py 校正單目深度的尺度
+setsid ros2 bag record --use-sim-time -s mcap -o "$OUT/slam_bag" \
+  /ov_msckf/poseimu /ov_msckf/points_slam /ov_msckf/points_msckf >"$OUT/slam_bag.log" 2>&1 &
+SLAMBAG="$!"
+PIDS+=("$SLAMBAG")
 sleep 3
 
 start_wall=$(date +%s.%N)
@@ -49,8 +54,8 @@ ros2 bag play "$RUN/bag" --clock 200 --rate "$RATE" \
   --topics /clock /camera/image_raw /imu/data >"$OUT/play.log" 2>&1
 end_wall=$(date +%s.%N)
 sleep 2
-kill -TERM -- "-$LOGGER" 2>/dev/null || true
-for _ in $(seq 1 10); do kill -0 "$LOGGER" 2>/dev/null || break; sleep 0.5; done
+kill -TERM -- "-$LOGGER" "-$SLAMBAG" 2>/dev/null || true
+for _ in $(seq 1 20); do kill -0 "$LOGGER" 2>/dev/null || kill -0 "$SLAMBAG" 2>/dev/null || break; sleep 0.5; done
 
 if [[ ! -s "$OUT/estimate.tum" ]]; then
   echo "OpenVINS 沒有輸出任何位姿，見 $OUT/openvins.log" >&2

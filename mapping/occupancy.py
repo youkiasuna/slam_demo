@@ -7,6 +7,8 @@ i 是 y 方向（列）、j 是 x 方向（行），和 ROS nav_msgs/OccupancyGr
   - 高度在 [obstacle_min_z, obstacle_max_z] 的點 → 終點格標 occupied，射線經過的格標 free
   - 高度低於 floor_max_z 的點（看到地板）→ 射線與終點都標 free
   - 其他（太高或超過 max_range）→ 射線在地面上的投影標 free（截在 max_range，終點格不標），不標 occupied
+射線只有在高度低於 clear_max_z 的那一段才標 free：從矮障礙物上方越過的射線（例如看向遠處牆面高處）
+不能把障礙物清掉。
 """
 
 from __future__ import annotations
@@ -46,6 +48,7 @@ class MapperParams:
     floor_max_z: float = 0.05
     obstacle_min_z: float = 0.08
     obstacle_max_z: float = 1.8
+    clear_max_z: float = 0.3          # 射線高度低於此值才標 free（略高於車身 0.24 m）
     hit_logodds: float = 0.85
     miss_logodds: float = -0.4
     clamp: tuple[float, float] = (-4.0, 4.0)
@@ -90,16 +93,20 @@ class OccupancyMapper:
         limit = np.where(far, np.minimum(dist2d, p.max_range), dist2d)
         scale = np.divide(limit, dist2d, out=np.ones_like(limit), where=dist2d > 1e-9)
         ends = origin[:2] + direction * scale[:, None]
+        end_z = origin[2] + (pts[:, 2] - origin[2]) * scale   # 截斷後終點的高度
 
         start_cell = self.spec.world_to_cell(origin[None, :2])[0]
         end_cells = self.spec.world_to_cell(ends)
         free_cells, hit_cells = [], []
         for k in range(len(end_cells)):
             line = _bresenham(start_cell, end_cells[k])
+            # 沿射線線性內插高度，只保留高度在車身範圍內的格子
+            heights = origin[2] + (end_z[k] - origin[2]) * np.linspace(0.0, 1.0, len(line))
+            low = heights <= p.clear_max_z
             if is_floor[k] and not far[k]:
-                free_cells.append(line)          # 看到地板：整條都可通行
+                free_cells.append(line[low])               # 看到地板：可通行
             else:
-                free_cells.append(line[:-1])     # 終點那格不標 free（可能是牆的底部）
+                free_cells.append(line[:-1][low[:-1]])     # 終點那格不標 free（可能是牆的底部）
                 if is_obstacle[k] and not far[k]:
                     hit_cells.append(line[-1:])
         free = self._valid_unique(np.concatenate(free_cells) if free_cells else np.empty((0, 2), np.int64))
