@@ -45,3 +45,32 @@ generate-world = "python sim/generate_world.py --seed 42 --output outputs/worlds
 validate-world = { cmd = "gz sdf -k outputs/worlds/seed_42.sdf", depends-on = ["generate-world"] }
 record = "bash scripts/record_sim.sh"
 build-openvins = "bash scripts/build_openvins.sh"
+matrix = "bash scripts/run_matrix.sh"
+
+# ORB-SLAM3 離線執行（EuRoC 格式），不連 ROS，所以用獨立環境、OpenCV 4 + Eigen 3.4，
+# 避開 ROS Jazzy 的 OpenCV 5 / Eigen 5 相容問題
+[feature.orbslam]
+channels = ["https://prefix.dev/conda-forge"]
+
+[feature.orbslam.dependencies]
+python = "3.12.*"
+numpy = "*"
+cmake = "*"
+make = "*"
+cxx-compiler = "*"
+c-compiler = "*"
+pkg-config = "*"
+opencv = "4.*"
+eigen = "3.4.*"
+pangolin-opengl = "*"
+libboost-devel = "*"
+openssl = "*"
+libopengl-devel = "*"
+libgl-devel = "*"
+libegl-devel = "*"
+
+[feature.orbslam.tasks]
+build-orbslam3 = "bash scripts/build_orbslam3.sh"
+
+[environments]
+orbslam = { features = ["orbslam"], no-default-feature = true }

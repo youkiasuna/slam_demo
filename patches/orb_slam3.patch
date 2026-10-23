@@ -1,0 +1,126 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 016e743..07ca378 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -14,16 +14,16 @@ set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -march=native")
+ 
+ # Check C++11 or C++0x support
+ include(CheckCXXCompilerFlag)
+-CHECK_CXX_COMPILER_FLAG("-std=c++11" COMPILER_SUPPORTS_CXX11)
+-CHECK_CXX_COMPILER_FLAG("-std=c++0x" COMPILER_SUPPORTS_CXX0X)
++CHECK_CXX_COMPILER_FLAG("-std=c++17" COMPILER_SUPPORTS_CXX11)
++CHECK_CXX_COMPILER_FLAG("-std=c++17" COMPILER_SUPPORTS_CXX0X)
+ if(COMPILER_SUPPORTS_CXX11)
+-   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++11")
++   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++17")
+    add_definitions(-DCOMPILEDWITHC11)
+-   message(STATUS "Using flag -std=c++11.")
++   message(STATUS "Using flag -std=c++17.")
+ elseif(COMPILER_SUPPORTS_CXX0X)
+-   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++0x")
++   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++17")
+    add_definitions(-DCOMPILEDWITHC0X)
+-   message(STATUS "Using flag -std=c++0x.")
++   message(STATUS "Using flag -std=c++17.")
+ else()
+    message(FATAL_ERROR "The compiler ${CMAKE_CXX_COMPILER} has no C++11 support. Please use a different C++ compiler.")
+ endif()
+diff --git a/Examples/Monocular-Inertial/mono_inertial_euroc.cc b/Examples/Monocular-Inertial/mono_inertial_euroc.cc
+index b9f320f..6fde0da 100644
+--- a/Examples/Monocular-Inertial/mono_inertial_euroc.cc
++++ b/Examples/Monocular-Inertial/mono_inertial_euroc.cc
+@@ -117,7 +117,12 @@ int main(int argc, char *argv[])
+     cout.precision(17);
+ 
+     // Create SLAM system. It initializes all system threads and gets ready to process frames.
+-    ORB_SLAM3::System SLAM(argv[1],argv[2],ORB_SLAM3::System::IMU_MONOCULAR, true);
++    // slam_demo：伺服器沒有螢幕，不開視窗；設 ORB_SLAM3_VIEWER=1 可開啟
++    const bool use_viewer = getenv("ORB_SLAM3_VIEWER") != nullptr;
++    ORB_SLAM3::System SLAM(argv[1],argv[2],ORB_SLAM3::System::IMU_MONOCULAR, use_viewer);
++    // slam_demo：逐幀記錄即時位姿（相機在世界座標的位姿）、追蹤狀態、慣性初始化進度、地圖編號、追蹤耗時(ms)
++    ofstream rt_file(bFileName ? "rt_" + file_name + ".txt" : "rt_trajectory.txt");
++    rt_file << fixed;
+     float imageScale = SLAM.GetImageScale();
+ 
+     double t_resize = 0.f;
+@@ -192,7 +197,7 @@ int main(int argc, char *argv[])
+ 
+             // Pass the image to the SLAM system
+             // cout << "tframe = " << tframe << endl;
+-            SLAM.TrackMonocular(im,tframe,vImuMeas); // TODO change to monocular_inertial
++            Sophus::SE3f Tcw = SLAM.TrackMonocular(im,tframe,vImuMeas); // TODO change to monocular_inertial
+ 
+     #ifdef COMPILEDWITHC11
+             std::chrono::steady_clock::time_point t2 = std::chrono::steady_clock::now();
+@@ -210,6 +215,15 @@ int main(int argc, char *argv[])
+             // std::cout << "ttrack: " << ttrack << std::endl;
+ 
+             vTimesTrack[ni]=ttrack;
++            {
++                const int state = SLAM.GetTrackingState();
++                const Sophus::SE3f Twc = Tcw.inverse();
++                const Eigen::Vector3f t = Twc.translation();
++                const Eigen::Quaternionf q = Twc.unit_quaternion();
++                rt_file << setprecision(9) << tframe << " " << setprecision(6) << t.x() << " " << t.y() << " " << t.z()
++                        << " " << setprecision(9) << q.x() << " " << q.y() << " " << q.z() << " " << q.w()
++                        << " " << state << " " << SLAM.GetInertialStage() << " " << SLAM.GetCurrentMapId() << " " << setprecision(3) << 1000.0 * ttrack << "\n";
++            }
+ 
+             // Wait to load the next frame
+             double T=0;
+diff --git a/include/LoopClosing.h b/include/LoopClosing.h
+index c9ccb26..7b6bfe0 100644
+--- a/include/LoopClosing.h
++++ b/include/LoopClosing.h
+@@ -223,7 +223,7 @@ protected:
+     bool mbFixScale;
+ 
+ 
+-    bool mnFullBAIdx;
++    int mnFullBAIdx;
+ 
+ 
+ 
+diff --git a/include/System.h b/include/System.h
+index 872c86e..e3f91da 100644
+--- a/include/System.h
++++ b/include/System.h
+@@ -180,6 +180,9 @@ public:
+     // For debugging
+     double GetTimeFromIMUInit();
+     bool isLost();
++    // slam_demo：目前地圖的慣性初始化進度（0 未初始化、1 IMU 已初始化、2 BA1 完成、3 BA2 完成）與地圖編號
++    int GetInertialStage();
++    long unsigned int GetCurrentMapId();
+     bool isFinished();
+ 
+     void ChangeDataset();
+diff --git a/src/System.cc b/src/System.cc
+index 60d9c51..fc7c606 100644
+--- a/src/System.cc
++++ b/src/System.cc
+@@ -1345,6 +1345,24 @@ double System::GetTimeFromIMUInit()
+         return 0.f;
+ }
+ 
++int System::GetInertialStage()
++{
++    Map* pMap = mpAtlas->GetCurrentMap();
++    if (!pMap || !pMap->isImuInitialized())
++        return 0;
++    if (pMap->GetIniertialBA2())
++        return 3;
++    if (pMap->GetIniertialBA1())
++        return 2;
++    return 1;
++}
++
++long unsigned int System::GetCurrentMapId()
++{
++    Map* pMap = mpAtlas->GetCurrentMap();
++    return pMap ? pMap->GetId() : 0;
++}
++
+ bool System::isLost()
+ {
+     if (!mpAtlas->isImuInitialized())

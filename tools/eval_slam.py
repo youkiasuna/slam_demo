@@ -8,6 +8,7 @@
   ate_posyaw_m     只對齊位置與航向（4 自由度）後的位置 RMSE；VIO 已對齊重力，這是 VIO 的標準評估方式
   end_error_*      只用開頭一段做 4 自由度對齊後的終點誤差，最接近實際使用時的累積漂移
   init_delay_s     真值開始到 SLAM 第一筆輸出的時間
+  availability     車子開始移動後，有可用位姿的時間比例（扣除中斷）；導航能用多少時間看這個
   gaps             SLAM 輸出中斷超過門檻的次數與總時間
 """
 
@@ -24,14 +25,15 @@ from evo.core import metrics, sync
 from evo.core.trajectory import PoseTrajectory3D
 from evo.tools import file_interface
 
+from frames import t_base_sensor
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 
-def to_base_frame(traj: PoseTrajectory3D, sensor_xyz_in_base) -> PoseTrajectory3D:
-    """感測器位姿 → base_link 位姿。感測器軸向與 base_link 相同，只差平移。"""
-    t_sensor_base = np.eye(4)
-    t_sensor_base[:3, 3] = -np.asarray(sensor_xyz_in_base, dtype=float)
+def to_base_frame(traj: PoseTrajectory3D, t_base_sensor: np.ndarray) -> PoseTrajectory3D:
+    """感測器位姿 T_w_sensor → base_link 位姿 T_w_base = T_w_sensor · T_sensor_base。"""
+    t_sensor_base = np.linalg.inv(t_base_sensor)
     poses = [p @ t_sensor_base for p in traj.poses_se3]
     return PoseTrajectory3D(poses_se3=poses, timestamps=traj.timestamps.copy())
 
@@ -59,6 +61,11 @@ def evaluate(truth: PoseTrajectory3D, est: PoseTrajectory3D, head_align_s: float
     report["est_rate_hz"] = float((len(est_times) - 1) / (est_times[-1] - est_times[0])) if len(est_times) > 1 else 0.0
     covered_end = min(est_times[-1], truth.timestamps[-1])
     report["coverage"] = float((covered_end - est_times[0]) / (truth.timestamps[-1] - est_times[0]))
+    moved = np.linalg.norm(truth.positions_xyz - truth.positions_xyz[0], axis=1) > 0.05
+    motion_start = float(truth.timestamps[np.argmax(moved)]) if moved.any() else float(truth.timestamps[0])
+    usable = max(0.0, covered_end - max(est_times[0], motion_start)) - float(gaps.sum())
+    report["motion_start_s"] = motion_start
+    report["availability"] = float(max(0.0, usable) / (truth.timestamps[-1] - motion_start))
 
     ref, est_sync = sync.associate_trajectories(truth, est, max_diff=0.02)
     report["matched_poses"] = int(ref.num_poses)
@@ -134,8 +141,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--truth", type=Path, required=True, help="真值 TUM（export_truth.py）")
     parser.add_argument("--est", type=Path, required=True, help="SLAM 輸出 TUM")
-    parser.add_argument("--sensor-xyz-in-base", type=float, nargs=3, default=(0.0, 0.0, 0.0),
-                        help="SLAM 輸出的是哪個感測器的位姿（在 base_link 中的位置）")
+    parser.add_argument("--manifest", type=Path, required=True, help="場景清單（感測器安裝位置）")
+    parser.add_argument("--sensor", choices=("base", "imu", "camera"), required=True,
+                        help="SLAM 輸出的是哪個座標系的位姿")
     parser.add_argument("--head-align-s", type=float, default=15.0)
     parser.add_argument("--gap-s", type=float, default=0.5)
     parser.add_argument("--label", default="slam")
@@ -143,7 +151,8 @@ def main() -> int:
     args = parser.parse_args()
 
     truth = file_interface.read_tum_trajectory_file(str(args.truth))
-    est = to_base_frame(file_interface.read_tum_trajectory_file(str(args.est)), args.sensor_xyz_in_base)
+    manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+    est = to_base_frame(file_interface.read_tum_trajectory_file(str(args.est)), t_base_sensor(manifest, args.sensor))
     report, data = evaluate(truth, est, args.head_align_s, args.gap_s)
     report = {"label": args.label, "truth": str(args.truth), "est": str(args.est), **report}
     args.out_dir.mkdir(parents=True, exist_ok=True)

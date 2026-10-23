@@ -1,7 +1,11 @@
 """資料收集駕駛：沿 loop 走廊繞圈，產生給 SLAM 比較用的錄影。
 
 用 Gazebo 真值位姿開車（只為了安全地走完固定路線），真值不會進入 SLAM 的輸入。
-速度週期變化並在每個轉角停車、原地轉：地面車等速直線時 VIO 尺度不可觀，需要加減速激勵。
+速度週期變化：地面車等速直線時 VIO 尺度不可觀，需要加減速激勵。
+
+兩種行駛方式：
+  stop_turn  每個轉角停車、原地轉（壓力測試：純旋轉對單目 SLAM 是退化情況）
+  smooth     轉角走圓弧、不停車（導航時可讓控制器避免原地轉）
 """
 
 from __future__ import annotations
@@ -59,19 +63,73 @@ def lookahead_point(start, end, position, lookahead):
     return (sx + ux * target, sy + uy * target)
 
 
-def speed_profile(t: float) -> float:
-    mid = (MAX_LINEAR + MIN_LINEAR) / 2
-    amp = (MAX_LINEAR - MIN_LINEAR) / 2
-    return mid + amp * math.sin(2 * math.pi * t / SPEED_PERIOD_S)
+def speed_profile(t: float, low: float = MIN_LINEAR, high: float = MAX_LINEAR, period: float = SPEED_PERIOD_S) -> float:
+    """正弦速度曲線。加速度振幅 = π·(high−low)/period，需明顯大於加速度計噪聲，尺度才可觀。"""
+    mid = (high + low) / 2
+    amp = (high - low) / 2
+    return mid + amp * math.sin(2 * math.pi * t / period)
+
+
+ARC_RADIUS_M = 0.6
+ARC_SPEED = 0.15
+PATH_STEP_M = 0.05
+
+
+def build_smooth_path(route, radius: float = ARC_RADIUS_M, step: float = PATH_STEP_M) -> list[tuple[float, float]]:
+    """把折線路線的中間轉角換成圓弧，回傳間距約 step 的密集點列。起點與終點不圓角。"""
+    def unit(a, b):
+        d = math.dist(a, b)
+        return ((b[0] - a[0]) / d, (b[1] - a[1]) / d)
+
+    def line(a, b):
+        n = max(1, int(math.dist(a, b) / step))
+        return [(a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n) for k in range(1, n + 1)]
+
+    path = [tuple(route[0])]
+    for i in range(1, len(route) - 1):
+        prev, corner, nxt = route[i - 1], route[i], route[i + 1]
+        u_in, u_out = unit(prev, corner), unit(corner, nxt)
+        turn = wrap(math.atan2(u_out[1], u_out[0]) - math.atan2(u_in[1], u_in[0]))
+        if abs(turn) < 1e-3:
+            path += line(path[-1], corner)
+            continue
+        # 與兩邊相切的圓弧：切點離轉角 radius·tan(|turn|/2)
+        cut = min(radius * math.tan(abs(turn) / 2), 0.45 * math.dist(prev, corner), 0.45 * math.dist(corner, nxt))
+        r = cut / math.tan(abs(turn) / 2)
+        entry = (corner[0] - u_in[0] * cut, corner[1] - u_in[1] * cut)
+        path += line(path[-1], entry)
+        side = 1 if turn > 0 else -1
+        center = (entry[0] - side * u_in[1] * r, entry[1] + side * u_in[0] * r)
+        a0 = math.atan2(entry[1] - center[1], entry[0] - center[0])
+        n = max(2, int(abs(turn) * r / step))
+        path += [(center[0] + r * math.cos(a0 + turn * k / n), center[1] + r * math.sin(a0 + turn * k / n))
+                 for k in range(1, n + 1)]
+    path += line(path[-1], tuple(route[-1]))
+    return path
+
+
+def path_lookahead(path, index: int, position, lookahead: float, window: int = 40) -> tuple[int, tuple[float, float]]:
+    """在 index 之後的 window 個點內找最近點作為新進度，再往前找距離 ≥ lookahead 的點。"""
+    end = min(len(path), index + window)
+    nearest = min(range(index, end), key=lambda k: math.dist(path[k], position))
+    for k in range(nearest, len(path)):
+        if math.dist(path[k], position) >= lookahead:
+            return nearest, path[k]
+    return nearest, path[-1]
 
 
 class CollectDriver(Node):
-    def __init__(self, route_world, start_xy_yaw, laps: int, timeout_s: float, summary_path: Path | None):
+    def __init__(self, route_world, start_xy_yaw, laps: int, timeout_s: float, summary_path: Path | None,
+                 style: str = "stop_turn", speed: tuple[float, float, float] = (MIN_LINEAR, MAX_LINEAR, SPEED_PERIOD_S)):
         super().__init__("collect_driver", parameter_overrides=[Parameter("use_sim_time", value=True)])
         corners = route_world[1:] * laps
         self.start_xy_yaw = start_xy_yaw
         self.route_world = [tuple(route_world[0])] + [tuple(p) for p in corners]
         self.route = None  # 收到第一筆真值後依其座標系換算
+        self.style = style
+        self.speed = speed
+        self.path = None
+        self.path_index = 0
         self.timeout_s = timeout_s
         self.summary_path = summary_path
         self.pose = None
@@ -106,6 +164,8 @@ class CollectDriver(Node):
                 self.finish("bad_truth_frame")
                 return
             self.route = [world_to_frame(pt, origin) for pt in self.route_world]
+            if self.style == "smooth":
+                self.path = build_smooth_path(self.route)
             self.truth_origin = origin
             self.get_logger().info(f"真值座標原點（世界座標）= {origin}")
         if self.last_xy is not None:
@@ -148,7 +208,25 @@ class CollectDriver(Node):
             self.publish()
             if elapsed >= STATIC_START_S:
                 self.segment = 1
-                self.set_state("turn")
+                self.set_state("follow" if self.style == "smooth" else "turn")
+        elif self.state == "follow":
+            self.path_index, (tx, ty) = path_lookahead(self.path, self.path_index, self.pose, LOOKAHEAD_M)
+            self.segment = 1 + int(self.path_index / max(1, len(self.path) - 1) * (len(self.route) - 2))
+            end = self.path[-1]
+            if self.path_index >= len(self.path) - 3 and math.dist(self.pose, end) < ARRIVE_M:
+                self.segment = len(self.route) - 1
+                self.publish()
+                self.set_state("static_end")
+                return
+            error = wrap(math.atan2(ty - self.pose[1], tx - self.pose[0]) - self.yaw)
+            # 前方 1 m 內有轉彎就降到圓弧速度
+            ahead = self.path[min(len(self.path) - 1, self.path_index + int(1.0 / PATH_STEP_M))]
+            bend = abs(wrap(math.atan2(ahead[1] - self.pose[1], ahead[0] - self.pose[0]) - self.yaw))
+            linear = speed_profile(now - self.started, *self.speed) * max(0.0, math.cos(error))
+            if bend > 0.3:
+                linear = min(linear, ARC_SPEED)
+            linear = min(linear, max(0.05, 0.6 * math.dist(self.pose, end)))
+            self.publish(linear, 2.5 * error)
         elif self.state == "turn":
             target = self.route[self.segment]
             heading = math.atan2(target[1] - self.pose[1], target[0] - self.pose[0])
@@ -165,7 +243,7 @@ class CollectDriver(Node):
                 return
             tx, ty = lookahead_point(start, end, self.pose, LOOKAHEAD_M)
             error = wrap(math.atan2(ty - self.pose[1], tx - self.pose[0]) - self.yaw)
-            linear = speed_profile(now - self.started) * max(0.0, math.cos(error))
+            linear = speed_profile(now - self.started, *self.speed) * max(0.0, math.cos(error))
             # 快到終點時減速，避免衝過頭
             linear = min(linear, max(0.05, 0.6 * math.dist(self.pose, end)))
             self.publish(linear, 2.5 * error)
@@ -195,13 +273,17 @@ def main() -> int:
     parser.add_argument("--laps", type=int, default=2)
     parser.add_argument("--timeout", type=float, default=900.0, help="模擬時間上限（秒）")
     parser.add_argument("--summary", type=Path, default=None)
+    parser.add_argument("--style", choices=("stop_turn", "smooth"), default="stop_turn")
+    parser.add_argument("--speed", type=float, nargs=3, default=(MIN_LINEAR, MAX_LINEAR, SPEED_PERIOD_S),
+                        metavar=("LOW", "HIGH", "PERIOD"), help="速度曲線：最低、最高（m/s）與週期（s）")
     args = parser.parse_args()
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     if not manifest.get("loop_route_world"):
         raise SystemExit("場景不是 loop 版面，沒有資料收集路線")
     rclpy.init()
     node = CollectDriver(manifest["loop_route_world"], manifest["start_xy_yaw"], args.laps,
-                         args.timeout, args.summary)
+                         args.timeout, args.summary, style=args.style,
+                         speed=tuple(args.speed))
     try:
         while rclpy.ok() and not node.done:
             rclpy.spin_once(node, timeout_sec=0.1)
@@ -211,7 +293,7 @@ def main() -> int:
         for _ in range(5):
             node.publish()
             time.sleep(0.02)
-        summary = node.summary()
+        summary = {**node.summary(), "style": args.style, "speed_low_high_period": list(args.speed)}
         print(json.dumps(summary, ensure_ascii=False))
         if args.summary:
             args.summary.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

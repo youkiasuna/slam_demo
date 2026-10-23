@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / "sim"))
 import collect_driver as cd  # noqa: E402
 import eval_slam  # noqa: E402
 import generate_world as gw  # noqa: E402
+import frames  # noqa: E402
 import make_openvins_config as mo  # noqa: E402
 
 
@@ -41,6 +42,7 @@ def test_perfect_estimate_has_zero_error():
     assert report["scale"] == pytest.approx(1.0, abs=1e-6)
     assert report["end_error_m"] < 1e-6
     assert report["gaps"]["count"] == 0
+    assert report["availability"] == pytest.approx(1.0, abs=0.01)
 
 
 def test_scale_error_is_detected():
@@ -56,13 +58,15 @@ def test_to_base_frame_removes_sensor_offset():
         poses_se3=[p @ np.block([[np.eye(3), np.array([[0.18], [0], [0.16]])], [np.zeros((1, 3)), np.ones((1, 1))]])
                    for p in truth.poses_se3],
         timestamps=truth.timestamps.copy())
-    base = eval_slam.to_base_frame(sensor, (0.18, 0.0, 0.16))
+    t_base_sensor = np.eye(4)
+    t_base_sensor[:3, 3] = (0.18, 0.0, 0.16)
+    base = eval_slam.to_base_frame(sensor, t_base_sensor)
     assert np.allclose(base.positions_xyz, truth.positions_xyz)
 
 
 def test_camera_to_imu_axes(tmp_path):
     manifest = gw.generate_world(tmp_path / "w", imu_mount="chassis")
-    t = mo.camera_to_imu(manifest)
+    t = frames.t_imu_camera(manifest)
     r = t[:3, :3]
     assert np.allclose(r @ [0, 0, 1], [1, 0, 0])   # 相機前方 = 車頭
     assert np.allclose(r @ [1, 0, 0], [0, -1, 0])  # 相機右方 = 車的右側
@@ -72,7 +76,7 @@ def test_camera_to_imu_axes(tmp_path):
 
 def test_camera_pitch_points_camera_down(tmp_path):
     manifest = gw.generate_world(tmp_path / "w", camera_pitch_deg=20)
-    forward = mo.camera_to_imu(manifest)[:3, :3] @ [0, 0, 1]
+    forward = frames.t_imu_camera(manifest)[:3, :3] @ [0, 0, 1]
     assert forward[2] == pytest.approx(-math.sin(math.radians(20)))
 
 
@@ -95,3 +99,51 @@ def test_driver_helpers():
     assert cd.lookahead_point((0, 0), (4, 0), (3.9, 0), 0.5) == pytest.approx((4, 0))
     speeds = [cd.speed_profile(t / 10) for t in range(200)]
     assert min(speeds) >= cd.MIN_LINEAR - 1e-9 and max(speeds) <= cd.MAX_LINEAR + 1e-9
+
+
+def test_camera_pose_converts_to_base(tmp_path):
+    manifest = gw.generate_world(tmp_path / "w", camera_pitch_deg=10, imu_mount="phone")
+    truth = _square_traj()
+    t_bc = frames.t_base_camera(manifest)
+    cam = PoseTrajectory3D(poses_se3=[p @ t_bc for p in truth.poses_se3], timestamps=truth.timestamps.copy())
+    base = eval_slam.to_base_frame(cam, frames.t_base_sensor(manifest, "camera"))
+    assert np.allclose([p for p in base.poses_se3], [p for p in truth.poses_se3], atol=1e-9)
+
+
+def test_orbslam3_config(tmp_path):
+    import make_orbslam3_config as mc
+    manifest = gw.generate_world(tmp_path / "w", imu_rate_hz=200, camera_rate_hz=20)
+    text = mc.write_config(manifest, tmp_path / "orb" / "settings.yaml").read_text()
+    assert 'File.version: "1.0"' in text
+    assert "Camera.fps: 20" in text and "IMU.Frequency: 200.0" in text
+    data = text.split("data: [")[1].split("]")[0]
+    m = np.array([float(v) for v in data.split(",")]).reshape(4, 4)
+    assert np.allclose(m, frames.t_imu_camera(manifest), atol=1e-8)
+
+
+def test_smooth_path_rounds_corners():
+    route = [(-2.8, -2.8), (-2.8, 2.8), (2.8, 2.8), (2.8, -2.8), (-2.8, -2.8)]
+    path = cd.build_smooth_path(route)
+    steps = [math.dist(a, b) for a, b in zip(path, path[1:])]
+    assert max(steps) < 0.08                      # 點間距均勻
+    assert path[0] == route[0] and math.dist(path[-1], route[-1]) < 1e-9
+    # 圓弧不經過中間轉角本身，最近距離 = r(√2 - 1)
+    nearest = min(math.dist(p, (-2.8, 2.8)) for p in path)
+    assert nearest == pytest.approx(cd.ARC_RADIUS_M * (math.sqrt(2) - 1), abs=0.03)
+    # 所有點都在走廊內（離路線中心線不超過 0.3 m）
+    assert all(min(abs(abs(x) - 2.8), abs(abs(y) - 2.8)) < 0.3 for x, y in path)
+
+
+def test_path_lookahead_progresses():
+    path = [(x * 0.05, 0.0) for x in range(100)]
+    idx, target = cd.path_lookahead(path, 0, (1.0, 0.1), 0.5)
+    assert idx == 20
+    assert target[0] == pytest.approx(1.5, abs=0.06)
+
+
+def test_availability_counts_late_start():
+    truth = _square_traj()
+    est = _square_traj()
+    half = PoseTrajectory3D(poses_se3=est.poses_se3[300:], timestamps=est.timestamps[300:])
+    report, _ = eval_slam.evaluate(truth, half, head_align_s=15, gap_s=0.5)
+    assert report["availability"] == pytest.approx(0.5, abs=0.02)

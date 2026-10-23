@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 from pathlib import Path
 
 import numpy as np
+
+from frames import t_imu_camera
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "slam" / "openvins" / "estimator_config.yaml"
@@ -20,28 +21,24 @@ GYRO_RANDOM_WALK = 1e-4    # rad/s²/√Hz
 ACCEL_RANDOM_WALK = 1e-3   # m/s³/√Hz
 
 
-def rot_y(angle: float) -> np.ndarray:
-    c, s = math.cos(angle), math.sin(angle)
-    return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
-
-
-def camera_to_imu(manifest: dict) -> np.ndarray:
-    """T_imu_cam：相機光學座標 → IMU 座標（IMU 軸向與 base_link 相同）。"""
-    # 光學座標：x 右、y 下、z 前；base_link：x 前、y 左、z 上
-    r_base_optical = np.array([[0, 0, 1], [-1, 0, 0], [0, -1, 0]], dtype=float)
-    r = rot_y(math.radians(manifest["camera"]["pitch_deg"])) @ r_base_optical
-    p = np.array(manifest["camera_xyz_in_base"]) - np.array(manifest["imu"]["xyz_in_base"])
-    t = np.eye(4)
-    t[:3, :3], t[:3, 3] = r, p
-    return t
-
-
 def _matrix_yaml(m: np.ndarray, indent: str) -> str:
     return "\n".join(f"{indent}- [{', '.join(f'{v:.9g}' for v in row)}]" for row in m)
 
 
+def apply_overrides(text: str, overrides: dict[str, str]) -> str:
+    """覆蓋 estimator_config.yaml 的頂層參數（key: value）。找不到 key 時報錯，避免打錯字悄悄失效。"""
+    lines = text.splitlines()
+    for key, value in overrides.items():
+        hits = [i for i, line in enumerate(lines) if line.split("#")[0].split(":")[0].strip() == key and ":" in line]
+        if not hits:
+            raise KeyError(f"estimator_config.yaml 沒有參數 {key}")
+        for i in hits:
+            lines[i] = f"{key}: {value} # 覆蓋"
+    return "\n".join(lines) + "\n"
+
+
 def write_config(manifest: dict, out_dir: Path, image_topic: str = "/camera/image_raw",
-                 imu_topic: str = "/imu/data") -> Path:
+                 imu_topic: str = "/imu/data", overrides: dict[str, str] | None = None) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     imu, cam = manifest["imu"], manifest["camera"]
 
@@ -51,6 +48,8 @@ def write_config(manifest: dict, out_dir: Path, image_topic: str = "/camera/imag
     estimator = estimator.replace('filepath_gt: "/tmp/ov_groundtruth.txt"', f'filepath_gt: "{out_dir}/ov_groundtruth.txt"')
     estimator = estimator.replace('record_timing_filepath: "/tmp/traj_timing.txt"',
                                   f'record_timing_filepath: "{out_dir}/timing.txt"')
+    if overrides:
+        estimator = apply_overrides(estimator, overrides)
     (out_dir / "estimator_config.yaml").write_text(estimator, encoding="utf-8")
 
     identity3 = _matrix_yaml(np.eye(3), "    ")
@@ -83,7 +82,7 @@ imu0:
 
 cam0:
   T_imu_cam:
-{_matrix_yaml(camera_to_imu(manifest), "    ")}
+{_matrix_yaml(t_imu_camera(manifest), "    ")}
   cam_overlaps: []
   camera_model: pinhole
   distortion_coeffs: [0.0, 0.0, 0.0, 0.0]
@@ -99,9 +98,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                        help="覆蓋 estimator_config.yaml 的參數，可重複")
     args = parser.parse_args()
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
-    print(write_config(manifest, args.out.resolve()))
+    overrides = dict(item.split("=", 1) for item in args.set)
+    print(write_config(manifest, args.out.resolve(), overrides=overrides))
     return 0
 
 

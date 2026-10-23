@@ -32,8 +32,8 @@
 | 階段 | 內容 | 狀態 |
 | --- | --- | --- |
 | 0 | 專案骨架、pixi 環境 | 完成 |
-| 1 | Gazebo 場景：紋理、MPU6050 噪聲 IMU、資料收集路線、錄影 | 進行中 |
-| 2 | SLAM 比較：ORB-SLAM3 vs OpenVINS（ATE / RPE / 尺度 / 延遲 / 跟丟） | 未開始 |
+| 1 | Gazebo 場景：紋理、MPU6050 噪聲 IMU、資料收集路線、錄影 | 完成 |
+| 2 | SLAM 比較：ORB-SLAM3 vs OpenVINS（ATE / RPE / 尺度 / 延遲 / 跟丟） | 進行中 |
 | 3 | 建圖：SLAM 位姿 + 深度 → occupancy grid，與真值比 IoU | 未開始 |
 | 4 | 導航：RViz 點目標 → Nav2 → 到達，5 個目標來回無碰撞 | 未開始 |
 | 5 | 故障注入：IMU 時間偏移與抖動、掉幀、WiFi 延遲 | 未開始 |

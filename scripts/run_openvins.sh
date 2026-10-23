@@ -2,7 +2,11 @@
 # 對一份錄影跑 OpenVINS 並評估。用法（pixi 環境內）：
 #   bash scripts/run_openvins.sh <run 目錄> [標籤]
 # run 目錄需含 bag/ 與 world.json（record_sim.sh 的輸出）。結果寫到 <run>/slam/<標籤>/。
+# 環境變數 OV_SET="key=value key=value" 可臨時覆蓋設定。
+# 同時跑多組時給每組不同的 SLAM_DOMAIN_ID（pixi 啟動時會把 ROS_DOMAIN_ID 設回 61，所以不能直接用它），
+# 否則每組會收到其他組播放的重複 IMU 資料，時間差為 0 而算出 NaN。
 set -euo pipefail
+export ROS_DOMAIN_ID="${SLAM_DOMAIN_ID:-$ROS_DOMAIN_ID}"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUN="$(cd "${1:?需要 run 目錄}" && pwd)"
@@ -11,13 +15,20 @@ OUT="$RUN/slam/$LABEL"
 RATE="${PLAY_RATE:-1.0}"
 mkdir -p "$OUT"
 
+# colcon 產生的 setup 腳本會讀未設定的變數，暫時關掉 nounset
+set +u
 source "$ROOT/third_party/ws/install/setup.bash"
-python "$ROOT/tools/make_openvins_config.py" --manifest "$RUN/world.json" --out "$OUT/config" >/dev/null
+set -u
+set_args=()
+for kv in ${OV_SET:-}; do set_args+=(--set "$kv"); done
+python "$ROOT/tools/make_openvins_config.py" --manifest "$RUN/world.json" --out "$OUT/config" "${set_args[@]}" >/dev/null
+echo "${OV_SET:-}" > "$OUT/overrides.txt"
 [[ -f "$RUN/truth.tum" ]] || python "$ROOT/tools/export_truth.py" --bag "$RUN/bag" --out "$RUN/truth.tum"
 
+# 注意：非互動式 bash 放到背景的程式會忽略 SIGINT，所以一律用 SIGTERM 讓它們正常收尾
 PIDS=()
 cleanup() {
-  for pid in "${PIDS[@]}"; do kill -INT -- "-$pid" 2>/dev/null || true; done
+  for pid in "${PIDS[@]}"; do kill -TERM -- "-$pid" 2>/dev/null || true; done
   sleep 2
   for pid in "${PIDS[@]}"; do kill -KILL -- "-$pid" 2>/dev/null || true; done
 }
@@ -38,7 +49,7 @@ ros2 bag play "$RUN/bag" --clock 200 --rate "$RATE" \
   --topics /clock /camera/image_raw /imu/data >"$OUT/play.log" 2>&1
 end_wall=$(date +%s.%N)
 sleep 2
-kill -INT -- "-$LOGGER" 2>/dev/null || true
+kill -TERM -- "-$LOGGER" 2>/dev/null || true
 for _ in $(seq 1 10); do kill -0 "$LOGGER" 2>/dev/null || break; sleep 0.5; done
 
 if [[ ! -s "$OUT/estimate.tum" ]]; then
@@ -47,9 +58,8 @@ if [[ ! -s "$OUT/estimate.tum" ]]; then
   exit 1
 fi
 
-sensor_xyz=$(python -c "import json;print(*json.load(open('$RUN/world.json'))['imu']['xyz_in_base'])")
 python "$ROOT/tools/eval_slam.py" --truth "$RUN/truth.tum" --est "$OUT/estimate.tum" \
-  --sensor-xyz-in-base $sensor_xyz --label "$LABEL" --out-dir "$OUT" > "$OUT/eval_stdout.json"
+  --manifest "$RUN/world.json" --sensor imu --label "$LABEL" --out-dir "$OUT" > "$OUT/eval.log"
 python - "$OUT" "$start_wall" "$end_wall" "$RATE" <<'EOF'
 import json, sys
 from pathlib import Path
@@ -72,6 +82,6 @@ if logger.exists():
     report["pose_latency"] = json.loads(logger.read_text())["latency_sim_s"]
 (out / f"eval_{label}.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
 keys = ["ate_se3_m", "ate_posyaw_m", "scale", "rpe_1m_m", "rot_ate_deg", "end_error_m",
-        "end_error_pct_of_path", "init_delay_s", "gaps", "coverage", "frame_time_ms"]
+        "end_error_pct_of_path", "init_delay_s", "gaps", "availability", "frame_time_ms"]
 print(json.dumps({k: report.get(k) for k in keys}, indent=2, ensure_ascii=False))
 EOF
