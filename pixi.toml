@@ -81,7 +81,7 @@ depth = { features = ["depth"], no-default-feature = true }
 
 # 單目深度模型（GPU）：Depth Anything V2 等，與 ROS 環境分開
 [feature.depth]
-channels = ["https://prefix.dev/conda-forge"]
+channels = ["https://prefix.dev/robostack-jazzy", "https://prefix.dev/conda-forge"]
 
 [feature.depth.system-requirements]
 # 讓 pixi 選 CUDA 版 PyTorch（驅動 580 支援 CUDA 13）
@@ -95,3 +95,18 @@ pytorch-gpu = "*"
 transformers = "*"
 safetensors = "*"
 huggingface_hub = "*"
+pillow = "*"
+# DA3 官方程式推論需要的部分依賴
+omegaconf = "*"
+einops = "*"
+torchvision = "*"
+addict = "*"
+evo = "*"
+matplotlib = "*"
+# 即時深度節點需要 ROS（訂閱影像、TF、VIO 特徵點，發布深度）
+ros-jazzy-rclpy = "*"
+ros-jazzy-sensor-msgs = "*"
+ros-jazzy-sensor-msgs-py = "*"
+ros-jazzy-tf2-ros-py = "*"
+ros-jazzy-geometry-msgs = "*"
+ros-jazzy-std-srvs = "*"

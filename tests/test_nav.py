@@ -55,3 +55,33 @@ def test_evaluate_goals():
     assert report["collision_samples"] == 0
     assert report["goals"][0]["goal_error_m"] == pytest.approx(0.0, abs=1e-6)
     assert report["goals_within_0p2m"] == 1
+
+
+def test_correction_4dof_moves_vio_pose_onto_reloc():
+    from nav.relocalizer import correction_4dof
+    t_vio = se3(rot_z(0.3), (1.0, 2.0, 0.16))
+    t_reloc = se3(rot_z(0.4), (1.3, 1.8, 0.10))
+    corr = correction_4dof(t_reloc, t_vio)
+    fixed = corr @ t_vio
+    assert fixed[0, 3] == pytest.approx(1.3) and fixed[1, 3] == pytest.approx(1.8)
+    assert yaw_of(fixed[:3, :3]) == pytest.approx(0.4)
+    assert fixed[2, 3] == pytest.approx(0.16)   # 不改高度
+
+
+def test_blend_correction_full_and_half():
+    from nav.slam_tf_bridge import blend_correction
+    t_map_global = se3(rot_z(0.2), (0.5, -0.3, 0.0))
+    full = se3(rot_z(0.1), (0.2, 0.1, 0.0))
+    assert np.allclose(blend_correction(full, 1.0, t_map_global), full @ t_map_global)
+    assert np.allclose(blend_correction(full, 0.0, t_map_global), t_map_global)
+    half = blend_correction(full, 0.5, t_map_global)
+    assert yaw_of(half[:3, :3]) == pytest.approx(0.25)
+
+
+def test_needs_keyframe():
+    from nav.relocalizer import needs_keyframe
+    a = se3(np.eye(3), (0, 0, 0))
+    assert needs_keyframe(a, None, 0.3, 15)
+    assert not needs_keyframe(se3(np.eye(3), (0.1, 0, 0)), a, 0.3, 15)
+    assert needs_keyframe(se3(np.eye(3), (0.4, 0, 0)), a, 0.3, 15)
+    assert needs_keyframe(se3(rot_z(math.radians(20)), (0, 0, 0)), a, 0.3, 15)

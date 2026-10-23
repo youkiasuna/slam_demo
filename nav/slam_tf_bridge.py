@@ -2,7 +2,7 @@
 
 輸入：SLAM 的 IMU 位姿（nav_msgs/Odometry，frame 為 SLAM 的 global）。
 輸出：
-  TF map → odom      靜態：由已知出發點決定（SLAM 的 global 視為 odom）
+  TF map → odom      由已知出發點決定（SLAM 的 global 視為 odom）；收到 /reloc/correction 時平滑套用修正
   TF odom → base_link 每筆 SLAM 位姿
   /slam/odom          nav_msgs/Odometry（odom → base_link）
 
@@ -16,7 +16,7 @@ import math
 
 import numpy as np
 import rclpy
-from geometry_msgs.msg import TransformStamped
+from geometry_msgs.msg import PoseStamped, TransformStamped
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
@@ -63,6 +63,18 @@ def map_from_global(t_global_base: np.ndarray, start_xy_yaw: tuple[float, float,
     return se3(r, p)
 
 
+def blend_correction(full: np.ndarray, alpha: float, t_map_global: np.ndarray) -> np.ndarray:
+    """套用 alpha 比例的 4 自由度修正：alpha = 1 為完整修正，0 為不修正。"""
+    yaw = yaw_of(full[:3, :3])
+    r_full = rot_z(yaw)
+    # 修正後與修正前的 map → odom
+    target = se3(r_full, full[:3, 3]) @ t_map_global
+    r = rot_z(yaw_of(t_map_global[:3, :3]) + alpha * yaw)
+    t = (1 - alpha) * t_map_global[:3, 3] + alpha * target[:3, 3]
+    t[2] = t_map_global[2, 3]
+    return se3(r, t)
+
+
 def to_transform(m: np.ndarray, parent: str, child: str, stamp) -> TransformStamped:
     t = TransformStamped()
     t.header.stamp = stamp
@@ -79,22 +91,37 @@ class SlamTfBridge(Node):
         self.declare_parameter("slam_odom_topic", "/ov_msckf/odomimu")
         self.declare_parameter("imu_xyz_in_base", [0.0, 0.0, 0.08])
         self.declare_parameter("start_xy_yaw", [0.0, 0.0, 0.0])
+        self.declare_parameter("correction_smoothing", 0.5)
         self.t_imu_base = np.linalg.inv(se3(np.eye(3), self.get_parameter("imu_xyz_in_base").value))
         self.start = tuple(self.get_parameter("start_xy_yaw").value)
         self.t_map_global = None
         self.tf = TransformBroadcaster(self)
         self.static_tf = StaticTransformBroadcaster(self)
         self.odom_pub = self.create_publisher(Odometry, "/slam/odom", 20)
+        self.smoothing = self.get_parameter("correction_smoothing").value
         self.create_subscription(Odometry, self.get_parameter("slam_odom_topic").value, self.on_slam, 50)
+        self.create_subscription(PoseStamped, "/reloc/correction", self.on_correction, 10)
+        self.corrections = 0
+
+    def on_correction(self, msg: PoseStamped) -> None:
+        """重新定位的修正量（左乘到 map 座標）；只取航向與平移，依 smoothing 部分套用。"""
+        if self.t_map_global is None:
+            return
+        q, p = msg.pose.orientation, msg.pose.position
+        full = se3(quat_to_matrix(q), (p.x, p.y, 0.0))
+        a = self.smoothing
+        self.t_map_global = blend_correction(full, a, self.t_map_global)
+        self.corrections += 1
 
     def on_slam(self, msg: Odometry) -> None:
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
         t_global_base = se3(quat_to_matrix(q), (p.x, p.y, p.z)) @ self.t_imu_base
         if self.t_map_global is None:
             self.t_map_global = map_from_global(t_global_base, self.start)
-            self.static_tf.sendTransform(to_transform(self.t_map_global, "map", "odom", msg.header.stamp))
             self.get_logger().info(f"map → odom 已設定（出發點 {self.start}）")
-        self.tf.sendTransform(to_transform(t_global_base, "odom", "base_link", msg.header.stamp))
+        self.last_global_base = t_global_base
+        self.tf.sendTransform([to_transform(self.t_map_global, "map", "odom", msg.header.stamp),
+                               to_transform(t_global_base, "odom", "base_link", msg.header.stamp)])
         odom = Odometry()
         odom.header.stamp = msg.header.stamp
         odom.header.frame_id, odom.child_frame_id = "odom", "base_link"

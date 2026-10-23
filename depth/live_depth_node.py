@@ -1,0 +1,136 @@
+"""即時單目深度節點：RGB → DA3 公尺深度 → 用 VIO 特徵點校正尺度 → 發布深度影像。
+
+部署時取代 Gazebo 真值深度，讓建圖、障礙層、collision monitor、重新定位都只靠相機。
+在 pixi depth 環境執行（同時有 ROS 與 PyTorch）：
+  pixi run -e depth python depth/live_depth_node.py --ros-args -p use_sim_time:=true
+
+訂閱：/camera/image_raw、/camera/camera_info、/ov_msckf/points_slam、/ov_msckf/points_msckf、TF
+發布：/camera/depth_est（32FC1，frame camera_optical_frame，時間戳與輸入影像相同）
+      /camera/depth_est/status（std_msgs/String，JSON：推論時間、校正係數、使用的特徵點數）
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+import rclpy
+from rclpy.duration import Duration
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
+from sensor_msgs.msg import CameraInfo, Image, PointCloud2
+from sensor_msgs_py import point_cloud2
+from std_msgs.msg import String
+from tf2_ros import Buffer, TransformException, TransformListener
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "depth"))
+sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT))
+from da3_model import load_da3, predict_metric_depth  # noqa: E402
+from rescale_depth import frame_scale  # noqa: E402
+from nav.live_mapper import transform_to_matrix  # noqa: E402
+
+
+class LiveDepth(Node):
+    def __init__(self) -> None:
+        super().__init__("live_depth")
+        p = self.declare_parameter
+        p("image_topic", "/camera/image_raw")
+        p("camera_info_topic", "/camera/camera_info")
+        p("output_topic", "/camera/depth_est")
+        p("camera_frame", "camera_optical_frame")
+        p("vio_frame", "odom")            # OpenVINS 的 global 在 TF 樹裡就是 odom
+        p("rate_hz", 5.0)
+        p("process_res", 504)
+        p("rescale", True)
+        p("smoothing", 0.3)
+        g = lambda name: self.get_parameter(name).value
+        self.camera_frame, self.vio_frame = g("camera_frame"), g("vio_frame")
+        self.process_res, self.rescale, self.smoothing = g("process_res"), g("rescale"), g("smoothing")
+        self.k = None
+        self.latest_image = None
+        self.points = {}
+        self.scale = None
+        self.lock = threading.Lock()
+        self.get_logger().info("載入 DA3 Metric Large…")
+        self.model = load_da3()
+        self.tf_buffer = Buffer(cache_time=Duration(seconds=10.0))
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.pub = self.create_publisher(Image, g("output_topic"), qos_profile_sensor_data)
+        self.status_pub = self.create_publisher(String, g("output_topic") + "/status", 10)
+        self.create_subscription(CameraInfo, g("camera_info_topic"), self.on_info, 10)
+        self.create_subscription(Image, g("image_topic"), self.on_image, qos_profile_sensor_data)
+        for topic in ("/ov_msckf/points_slam", "/ov_msckf/points_msckf"):
+            self.create_subscription(PointCloud2, topic, lambda m, t=topic: self.on_points(t, m), 10)
+        self.create_timer(1.0 / g("rate_hz"), self.tick)
+        self.get_logger().info("就緒")
+
+    def on_info(self, msg: CameraInfo) -> None:
+        if self.k is None:
+            self.k = np.array(msg.k, dtype=np.float64).reshape(3, 3)
+
+    def on_image(self, msg: Image) -> None:
+        with self.lock:
+            self.latest_image = msg
+
+    def on_points(self, topic: str, msg: PointCloud2) -> None:
+        pts = point_cloud2.read_points_numpy(msg, field_names=("x", "y", "z"), skip_nans=True)
+        self.points[topic] = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+
+    def tick(self) -> None:
+        with self.lock:
+            msg, self.latest_image = self.latest_image, None
+        if msg is None or self.k is None:
+            return
+        t0 = time.perf_counter()
+        img = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step)[:, : msg.width * 3]
+        rgb = img.reshape(msg.height, msg.width, 3)
+        if msg.encoding == "bgr8":
+            rgb = rgb[..., ::-1]
+        depth = predict_metric_depth(self.model, np.ascontiguousarray(rgb), self.k, self.process_res)
+        infer_ms = 1000 * (time.perf_counter() - t0)
+        raw, n = None, 0
+        if self.rescale and self.points:
+            try:
+                tf = self.tf_buffer.lookup_transform(self.vio_frame, self.camera_frame, Time.from_msg(msg.header.stamp),
+                                                     Duration(seconds=0.1))
+                pts = np.concatenate(list(self.points.values()))
+                intr = (self.k[0, 0], self.k[1, 1], self.k[0, 2], self.k[1, 2])
+                raw, n = frame_scale(pts, transform_to_matrix(tf), depth, intr)
+            except TransformException:
+                pass
+        if raw is not None:
+            self.scale = raw if self.scale is None else (1 - self.smoothing) * self.scale + self.smoothing * raw
+        scale = self.scale if (self.rescale and self.scale is not None) else 1.0
+        out = Image()
+        out.header.stamp, out.header.frame_id = msg.header.stamp, self.camera_frame
+        out.height, out.width = depth.shape
+        out.encoding, out.is_bigendian, out.step = "32FC1", 0, depth.shape[1] * 4
+        out.data = (depth * scale).astype(np.float32).tobytes()
+        self.pub.publish(out)
+        status = {"infer_ms": round(infer_ms, 1), "scale": None if self.scale is None else round(float(self.scale), 4),
+                  "raw_scale": None if raw is None else round(raw, 4), "points": n}
+        self.status_pub.publish(String(data=json.dumps(status)))
+
+
+def main() -> int:
+    rclpy.init()
+    node = LiveDepth()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

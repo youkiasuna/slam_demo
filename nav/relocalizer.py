@@ -1,0 +1,233 @@
+"""對建圖圈重新定位：讓導航期間的位姿與地圖保持一致（概念同 AMCL 修正雷射定位的漂移）。
+
+建圖階段：每隔一段距離或角度存一個關鍵幀（灰階影像的 ORB 特徵、深度、相機在 map 座標的位姿）。
+定位階段：定期拿當下影像與附近關鍵幀匹配 → 由關鍵幀深度得到 3D 點 → PnP 求當下相機在 map 座標的位姿 →
+與 VIO 推得的位姿比較，得到修正量（只修航向與平移，4 自由度，保留 VIO 的重力方向）→ 發布新的 map → odom。
+
+切換：ros2 service call /relocalizer/localize std_srvs/srv/SetBool "{data: true}"
+深度來源與建圖相同（模擬時為真值深度，部署時為校正後的單目深度）。
+"""
+
+from __future__ import annotations
+
+import math
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import cv2
+import numpy as np
+import rclpy
+from geometry_msgs.msg import PoseStamped
+from rclpy.duration import Duration
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
+from sensor_msgs.msg import CameraInfo, Image
+from std_srvs.srv import SetBool
+from tf2_ros import Buffer, TransformException, TransformListener
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from nav.live_mapper import transform_to_matrix  # noqa: E402
+from nav.slam_tf_bridge import matrix_to_quat, rot_z, se3, yaw_of  # noqa: E402
+
+
+@dataclass
+class Keyframe:
+    t_map_cam: np.ndarray
+    keypoints: np.ndarray      # (N, 2) 像素
+    descriptors: np.ndarray    # (N, 32) ORB
+    points_map: np.ndarray     # (N, 3) map 座標，深度無效的為 nan
+
+
+def correction_4dof(t_map_cam_reloc: np.ndarray, t_map_cam_vio: np.ndarray) -> np.ndarray:
+    """左乘到 map 座標的修正量，只保留航向與水平平移。"""
+    full = t_map_cam_reloc @ np.linalg.inv(t_map_cam_vio)
+    yaw = yaw_of(full[:3, :3])
+    r = rot_z(yaw)
+    # 讓修正後的相機水平位置等於重新定位的結果
+    p_vio = t_map_cam_vio[:3, 3]
+    p_reloc = t_map_cam_reloc[:3, 3]
+    t = np.array([p_reloc[0], p_reloc[1], 0.0]) - r @ np.array([p_vio[0], p_vio[1], 0.0])
+    return se3(r, t)
+
+
+def needs_keyframe(t_map_cam: np.ndarray, last: np.ndarray | None, dist_m: float, angle_deg: float) -> bool:
+    if last is None:
+        return True
+    moved = np.linalg.norm(t_map_cam[:2, 3] - last[:2, 3])
+    rel = t_map_cam[:3, :3].T @ last[:3, :3]
+    turned = math.degrees(math.acos(np.clip((np.trace(rel) - 1) / 2, -1, 1)))
+    return moved >= dist_m or turned >= angle_deg
+
+
+class Relocalizer(Node):
+    def __init__(self) -> None:
+        super().__init__("relocalizer")
+        p = self.declare_parameter
+        p("image_topic", "/camera/image_raw")
+        p("depth_topic", "/sim/depth")
+        p("camera_info_topic", "/camera/camera_info")
+        p("camera_frame", "camera_optical_frame")
+        p("keyframe_dist_m", 0.3)
+        p("keyframe_angle_deg", 15.0)
+        p("localize_period_s", 1.0)
+        p("search_radius_m", 2.0)
+        p("min_inliers", 30)
+        p("max_correction_m", 1.5)
+        p("max_correction_deg", 20.0)
+        p("smoothing", 0.5)
+        g = lambda name: self.get_parameter(name).value
+        self.cfg = {k: g(k) for k in ("keyframe_dist_m", "keyframe_angle_deg", "localize_period_s", "search_radius_m",
+                                      "min_inliers", "max_correction_m", "max_correction_deg", "smoothing")}
+        self.camera_frame = g("camera_frame")
+        self.orb = cv2.ORB_create(nfeatures=1000, fastThreshold=12)
+        self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
+        self.keyframes: list[Keyframe] = []
+        self.localizing = False
+        self.intr = None
+        self.images: dict[int, np.ndarray] = {}
+        self.last_kf_pose = None
+        self.last_try = -math.inf
+        self.stats = {"attempts": 0, "accepted": 0, "rejected": 0}
+        self.tf_buffer = Buffer(cache_time=Duration(seconds=10.0))
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.pub = self.create_publisher(PoseStamped, "/reloc/correction", 10)
+        self.create_subscription(CameraInfo, g("camera_info_topic"), self.on_info, 10)
+        self.create_subscription(Image, g("image_topic"), self.on_image, qos_profile_sensor_data)
+        self.create_subscription(Image, g("depth_topic"), self.on_depth, qos_profile_sensor_data)
+        self.create_service(SetBool, "~/localize", self.on_localize)
+
+    def on_localize(self, request, response):
+        self.localizing = bool(request.data)
+        response.success = True
+        response.message = f"{'定位' if self.localizing else '建圖'}模式，關鍵幀 {len(self.keyframes)} 個"
+        self.get_logger().info(response.message)
+        return response
+
+    def on_info(self, msg: CameraInfo) -> None:
+        if self.intr is None:
+            self.intr = np.array(msg.k, dtype=np.float64).reshape(3, 3)
+
+    @staticmethod
+    def stamp_ns(msg) -> int:
+        return msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+
+    def on_image(self, msg: Image) -> None:
+        img = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step)[:, : msg.width * 3]
+        gray = cv2.cvtColor(img.reshape(msg.height, msg.width, 3), cv2.COLOR_RGB2GRAY)
+        t = self.stamp_ns(msg)
+        self.images[t] = gray
+        for old in [k for k in self.images if k < t - 2_000_000_000]:
+            del self.images[old]
+
+    def camera_pose(self, msg) -> np.ndarray | None:
+        try:
+            tf = self.tf_buffer.lookup_transform("map", self.camera_frame, Time.from_msg(msg.header.stamp),
+                                                 Duration(seconds=0.2))
+        except TransformException:
+            return None
+        return transform_to_matrix(tf)
+
+    def on_depth(self, msg: Image) -> None:
+        if self.intr is None or msg.encoding != "32FC1":
+            return
+        gray = self.images.get(self.stamp_ns(msg))
+        if gray is None:
+            return
+        t_map_cam = self.camera_pose(msg)
+        if t_map_cam is None:
+            return
+        depth = np.frombuffer(msg.data, np.float32).reshape(msg.height, msg.step // 4)[:, : msg.width]
+        if not self.localizing:
+            if needs_keyframe(t_map_cam, self.last_kf_pose, self.cfg["keyframe_dist_m"], self.cfg["keyframe_angle_deg"]):
+                self.add_keyframe(gray, depth, t_map_cam)
+            return
+        now = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if now - self.last_try >= self.cfg["localize_period_s"]:
+            self.last_try = now
+            self.localize(gray, t_map_cam, msg.header.stamp)
+
+    def add_keyframe(self, gray, depth, t_map_cam) -> None:
+        kps, desc = self.orb.detectAndCompute(gray, None)
+        if desc is None or len(kps) < 50:
+            return
+        uv = np.array([k.pt for k in kps])
+        ui, vi = np.round(uv[:, 0]).astype(int), np.round(uv[:, 1]).astype(int)
+        z = depth[np.clip(vi, 0, depth.shape[0] - 1), np.clip(ui, 0, depth.shape[1] - 1)].astype(np.float64)
+        valid = np.isfinite(z) & (z > 0.2) & (z < 6.0)
+        k_inv = np.linalg.inv(self.intr)
+        rays = (k_inv @ np.vstack([uv.T, np.ones(len(uv))])).T
+        pts_cam = rays * z[:, None]
+        pts_map = pts_cam @ t_map_cam[:3, :3].T + t_map_cam[:3, 3]
+        pts_map[~valid] = np.nan
+        self.keyframes.append(Keyframe(t_map_cam.copy(), uv, desc, pts_map))
+        self.last_kf_pose = t_map_cam
+
+    def localize(self, gray, t_map_cam_vio, stamp) -> None:
+        self.stats["attempts"] += 1
+        kps, desc = self.orb.detectAndCompute(gray, None)
+        if desc is None or not self.keyframes:
+            return
+        here = t_map_cam_vio[:3, 3]
+        fwd = t_map_cam_vio[:3, 2]
+        cands = [kf for kf in self.keyframes
+                 if np.linalg.norm(kf.t_map_cam[:2, 3] - here[:2]) < self.cfg["search_radius_m"]
+                 and float(kf.t_map_cam[:3, 2] @ fwd) > 0.5]        # 朝向差 < 60°
+        cands.sort(key=lambda kf: np.linalg.norm(kf.t_map_cam[:2, 3] - here[:2]))
+        obj, img = [], []
+        for kf in cands[:4]:
+            for pair in self.matcher.knnMatch(desc, kf.descriptors, k=2):
+                if len(pair) == 2 and pair[0].distance < 0.75 * pair[1].distance:
+                    p3 = kf.points_map[pair[0].trainIdx]
+                    if np.all(np.isfinite(p3)):
+                        obj.append(p3)
+                        img.append(kps[pair[0].queryIdx].pt)
+        if len(obj) < self.cfg["min_inliers"]:
+            self.stats["rejected"] += 1
+            return
+        obj, img = np.array(obj, np.float64), np.array(img, np.float64)
+        ok, rvec, tvec, inliers = cv2.solvePnPRansac(obj, img, self.intr, None, reprojectionError=3.0,
+                                                     iterationsCount=200, confidence=0.99, flags=cv2.SOLVEPNP_EPNP)
+        if not ok or inliers is None or len(inliers) < self.cfg["min_inliers"]:
+            self.stats["rejected"] += 1
+            return
+        idx = inliers[:, 0]
+        rvec, tvec = cv2.solvePnPRefineLM(obj[idx], img[idx], self.intr, None, rvec, tvec)
+        r, _ = cv2.Rodrigues(rvec)
+        t_cam_map = se3(r, tvec[:, 0])
+        t_map_cam_reloc = np.linalg.inv(t_cam_map)
+        corr = correction_4dof(t_map_cam_reloc, t_map_cam_vio)
+        shift = float(np.linalg.norm(corr[:2, 3] + corr[:2, :2] @ here[:2] - here[:2]))
+        dyaw = abs(math.degrees(yaw_of(corr[:3, :3])))
+        if shift > self.cfg["max_correction_m"] or dyaw > self.cfg["max_correction_deg"]:
+            self.stats["rejected"] += 1
+            self.get_logger().warn(f"修正量過大，忽略（{shift:.2f} m、{dyaw:.1f}°、內點 {len(idx)}）")
+            return
+        self.stats["accepted"] += 1
+        msg = PoseStamped()
+        msg.header.stamp, msg.header.frame_id = stamp, "map"
+        msg.pose.position.x, msg.pose.position.y = float(corr[0, 3]), float(corr[1, 3])
+        q = matrix_to_quat(corr[:3, :3])
+        msg.pose.orientation.x, msg.pose.orientation.y, msg.pose.orientation.z, msg.pose.orientation.w = q
+        self.pub.publish(msg)
+        self.get_logger().info(f"重新定位：修正 {shift:.2f} m、{dyaw:.1f}°（內點 {len(idx)}，"
+                               f"累計接受 {self.stats['accepted']}/{self.stats['attempts']}）")
+
+
+def main() -> int:
+    rclpy.init()
+    node = Relocalizer()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.get_logger().info(f"統計 {node.stats}，關鍵幀 {len(node.keyframes)}")
+        node.destroy_node()
+        rclpy.try_shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

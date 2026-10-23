@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 階段 4 閉環測試：Gazebo → OpenVINS（即時）→ TF 橋接 → 即時建圖 → 建圖圈 → Nav2 導航到多個目標 → 評估。
 # 在 pixi 環境內執行：pixi run nav-sim
-# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RUN_NAME FORCE_GPU
+# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）RUN_NAME FORCE_GPU
 #
 # 真值的用途只有兩個：建圖圈用它開車（代替實際上人工遙控繞場）、事後評估。
 # SLAM、建圖、Nav2 都只看相機與 IMU。
@@ -59,10 +59,14 @@ read -r ix iy iz < <(python -c "import json;m=json.load(open('$RUN/world.json'))
 start tf_bridge.log python nav/slam_tf_bridge.py --ros-args -p use_sim_time:=true \
   -p imu_xyz_in_base:="[$ix, $iy, $iz]" -p start_xy_yaw:="[$sx, $sy, $syaw]"
 start mapper.log python nav/live_mapper.py --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC"
+RELOC="${RELOC:-1}"   # 1：建圖圈存關鍵幀、導航時對建圖圈重新定位
+if [[ "$RELOC" == 1 ]]; then
+  start reloc.log python nav/relocalizer.py --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC"
+fi
 start pose_logger.log python tools/pose_logger.py --topic /slam/odom --type odometry \
   --out "$RUN/slam_base.tum" --stats "$RUN/pose_logger.json"
 start record.log ros2 bag record --use-sim-time -s mcap --storage-preset-profile zstd_fast -o "$RUN/bag" \
-  /clock /sim/truth_odom /slam/odom /cmd_vel /cmd_vel_nav /collision_monitor_state /map /tf_static
+  /clock /sim/truth_odom /slam/odom /cmd_vel /cmd_vel_nav /collision_monitor_state /map /tf_static /reloc/correction
 
 # --- 建圖圈 -----------------------------------------------------------------
 echo "建圖圈開始：$(date +%T)"
@@ -91,6 +95,10 @@ if "map" in got:
 else:
     print("沒有收到 /map")
 EOF
+
+if [[ "$RELOC" == 1 ]]; then
+  ros2 service call /relocalizer/localize std_srvs/srv/SetBool "{data: true}" | tail -1
+fi
 
 # --- Nav2 導航 --------------------------------------------------------------
 sed "s|__BT_XML__|$ROOT/nav/config/navigate_to_pose.xml|" "$ROOT/nav/config/nav2_params.yaml" > "$RUN/nav2_params.yaml"
