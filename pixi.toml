@@ -22,6 +22,18 @@ ros-jazzy-nav2-bringup = "*"
 ros-jazzy-robot-localization = "*"
 ros-jazzy-imu-tools = "*"
 gz-sim8 = "*"
+# 從原始碼編譯 SLAM（OpenVINS、ORB-SLAM3）
+colcon-common-extensions = "*"
+cmake = "*"
+ninja = "*"
+make = "*"
+cxx-compiler = "*"
+c-compiler = "*"
+pkg-config = "*"
+eigen = "*"
+libboost-devel = "*"
+ceres-solver = "*"
+evo = "*"
 
 [activation.env]
 # 舊專案用過 42、52、53，這裡避開
@@ -32,3 +44,4 @@ test = "python -m pytest -q tests"
 generate-world = "python sim/generate_world.py --seed 42 --output outputs/worlds/seed_42.sdf"
 validate-world = { cmd = "gz sdf -k outputs/worlds/seed_42.sdf", depends-on = ["generate-world"] }
 record = "bash scripts/record_sim.sh"
+build-openvins = "bash scripts/build_openvins.sh"

@@ -1,0 +1,20 @@
+/tf_static:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: transient_local
+/imu/data:
+  history: keep_last
+  depth: 2000
+  reliability: best_effort
+  durability: volatile
+/camera/image_raw:
+  history: keep_last
+  depth: 50
+  reliability: best_effort
+  durability: volatile
+/sim/depth:
+  history: keep_last
+  depth: 20
+  reliability: best_effort
+  durability: volatile

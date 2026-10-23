@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# 下載固定版本的 OpenVINS、套用 Jazzy / OpenCV 5 / Eigen 5 / Boost 1.90 相容補丁並編譯。
+# 在 pixi 環境內執行：pixi run build-openvins
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WS="$ROOT/third_party/ws"
+SRC="$WS/src/open_vins"
+COMMIT=69488123ed9362dd44b6f28e7f4680abbff1442b
+
+mkdir -p "$WS/src"
+if [[ ! -d "$SRC/.git" ]]; then
+  git clone https://github.com/rpng/open_vins.git "$SRC"
+fi
+cd "$SRC"
+if git diff --quiet; then
+  git checkout -q "$COMMIT"
+  git apply "$ROOT/patches/open_vins_jazzy.patch"
+fi
+
+cd "$WS"
+MAKEFLAGS="-j$(nproc)" colcon build --packages-up-to ov_msckf --cmake-args \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DENABLE_ARUCO_TAGS=OFF \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+  -DCMAKE_PREFIX_PATH="$CONDA_PREFIX" \
+  -DPython3_EXECUTABLE="$CONDA_PREFIX/bin/python" \
+  -DEIGEN3_INCLUDE_DIR="$CONDA_PREFIX/include/eigen3" \
+  "-DCMAKE_CXX_FLAGS=-include cassert"
+echo "完成：source $WS/install/setup.bash"

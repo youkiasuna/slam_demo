@@ -1,0 +1,157 @@
+diff --git a/ov_core/CMakeLists.txt b/ov_core/CMakeLists.txt
+index ecc1cc8..3d849ca 100644
+--- a/ov_core/CMakeLists.txt
++++ b/ov_core/CMakeLists.txt
+@@ -1,4 +1,4 @@
+-cmake_minimum_required(VERSION 3.3)
++cmake_minimum_required(VERSION 3.10)
+ project(ov_core)
+ 
+ # Include libraries (if we don't have opencv 4, then fallback to opencv 3)
+@@ -6,9 +6,9 @@ project(ov_core)
+ find_package(Eigen3 REQUIRED)
+ find_package(OpenCV 3 QUIET)
+ if (NOT OpenCV_FOUND)
+-    find_package(OpenCV 4 REQUIRED)
++    find_package(OpenCV REQUIRED)
+ endif ()
+-find_package(Boost REQUIRED COMPONENTS system filesystem thread date_time)
++find_package(Boost REQUIRED COMPONENTS filesystem thread date_time)
+ message(STATUS "OPENCV: " ${OpenCV_VERSION} " | BOOST: " ${Boost_VERSION})
+ 
+ # By default we build with ROS, but you can disable this and just build as a library
+diff --git a/ov_core/src/cam/CamBase.h b/ov_core/src/cam/CamBase.h
+index da1cbcf..9d7c448 100644
+--- a/ov_core/src/cam/CamBase.h
++++ b/ov_core/src/cam/CamBase.h
+@@ -26,6 +26,7 @@
+ #include <unordered_map>
+ 
+ #include <opencv2/opencv.hpp>
++#include <opencv2/calib3d.hpp>
+ 
+ namespace ov_core {
+ 
+diff --git a/ov_eval/CMakeLists.txt b/ov_eval/CMakeLists.txt
+index f60c195..362772a 100644
+--- a/ov_eval/CMakeLists.txt
++++ b/ov_eval/CMakeLists.txt
+@@ -3,7 +3,7 @@ project(ov_eval)
+ 
+ # Include libraries
+ find_package(Eigen3 REQUIRED)
+-find_package(Boost REQUIRED COMPONENTS system filesystem thread date_time)
++find_package(Boost REQUIRED COMPONENTS filesystem thread date_time)
+ 
+ # By default we build with ROS, but you can disable this and just build as a library
+ option(ENABLE_ROS "Enable or disable building with ROS (if it is found)" ON)
+diff --git a/ov_init/CMakeLists.txt b/ov_init/CMakeLists.txt
+index 0e7c58a..2911d81 100644
+--- a/ov_init/CMakeLists.txt
++++ b/ov_init/CMakeLists.txt
+@@ -1,4 +1,4 @@
+-cmake_minimum_required(VERSION 3.3)
++cmake_minimum_required(VERSION 3.10)
+ project(ov_init)
+ 
+ 
+@@ -7,9 +7,9 @@ project(ov_init)
+ find_package(Eigen3 REQUIRED)
+ find_package(OpenCV 3 QUIET)
+ if (NOT OpenCV_FOUND)
+-    find_package(OpenCV 4 REQUIRED)
++    find_package(OpenCV REQUIRED)
+ endif ()
+-find_package(Boost REQUIRED COMPONENTS system filesystem thread date_time)
++find_package(Boost REQUIRED COMPONENTS filesystem thread date_time)
+ find_package(Ceres REQUIRED)
+ message(STATUS "OPENCV: " ${OpenCV_VERSION} " | BOOST: " ${Boost_VERSION} " | CERES: " ${Ceres_VERSION})
+ 
+diff --git a/ov_msckf/CMakeLists.txt b/ov_msckf/CMakeLists.txt
+index 5f8a2eb..630b15a 100644
+--- a/ov_msckf/CMakeLists.txt
++++ b/ov_msckf/CMakeLists.txt
+@@ -1,4 +1,4 @@
+-cmake_minimum_required(VERSION 3.3)
++cmake_minimum_required(VERSION 3.10)
+ project(ov_msckf)
+ 
+ # Include libraries (if we don't have opencv 4, then fallback to opencv 3)
+@@ -6,9 +6,9 @@ project(ov_msckf)
+ find_package(Eigen3 REQUIRED)
+ find_package(OpenCV 3 QUIET)
+ if (NOT OpenCV_FOUND)
+-    find_package(OpenCV 4 REQUIRED)
++    find_package(OpenCV REQUIRED)
+ endif ()
+-find_package(Boost REQUIRED COMPONENTS system filesystem thread date_time)
++find_package(Boost REQUIRED COMPONENTS filesystem thread date_time)
+ find_package(Ceres REQUIRED)
+ message(STATUS "OPENCV: " ${OpenCV_VERSION} " | BOOST: " ${Boost_VERSION} " | CERES: " ${Ceres_VERSION})
+ 
+diff --git a/ov_msckf/src/ros/ROS1Visualizer.h b/ov_msckf/src/ros/ROS1Visualizer.h
+index 9764a7b..cf38275 100644
+--- a/ov_msckf/src/ros/ROS1Visualizer.h
++++ b/ov_msckf/src/ros/ROS1Visualizer.h
+@@ -24,7 +24,7 @@
+ 
+ #include <geometry_msgs/PoseStamped.h>
+ #include <geometry_msgs/PoseWithCovarianceStamped.h>
+-#include <image_transport/image_transport.h>
++#include <image_transport/image_transport.hpp>
+ #include <message_filters/subscriber.h>
+ #include <message_filters/sync_policies/approximate_time.h>
+ #include <message_filters/time_synchronizer.h>
+@@ -49,7 +49,7 @@
+ #include <Eigen/Eigen>
+ #include <boost/date_time/posix_time/posix_time.hpp>
+ #include <boost/filesystem.hpp>
+-#include <cv_bridge/cv_bridge.h>
++#include <cv_bridge/cv_bridge.hpp>
+ 
+ namespace ov_core {
+ class YamlParser;
+diff --git a/ov_msckf/src/ros/ROS2Visualizer.h b/ov_msckf/src/ros/ROS2Visualizer.h
+index a737f80..f04c614 100644
+--- a/ov_msckf/src/ros/ROS2Visualizer.h
++++ b/ov_msckf/src/ros/ROS2Visualizer.h
+@@ -25,7 +25,7 @@
+ #include <geometry_msgs/msg/pose_stamped.hpp>
+ #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
+ #include <geometry_msgs/msg/transform_stamped.hpp>
+-#include <image_transport/image_transport.h>
++#include <image_transport/image_transport.hpp>
+ #include <message_filters/subscriber.h>
+ #include <message_filters/sync_policies/approximate_time.h>
+ #include <message_filters/time_synchronizer.h>
+@@ -42,7 +42,7 @@
+ #include <std_msgs/msg/float64.hpp>
+ #include <tf2/LinearMath/Quaternion.h>
+ #include <tf2/transform_datatypes.h>
+-#include <tf2_geometry_msgs/tf2_geometry_msgs.h>
++#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+ #include <tf2_ros/transform_broadcaster.h>
+ 
+ #include <atomic>
+@@ -53,7 +53,7 @@
+ #include <Eigen/Eigen>
+ #include <boost/date_time/posix_time/posix_time.hpp>
+ #include <boost/filesystem.hpp>
+-#include <cv_bridge/cv_bridge.h>
++#include <cv_bridge/cv_bridge.hpp>
+ 
+ namespace ov_core {
+ class YamlParser;
+diff --git a/ov_msckf/src/ros/ROSVisualizerHelper.h b/ov_msckf/src/ros/ROSVisualizerHelper.h
+index 14c1514..4dff304 100644
+--- a/ov_msckf/src/ros/ROSVisualizerHelper.h
++++ b/ov_msckf/src/ros/ROSVisualizerHelper.h
+@@ -34,7 +34,7 @@
+ #include <sensor_msgs/msg/point_cloud2.hpp>
+ #include <sensor_msgs/point_cloud2_iterator.hpp>
+ #include <tf2/transform_datatypes.h>
+-#include <tf2_geometry_msgs/tf2_geometry_msgs.h>
++#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+ #endif
+ 
+ namespace ov_type {

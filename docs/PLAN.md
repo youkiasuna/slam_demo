@@ -41,7 +41,7 @@
    - 沿 loop 走廊繞兩圈（第二圈讓 SLAM 有機會回環），用真值位姿追蹤路線。真值只用來開車，不錄進 SLAM 的輸入。
    - 速度在 0.10–0.30 m/s 之間週期變化，並安排幾次停車和原地轉。
      地面車等速直線時 VIO 尺度不可觀，需要加減速激勵。
-   - 開頭靜止 3 秒，讓 SLAM 初始化 IMU 重力方向與 bias。
+   - 開頭靜止 5 秒，讓 SLAM 初始化 IMU 重力方向與 bias。
 3. **錄影腳本** `scripts/record_sim.sh`
    - 產生場景 → 啟動 Gazebo（headless 算圖）→ 橋接 → robot_state_publisher → 檢查話題 → 錄影 → 駕駛 → 收尾。
    - rosbag2 用 MCAP + zstd 壓縮。估計單次約 1–2 GB；腳本開始前檢查硬碟剩餘空間。
