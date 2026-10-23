@@ -97,37 +97,39 @@ class OccupancyMapper:
 
         start_cell = self.spec.world_to_cell(origin[None, :2])[0]
         end_cells = self.spec.world_to_cell(ends)
-        free_cells, hit_cells = [], []
-        for k in range(len(end_cells)):
-            line = _bresenham(start_cell, end_cells[k])
-            # 沿射線線性內插高度，只保留高度在車身範圍內的格子
-            heights = origin[2] + (end_z[k] - origin[2]) * np.linspace(0.0, 1.0, len(line))
-            low = heights <= p.clear_max_z
-            if is_floor[k] and not far[k]:
-                free_cells.append(line[low])               # 看到地板：可通行
-            else:
-                free_cells.append(line[:-1][low[:-1]])     # 終點那格不標 free（可能是牆的底部）
-                if is_obstacle[k] and not far[k]:
-                    hit_cells.append(line[-1:])
-        free = self._valid_unique(np.concatenate(free_cells) if free_cells else np.empty((0, 2), np.int64))
-        hits = self._valid_unique(np.concatenate(hit_cells) if hit_cells else np.empty((0, 2), np.int64))
-        if len(hits) and len(free):
-            # 同一幀內，命中優先於經過：否則牆的格子會被旁邊射線的 free 抵消
-            width = self.spec.size_xy[0]
-            free = free[~np.isin(free[:, 0] * width + free[:, 1], hits[:, 0] * width + hits[:, 1])]
+        # 一次展開所有射線經過的格子（每條 max(|Δi|, |Δj|) + 1 格），取代逐條射線的 Python 迴圈
+        delta = end_cells - start_cell
+        n = np.abs(delta).max(axis=1) + 1
+        ray = np.repeat(np.arange(len(n)), n)
+        step = np.arange(n.sum()) - np.repeat(np.cumsum(n) - n, n)
+        t = np.where(n[ray] > 1, step / np.maximum(n[ray] - 1, 1), 0.0)
+        cells = np.round(start_cell + delta[ray] * t[:, None]).astype(np.int64)
+        # 沿射線線性內插高度，只保留高度在車身範圍內的格子
+        low = origin[2] + (end_z[ray] - origin[2]) * t <= p.clear_max_z
+        last = step == n[ray] - 1
+        floor_ray = (is_floor & ~far)[ray]
+        # 看到地板：整條（含終點）可通行；其他：終點那格不標 free（可能是牆的底部）
+        free_cells = cells[low & (floor_ray | ~last)]
+        hit_cells = cells[last & (is_obstacle & ~far)[ray]]
+        free = self._valid_linear(free_cells)
+        hits = self._valid_linear(hit_cells)
+        # 同一幀內，命中優先於經過：否則牆的格子會被旁邊射線的 free 抵消
+        free = np.setdiff1d(free, hits, assume_unique=True)
         self._update(free, p.miss_logodds)
         self._update(hits, p.hit_logodds)
         self.frames += 1
 
-    def _valid_unique(self, cells: np.ndarray) -> np.ndarray:
-        # 同一幀內重複經過的格子只更新一次
-        return np.unique(cells[self.spec.in_bounds(cells)], axis=0) if len(cells) else cells
+    def _valid_linear(self, cells: np.ndarray) -> np.ndarray:
+        """界內的格子轉成一維索引並去重複（同一幀內重複經過的格子只更新一次）。"""
+        cells = cells[self.spec.in_bounds(cells)]
+        return np.unique(cells[:, 0] * self.spec.size_xy[0] + cells[:, 1])
 
-    def _update(self, cells: np.ndarray, delta: float) -> None:
-        if len(cells) == 0:
+    def _update(self, linear: np.ndarray, delta: float) -> None:
+        if len(linear) == 0:
             return
         lo, hi = self.params.clamp
-        self.logodds[cells[:, 0], cells[:, 1]] = np.clip(self.logodds[cells[:, 0], cells[:, 1]] + delta, lo, hi)
+        flat = self.logodds.reshape(-1)
+        flat[linear] = np.clip(flat[linear] + delta, lo, hi)
 
     def mark_free_disk(self, xy: tuple[float, float], radius: float) -> None:
         """把車體所在的圓盤標為 free（車子站的地方一定可通行）。"""
@@ -140,11 +142,3 @@ class OccupancyMapper:
         out[self.logodds <= self.params.free_threshold] = FREE
         out[self.logodds >= self.params.occupied_threshold] = OCCUPIED
         return out
-
-
-def _bresenham(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """格子 a 到 b（含兩端）的整數直線。"""
-    (i0, j0), (i1, j1) = (int(a[0]), int(a[1])), (int(b[0]), int(b[1]))
-    di, dj = abs(i1 - i0), abs(j1 - j0)
-    n = max(di, dj) + 1
-    return np.stack([np.round(np.linspace(i0, i1, n)), np.round(np.linspace(j0, j1, n))], axis=1).astype(np.int64)
