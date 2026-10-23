@@ -8,15 +8,23 @@
 ## 架構
 
 ```text
-相機影像 + IMU ──► SLAM（ORB-SLAM3 或 OpenVINS，比較後擇一）──► 公尺尺度位姿 + 地圖座標系
-                         │
-深度（多幀融合）◄──────────┘
-                         ▼
-                   Occupancy grid
-                         ▼
-          Nav2（全域規劃 + 差速控制器 + 碰撞監控）◄── RViz 點選目標
-                         ▼
-                    /cmd_vel → Gazebo（之後換成 ESP32）
+手機相機 + IMU（phone/ 網頁串流，或 Gazebo）
+   │
+   ├─► OpenVINS（單目 + IMU VIO）──► 公尺尺度位姿 ──► slam_tf_bridge ──► TF map → odom → base_link
+   │         │ 3D 特徵點                                   ▲
+   │         ▼                                             │ 修正 map → odom
+   ├─► 單目深度 DA3 ──► 用 VIO 特徵點校正尺度              relocalizer（對建圖圈關鍵幀 ORB + PnP）
+   │         │
+   │         ▼
+   │   live_mapper ──► /map（occupancy grid）、/camera/obstacle_points（即時點雲）
+   │                         │
+   ▼                         ▼
+ RViz 點目標 ──► Nav2（NavFn 規劃 + Regulated Pure Pursuit + 點雲障礙層）
+                             │ /cmd_vel_nav
+                             ▼
+                  （excitation：導航時注入速度激勵，可選）
+                             ▼
+                  collision monitor（即時點雲緊急煞車）──► /cmd_vel → Gazebo（之後換成 ESP32）
 ```
 
 原則：
@@ -24,6 +32,7 @@
 - Gazebo 真值（`/sim/truth_odom`、深度相機）只給評估程式與資料收集用的駕駛，不進入 SLAM 或導航。
 - 實車沒有輪速編碼器，所以模擬也不提供輪式里程計給 SLAM / 導航。
 - 輸出（場景、錄影、評估結果）一律寫到 `outputs/`，不進 git。
+- 這台機器在模擬階段的瓶頸是 CPU：Gazebo、即時 SLAM、錄影一次只跑一個，否則會掉幀或讓 SLAM 退化。
 
 ## 階段
 
@@ -34,8 +43,8 @@
 | 0 | 專案骨架、pixi 環境 | 完成 |
 | 1 | Gazebo 場景：紋理、MPU6050 噪聲 IMU、資料收集路線、錄影 | 完成 |
 | 2 | SLAM 比較：ORB-SLAM3 vs OpenVINS（ATE / RPE / 尺度 / 延遲 / 跟丟） | 完成：選定 OpenVINS |
-| 3 | 建圖：SLAM 位姿 + 深度 → occupancy grid，與真值比較 | 進行中 |
-| 4 | 導航：RViz 點目標 → Nav2 → 到達，5 個目標來回無碰撞 | 進行中 |
+| 3 | 建圖：SLAM 位姿 + 深度 → occupancy grid，與真值比較 | 進行中：DA3 + VIO 尺度校正 |
+| 4 | 導航：RViz 點目標 → Nav2 → 到達，5 個目標來回無碰撞 | 進行中：已 0 碰撞，到達率受 VIO 漂移限制 |
 | 5 | 故障注入：IMU 時間偏移與抖動、掉幀、WiFi 延遲 | 未開始 |
 | 6 | 實機：ESP32 IMU 韌體、手機串流、Kalibr 校正、監督下試車 | 手機串流程式完成，待實機測試 |
 
@@ -43,29 +52,59 @@
 
 使用 [pixi](https://pixi.sh)，環境裝在專案內的 `.pixi/`，不影響 conda。
 
+| 環境 | 內容 | 用途 |
+| --- | --- | --- |
+| `default` | ROS 2 Jazzy、Gazebo Harmonic、Nav2、OpenVINS 編譯工具、evo | 模擬、SLAM、導航、評估 |
+| `orbslam` | OpenCV 4、Eigen 3.4、Pangolin | ORB-SLAM3（對照組） |
+| `depth` | PyTorch（CUDA）、transformers、rclpy | 單目深度模型（DA3、Depth Anything V2） |
+
 ```bash
 cd /media/ee303/1tb/slam_demo
-pixi install          # ROS 2 Jazzy、Gazebo Harmonic、Nav2 等
-pixi run test         # 單元測試
+pixi install                      # 預設環境
+pixi run build-openvins           # 下載固定版本的 OpenVINS、套用相容補丁並編譯
+pixi run -e orbslam build-orbslam3
+pixi install -e depth
+pixi run test                     # 單元測試
 ```
 
-## 產生模擬場景
+## 常用指令
+
+| 指令 | 用途 |
+| --- | --- |
+| `pixi run record` | 產生場景 → Gazebo → 資料收集駕駛 → 錄影（含完整性檢查）。環境變數 `SEED`、`IMU_MOUNT`、`IMU_RATE`、`STYLE`、`SPEED`、`RECORD_DEPTH` |
+| `pixi run matrix` | 階段 2 測試矩陣：多份錄影 × OpenVINS / ORB-SLAM3，彙整到 `outputs/reports/` |
+| `bash scripts/run_openvins.sh <run>` | 對一份錄影跑 OpenVINS 並評估（`OV_SET` 可臨時覆蓋參數） |
+| `bash scripts/run_orbslam3.sh <run>` | 對一份錄影跑 ORB-SLAM3 並評估 |
+| `pixi run nav-sim` | 閉環：建圖圈 → Nav2 導航到 5 個目標 → 評估（`RELOC`、`EXCITE`、`DEPTH_TOPIC`） |
+| `bash scripts/nav_benchmark.sh` | 同一設定連續跑 N 次閉環並彙整（`REPEATS`、`LABEL`） |
+| `pixi run phone` | 手機串流：手機 Chrome 開 `https://<電腦IP>:8443`，影像與 IMU 發布成 ROS 話題 |
+
+### 場景產生器選項
 
 ```bash
 pixi run python sim/generate_world.py --seed 42 --output outputs/worlds/seed_42
-pixi run gz sdf -k outputs/worlds/seed_42.sdf
 ```
-
-常用選項：
 
 | 選項 | 說明 |
 | --- | --- |
 | `--imu-mount chassis` / `phone` | IMU 裝在車身中央（MPU6050 on ESP32）或與相機同位置（手機內建） |
-| `--layout loop` / `random` | `loop` 保留繞牆走廊給資料收集；`random` 障礙物任意擺放，給導航測試 |
+| `--layout loop` / `random` | `loop` 保留繞牆走廊給資料收集；`random` 障礙物任意擺放 |
 | `--no-texture` | 素面牆與地板，作為對照組 |
-| `--no-depth` | 不產生真值深度相機 |
+| `--no-depth` / `--depth-rate` | 不產生真值深度相機 / 真值深度頻率 |
 
-輸出 `.sdf`（Gazebo 世界）、`.urdf`（機構 TF）、`.json`（障礙物、相機內參、IMU 噪聲參數）。
+## 目錄
+
+| 目錄 | 內容 |
+| --- | --- |
+| `sim/` | 場景產生器、橋接設定、資料收集駕駛 |
+| `slam/` | OpenVINS 設定模板 |
+| `mapping/` | occupancy grid、真值地圖、地圖評估 |
+| `nav/` | SLAM → TF 橋接、即時建圖、重新定位、速度激勵、Nav2 設定與行為樹 |
+| `depth/` | DA3 / Depth Anything V2 推論、即時深度節點 |
+| `phone/` | 手機免 app 串流（網頁 + 訓練機端橋接） |
+| `tools/` | 評估、匯出、彙整工具 |
+| `scripts/` | 一鍵流程（錄影、SLAM、矩陣、閉環、基準測試、編譯） |
+| `patches/` | OpenVINS、ORB-SLAM3 的相容補丁 |
 
 ## 更新紀錄
 

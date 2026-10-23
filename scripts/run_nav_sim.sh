@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 階段 4 閉環測試：Gazebo → OpenVINS（即時）→ TF 橋接 → 即時建圖 → 建圖圈 → Nav2 導航到多個目標 → 評估。
 # 在 pixi 環境內執行：pixi run nav-sim
-# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）RUN_NAME FORCE_GPU
+# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）RUN_NAME FORCE_GPU
 #
 # 真值的用途只有兩個：建圖圈用它開車（代替實際上人工遙控繞場）、事後評估。
 # SLAM、建圖、Nav2 都只看相機與 IMU。
@@ -102,6 +102,11 @@ fi
 
 # --- Nav2 導航 --------------------------------------------------------------
 sed "s|__BT_XML__|$ROOT/nav/config/navigate_to_pose.xml|" "$ROOT/nav/config/nav2_params.yaml" > "$RUN/nav2_params.yaml"
+EXCITE="${EXCITE:-0}"   # 1：導航時注入速度激勵（控制器 → excitation → collision monitor）
+if [[ "$EXCITE" == 1 ]]; then
+  sed -i "s|    cmd_vel_in_topic: cmd_vel_nav|    cmd_vel_in_topic: cmd_vel_exc|" "$RUN/nav2_params.yaml"
+  start excitation.log python nav/excitation.py --ros-args -p use_sim_time:=true
+fi
 start nav2.log ros2 launch "$ROOT/nav/launch/nav.launch.py" params_file:="$RUN/nav2_params.yaml"
 sleep 15
 set +e

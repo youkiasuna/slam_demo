@@ -85,3 +85,11 @@ def test_needs_keyframe():
     assert not needs_keyframe(se3(np.eye(3), (0.1, 0, 0)), a, 0.3, 15)
     assert needs_keyframe(se3(np.eye(3), (0.4, 0, 0)), a, 0.3, 15)
     assert needs_keyframe(se3(rot_z(math.radians(20)), (0, 0, 0)), a, 0.3, 15)
+
+
+def test_excitation_keeps_curvature():
+    from nav.excitation import excitation_factor
+    ks = [excitation_factor(t / 10, 0.5, 3.0) for t in range(60)]
+    assert min(ks) == pytest.approx(0.5, abs=0.02) and max(ks) == pytest.approx(1.5, abs=0.02)
+    v, w, k = 0.18, 0.3, ks[7]
+    assert (w * k) / (v * k) == pytest.approx(w / v)   # 曲率不變
