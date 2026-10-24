@@ -35,6 +35,7 @@ eigen = "*"
 libboost-devel = "*"
 ceres-solver = "*"
 evo = "*"
+pyflakes = ">=4.0.3,<5"
 
 [activation.env]
 # 舊專案用過 42、52、53，這裡避開

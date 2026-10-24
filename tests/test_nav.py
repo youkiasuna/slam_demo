@@ -332,6 +332,75 @@ def test_multiview_anchor_degenerate_does_not_raise():
     assert not plausible_anchor(bad)
 
 
+def test_visible_keyframes_prefers_overlap_over_distance():
+    """車子在房間內部看向外牆：遠處（3 m）看同一面牆的關鍵幀要選中，旁邊（0.5 m）但看別處的不要。"""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import frames
+    from nav.relocalizer import Keyframe, visible_keyframes
+
+    rng = np.random.default_rng(2)
+    intr = np.array([[468.0, 0, 320.0], [0, 468.0, 240.0], [0, 0, 1]])
+    wall = np.stack([np.full(400, 3.0), rng.uniform(-2, 2, 400), rng.uniform(0.05, 1.5, 400)], axis=1)   # x = 3 的牆
+    side = np.stack([rng.uniform(-2, 2, 400), np.full(400, 3.0), rng.uniform(0.05, 1.5, 400)], axis=1)   # y = 3 的牆
+
+    def cam(x, y, yaw):
+        return se3(rot_z(yaw), (x, y, 0.0)) @ se3(frames.R_BASE_OPTICAL, (0.1, 0.0, 0.16))
+
+    def kf(t, pts):
+        return Keyframe(t_map_cam=t, keypoints=np.zeros((len(pts), 2)), descriptors=np.zeros((len(pts), 32), np.uint8),
+                        points_map=pts)
+
+    far_same = kf(cam(-1.5, 0.3, 0.2), wall)          # 外圈、離車子 1.5 m 以上，看同一面牆
+    near_other = kf(cam(0.3, 0.2, np.pi / 2), side)   # 就在旁邊，但朝向差 90°
+    behind = kf(cam(0.0, 0.0, np.pi), wall)           # 朝反方向
+    now = cam(0.0, 0.0, 0.0)
+    got = visible_keyframes([near_other, behind, far_same], now, intr)
+    assert got == [far_same]
+    # 尺度差太多（牆在 0.6 m 外建立、現在 3 m 外）不選
+    close = kf(cam(2.4, 0.0, 0.0), wall[np.abs(wall[:, 1]) < 0.4])   # 0.6 m 外只看得到這一小塊
+    assert visible_keyframes([close], now, intr) == []
+
+
+def test_guided_matches_finds_offset_view():
+    """關鍵幀與目前畫面視角不同、預測位姿偏了 0.2 m：投影引導匹配要找回正確的對應（描述子帶雜訊、有重複紋理）。"""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import frames
+    from nav.relocalizer import Keyframe, guided_matches, project
+
+    rng = np.random.default_rng(3)
+    intr = np.array([[468.0, 0, 320.0], [0, 468.0, 240.0], [0, 0, 1]])
+    pts = np.stack([np.full(300, 3.0), rng.uniform(-2, 2, 300), rng.uniform(0.05, 1.5, 300)], axis=1)
+    base_desc = rng.integers(0, 256, (20, 32), dtype=np.uint8)          # 只有 20 種描述子：重複紋理
+    kf_desc = base_desc[rng.integers(0, 20, 300)].copy()
+    kf = Keyframe(t_map_cam=np.eye(4), keypoints=np.zeros((300, 2)), descriptors=kf_desc, points_map=pts)
+    cam_true = se3(rot_z(0.15), (0.3, 0.2, 0.0)) @ se3(frames.R_BASE_OPTICAL, (0.1, 0.0, 0.16))
+    uv, z = project(np.linalg.inv(cam_true), pts, intr)
+    vis = (z > 0.1) & (uv[:, 0] > 0) & (uv[:, 0] < 640) & (uv[:, 1] > 0) & (uv[:, 1] < 480)
+    kp_xy = uv[vis] + rng.normal(0, 0.5, (int(vis.sum()), 2))
+    desc = kf_desc[vis].copy()
+    flip = rng.random(desc.shape) < 0.05                               # 描述子少量位元不同
+    desc[flip] ^= rng.integers(1, 256, int(flip.sum()), dtype=np.uint8)
+    cam_pred = se3(rot_z(0.15 + np.radians(2)), (0.5, 0.2, 0.0)) @ se3(frames.R_BASE_OPTICAL, (0.1, 0.0, 0.16))
+    obj, img = guided_matches(kp_xy, desc, kf, np.linalg.inv(cam_pred), intr)
+    truth = {tuple(np.round(p, 6)): tuple(np.round(u, 3)) for p, u in zip(pts[vis], kp_xy)}
+    correct = sum(truth.get(tuple(np.round(o, 6))) == tuple(np.round(i, 3)) for o, i in zip(obj, img))
+    assert correct >= 0.4 * vis.sum() and correct >= 0.75 * len(obj)    # RANSAC 能處理的外點比例
+    import cv2                                                          # 對照：全域暴力匹配 + 比例測試幾乎全被擋掉
+    bf = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(desc, kf_desc, k=2)
+    good = [p[0] for p in bf if len(p) == 2 and p[0].distance < 0.75 * p[1].distance]
+    assert len(good) < 0.2 * correct
+
+
+def test_trusted_pose():
+    from nav.relocalizer import trusted_pose
+
+    hist = [(t, se3(rot_z(0.0), (t, 0.0, 0.0))) for t in (1.0, 2.0, 3.0, 4.0)]
+    assert trusted_pose(hist, 3.5)[0, 3] == 3.0       # 最後一個不晚於 cutoff 的
+    assert trusted_pose(hist, 4.0)[0, 3] == 4.0
+    assert trusted_pose(hist, 0.5) is None
+    assert trusted_pose([], 10.0) is None
+
+
 def test_scan_command_timeline():
     from nav.vio_guard import scan_command
 
@@ -354,3 +423,25 @@ def test_occupied_near():
     grid[5, 5] = -1                                      # unknown 不算
     assert not occupied_near(grid, (0.0, 0.0), 0.05, (0.25, 0.25), 0.12)
     assert not occupied_near(grid, (0.0, 0.0), 0.05, (-5.0, -5.0), 0.12)  # 地圖外
+
+
+def test_nav_nodes_have_no_undefined_names():
+    """ROS 節點的回呼大多沒有單元測試，打錯變數名要到模擬中才會讓節點結束（demo_interior13：localize 用了已刪掉的 here）。"""
+    from pyflakes.api import check
+    from pyflakes.messages import UndefinedLocal, UndefinedName
+    from pyflakes.reporter import Reporter
+    import io
+
+    class Collect(Reporter):
+        def __init__(self):
+            super().__init__(io.StringIO(), io.StringIO())
+            self.bad = []
+
+        def flake(self, message):
+            if isinstance(message, (UndefinedName, UndefinedLocal)):
+                self.bad.append(str(message))
+
+    rep = Collect()
+    for f in sorted((ROOT / "nav").glob("*.py")):
+        check(f.read_text(encoding="utf-8"), str(f), rep)
+    assert rep.bad == []

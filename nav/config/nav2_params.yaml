@@ -191,10 +191,13 @@ collision_monitor:
     # 查詢會失敗而被判定「來源無效」，導致車子轉一下停一下
     base_shift_correction: false
     stop_pub_timeout: 2.0
-    polygons: ["StopZone", "SlowZone"]
-    # 依速度切換形狀：前進時是車前 0.45 m；原地旋轉時只看車身本身（差速車原地轉不會掃到車身外）。
+    polygons: ["StopZone", "Approach", "SlowZone"]
+    # 依速度切換形狀：前進時只擋車頭貼著的障礙物（保險桿外 3 cm）；原地旋轉時只看車身本身（差速車原地轉不會掃到車身外）。
     # 原本固定的停止區連原地旋轉也擋：恢復掃描或重新錨定後車頭朝向任意，前方 0.45 m 內剛好有障礙物時，
     # 控制器要原地轉向路線卻一直被擋，卡住整個目標的時間（demo_interior6，更新紀錄 018）。
+    # 前進的停止區原本是車前 0.45 m、寬 0.44 m 的矩形，不管實際往哪轉：demo_interior14 左前方 0.26 m 有障礙物，
+    # 控制器要往右前方繞開（0.10 m/s、-0.48 rad/s，轉角小於原地旋轉門檻）卻一直被擋，卡 150 s 逾時（更新紀錄 020）。
+    # 改由 Approach 沿實際指令的弧線模擬車身，1 秒內會碰到才減速或停車。
     StopZone:
       type: velocity_polygon
       action_type: stop
@@ -208,7 +211,7 @@ collision_monitor:
         theta_min: -2.0
         theta_max: 2.0
       forward:
-        points: "[[0.45, 0.22], [0.45, -0.22], [0.10, -0.22], [0.10, 0.22]]"   # 比車身（半寬 0.16）寬
+        points: "[[0.24, 0.17], [0.24, -0.17], [0.10, -0.17], [0.10, 0.17]]"   # 車頭（0.21）外 3 cm，最後防線
         linear_min: 0.02
         linear_max: 1.0
         theta_min: -2.0
@@ -221,6 +224,16 @@ collision_monitor:
         theta_max: 2.0
       visualize: true
       polygon_pub_topic: polygon_stop
+      enabled: true
+    Approach:
+      type: polygon
+      action_type: approach
+      points: "[[0.22, 0.17], [0.22, -0.17], [-0.22, -0.17], [-0.22, 0.17]]"   # 車身（footprint 外擴 1 cm）
+      min_points: 4
+      time_before_collision: 1.0
+      simulation_time_step: 0.05
+      visualize: true
+      polygon_pub_topic: polygon_approach
       enabled: true
     SlowZone:
       type: polygon

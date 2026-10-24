@@ -1,7 +1,7 @@
 """對建圖圈重新定位：讓導航期間的位姿與地圖保持一致（概念同 AMCL 修正雷射定位的漂移）。
 
 建圖階段：每隔一段距離或角度存一個關鍵幀（灰階影像的 ORB 特徵、深度、相機在 map 座標的位姿）。
-定位階段：定期拿當下影像與附近關鍵幀匹配 → 由關鍵幀深度得到 3D 點 → PnP 求當下相機在 map 座標的位姿 →
+定位階段：定期拿當下影像與「3D 點落在目前畫面裡最多」的關鍵幀匹配（visible_keyframes，不限距離，更新紀錄 020）→ 由關鍵幀深度得到 3D 點 → PnP 求當下相機在 map 座標的位姿 →
 與 VIO 推得的位姿比較，得到修正量（只修航向與平移，4 自由度，保留 VIO 的重力方向）→ 發布新的 map → odom。
 
 錯誤修正的防線（更新紀錄 011）：
@@ -33,7 +33,7 @@ from __future__ import annotations
 import json
 import math
 import sys
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -64,6 +64,87 @@ class Keyframe:
     points_map: np.ndarray     # (N, 3) map 座標，深度無效的為 nan
     traveled: float = 0.0      # 建立時建圖圈已走的距離（迴環修正的比例用）
     stamp: float = 0.0         # 影像時間戳（秒），VIO 失效回滾用
+    origin: bool = False       # 出發前靜止時存的起點關鍵幀（VIO 還沒漂移，迴環修正的基準）
+
+
+def visible_keyframes(keyframes: list[Keyframe], t_map_cam: np.ndarray, intr: np.ndarray, k: int = 4,
+                      min_cos: float = 0.5, scale_range: tuple[float, float] = (0.5, 2.0), min_visible: int = 30,
+                      max_points: int = 200) -> list[Keyframe]:
+    """依「關鍵幀的 3D 點有多少落在目前預測的畫面裡」挑比對候選，不限關鍵幀與車子的距離。
+    點要在相機前方、影像範圍內，且目前距離 / 建立時距離在 scale_range 內（ORB 金字塔能涵蓋的尺度變化）；
+    關鍵幀朝向與目前朝向差 < 60°（min_cos）。
+    原本只取 2 m 內的關鍵幀：建圖圈只繞外圈，車子在房間內部時幾乎沒有候選，demo_interior12 錨定後
+    一般重新定位 74 次只接受 7 次（更新紀錄 020）。"""
+    w, h = 2.0 * intr[0, 2], 2.0 * intr[1, 2]
+    inv = np.linalg.inv(t_map_cam)
+    here, fwd = t_map_cam[:3, 3], t_map_cam[:3, 2]
+    scored = []
+    for kf in keyframes:
+        if float(kf.t_map_cam[:3, 2] @ fwd) <= min_cos:
+            continue
+        pts = kf.points_map[np.all(np.isfinite(kf.points_map), axis=1)]
+        if len(pts) > max_points:
+            pts = pts[:: len(pts) // max_points + 1]
+        if len(pts) == 0:
+            continue
+        uv, z = project(inv, pts, intr)
+        ratio = np.linalg.norm(pts - here, axis=1) / np.maximum(np.linalg.norm(pts - kf.t_map_cam[:3, 3], axis=1), 1e-3)
+        ok = ((z > 0.1) & (uv[:, 0] >= 0) & (uv[:, 0] < w) & (uv[:, 1] >= 0) & (uv[:, 1] < h)
+              & (ratio >= scale_range[0]) & (ratio <= scale_range[1]))
+        n = int(ok.sum())
+        if n >= min_visible:
+            scored.append((n, kf))
+    scored.sort(key=lambda x: -x[0])
+    return [kf for _, kf in scored[:k]]
+
+
+_POPCOUNT = np.array([bin(i).count("1") for i in range(256)], np.uint8)
+
+
+def guided_matches(kp_xy: np.ndarray, desc: np.ndarray, kf: Keyframe, t_cam_map: np.ndarray, intr: np.ndarray,
+                   radius_px: float = 60.0, max_hamming: int = 64, ratio: float = 0.8) -> tuple[np.ndarray, np.ndarray]:
+    """依預測位姿把關鍵幀的 3D 點投影到目前影像，只在投影點 radius_px 內的特徵點中找描述子最像的（ORB-SLAM 的
+    search by projection）。視角差大時全域暴力匹配加比例測試幾乎找不到對的匹配（demo 的房間內部「PnP 內點太少」
+    佔一般重新定位的 70%，更新紀錄 020）；VIO 的漂移通常 < 0.5 m、幾度，投影誤差在 60 px 內。
+    回傳 (地圖 3D 點 N×3, 像素 N×2)；同一個目前特徵點只保留最好的一個匹配。"""
+    from scipy.spatial import cKDTree
+
+    if len(kp_xy) == 0:
+        return np.zeros((0, 3)), np.zeros((0, 2))
+    w, h = 2.0 * intr[0, 2], 2.0 * intr[1, 2]
+    idx = np.flatnonzero(np.all(np.isfinite(kf.points_map), axis=1))
+    uv, z = project(t_cam_map, kf.points_map[idx], intr)
+    vis = (z > 0.1) & (uv[:, 0] >= -radius_px) & (uv[:, 0] < w + radius_px) & (uv[:, 1] >= -radius_px) & (uv[:, 1] < h + radius_px)
+    idx, uv = idx[vis], uv[vis]
+    near = cKDTree(kp_xy).query_ball_point(uv, radius_px)
+    counts = np.array([len(n) for n in near])
+    if counts.sum() == 0:
+        return np.zeros((0, 3)), np.zeros((0, 2))
+    pj = np.repeat(idx, counts)                       # 每一對 (關鍵幀點, 目前特徵點)
+    pq = np.concatenate([np.asarray(n, int) for n in near if n])
+    d = _POPCOUNT[np.bitwise_xor(desc[pq], kf.descriptors[pj])].sum(axis=1)
+    order = np.lexsort((d, pj))                       # 依關鍵幀點分組、組內距離由小到大
+    pj, pq, d = pj[order], pq[order], d[order]
+    first = np.r_[True, pj[1:] != pj[:-1]]
+    second_d = np.full(len(d), np.inf)
+    has_second = np.r_[pj[1:] == pj[:-1], False] & first
+    second_d[has_second] = d[np.flatnonzero(has_second) + 1]
+    keep = first & (d <= max_hamming) & (d <= ratio * second_d)
+    pj, pq, d = pj[keep], pq[keep], d[keep]
+    if len(pj) == 0:
+        return np.zeros((0, 3)), np.zeros((0, 2))
+    order = np.lexsort((d, pq))                       # 同一個目前特徵點只留距離最小的
+    pj, pq = pj[order], pq[order]
+    uniq = np.r_[True, pq[1:] != pq[:-1]]
+    return kf.points_map[pj[uniq]], kp_xy[pq[uniq]]
+
+
+def trusted_pose(history, cutoff: float) -> np.ndarray | None:
+    """history 為 (時間, T_map_cam)，依時間排序；回傳時間 ≤ cutoff 的最後一個位姿（VIO 開始發散前），沒有則 None。"""
+    for t, pose in reversed(history):
+        if t <= cutoff:
+            return pose
+    return None
 
 
 def rollback_keyframes(keyframes: list[Keyframe], cutoff: float) -> tuple[list[Keyframe], float]:
@@ -200,7 +281,6 @@ class Relocalizer(Node):
         p("keyframe_dist_m", 0.3)
         p("keyframe_angle_deg", 15.0)
         p("localize_period_s", 1.0)
-        p("search_radius_m", 2.0)
         p("min_inliers", 30)
         p("max_correction_m", 1.5)
         p("max_correction_deg", 20.0)
@@ -226,7 +306,7 @@ class Relocalizer(Node):
         p("loop_max_m", 2.0)           # 整圈漂移超過這個值視為誤匹配
         p("rollback_s", 5.0)           # VIO 失效時丟掉這麼多秒內建立的關鍵幀（與 live_mapper 相同）
         g = lambda name: self.get_parameter(name).value
-        self.cfg = {k: g(k) for k in ("keyframe_dist_m", "keyframe_angle_deg", "localize_period_s", "search_radius_m",
+        self.cfg = {k: g(k) for k in ("keyframe_dist_m", "keyframe_angle_deg", "localize_period_s",
                                       "min_inliers", "max_correction_m", "max_correction_deg", "smoothing",
                                       "consistency_m", "consistency_deg", "budget_base_m", "budget_per_m", "fresh_budget_per_m", "fresh_window_m",
                                       "keyframe_warmup_s", "anchor_votes", "anchor_window_s", "view_min_inliers", "mv_min_inliers",
@@ -236,6 +316,7 @@ class Relocalizer(Node):
         self.loop_mode = False
         self.loop_votes: list[tuple[np.ndarray, float]] = []
         self.global_stats: Counter[str] = Counter()
+        self.local_reasons: Counter[str] = Counter()   # 一般重新定位每次的結果
         self.views: list[tuple] = []   # 全域重新定位的視角：(時間, T_odom_cam, 地圖點, 像素, 單張錨點, 內點數)
         self.pending = None            # 上一次通過其他檢查、等待第二次確認的修正 (shift_xy, yaw)
         self.cumulative = np.zeros(3)  # 累計已發布的修正 (x, y, yaw)
@@ -244,6 +325,11 @@ class Relocalizer(Node):
         self.since_anchor = 0.0        # 上次錨定後走過的距離，累計修正上限用
         self.last_vio_xy = None
         self.first_depth_t = None
+        # 最近 30 s 相機在 map 的位姿：建圖圈開頭（還沒有關鍵幀）就失效時，用失效前的位姿接續（更新紀錄 020）
+        self.pose_hist: deque[tuple[float, np.ndarray]] = deque()
+        self.fallback_pose = None
+        self.global_since = None
+        self.origin_done = False
         self.rollback_s = g("rollback_s")
         self.camera_frame = g("camera_frame")
         self.orb = cv2.ORB_create(nfeatures=1000, fastThreshold=12)
@@ -292,6 +378,7 @@ class Relocalizer(Node):
 
     def on_reset(self, _msg: Empty) -> None:
         self.global_mode = True
+        self.global_since = self.get_clock().now().nanoseconds * 1e-9
         self.global_stats = Counter()
         self.views = []
         self.pending = None
@@ -300,6 +387,7 @@ class Relocalizer(Node):
             n = len(self.keyframes)
             cutoff = self.get_clock().now().nanoseconds * 1e-9 - self.rollback_s
             self.keyframes, self.traveled = rollback_keyframes(self.keyframes, cutoff)
+            self.fallback_pose = trusted_pose(self.pose_hist, cutoff)
             self.last_kf_pose = None
             # 重新錨定後的位姿和保留的關鍵幀在同一個 map 座標：距離從最後一個關鍵幀接著算
             self.last_vio_xy = self.keyframes[-1].t_map_cam[:2, 3].copy() if self.keyframes else None
@@ -316,8 +404,21 @@ class Relocalizer(Node):
 
     def global_localize(self, gray, stamp) -> str:
         """比對全部關鍵幀，求 map 座標下的相機位姿，換算成 map → odom 錨點。回傳這次的結果（記錄用）。"""
-        if not self.keyframes:
-            return "沒有關鍵幀"
+        stuck = (not self.localizing and self.global_since is not None
+                 and stamp.sec + stamp.nanosec * 1e-9 - self.global_since > 30.0)
+        if not self.keyframes or (stuck and self.fallback_pose is not None):
+            # 建圖圈開頭（關鍵幀暖機中，或只有起點關鍵幀、離起點已遠）就失效：沒有東西可以比對，只能用失效前的位姿接續，否則會一直重啟
+            # （b1_cam2：純相機第 15 秒失效，之後 120 s 一次重啟了 13 次）。誤差約為最後 rollback_s 秒內走的距離。
+            if self.fallback_pose is None:
+                return "沒有關鍵幀"
+            t_odom_cam = self.odom_camera(stamp)
+            if t_odom_cam is None:
+                return "等待 VIO 位姿"
+            est = self.fallback_pose @ np.linalg.inv(t_odom_cam)
+            self.get_logger().warn("沒有關鍵幀可比對：用 VIO 開始發散前的位姿接續")
+            self.fallback_pose = None
+            self.publish_anchor(est[:2, 3], yaw_of(est[:3, :3]), stamp)
+            return "沒有關鍵幀，用失效前的位姿"
         t_odom_cam = self.odom_camera(stamp)
         if t_odom_cam is None:
             return "等待 VIO 位姿"   # 新的 VIO 還沒初始化
@@ -383,7 +484,10 @@ class Relocalizer(Node):
             self.get_logger().info(f"{verdict}，{why}，繼續收集")
             return "多視角不一致"
         self.get_logger().info(verdict + "，接受")
-        xy, yaw = est[:2, 3], yaw_of(est[:3, :3])
+        self.publish_anchor(est[:2, 3], yaw_of(est[:3, :3]), stamp)
+        return "發布錨點"
+
+    def publish_anchor(self, xy, yaw: float, stamp) -> None:
         msg = PoseStamped()
         msg.header.stamp, msg.header.frame_id = stamp, "map"
         msg.pose.position.x, msg.pose.position.y = float(xy[0]), float(xy[1])
@@ -398,7 +502,6 @@ class Relocalizer(Node):
         if self.localizing:
             self.last_vio_xy = None   # 建圖圈中由 on_reset 設成最後一個關鍵幀的位置
         self.get_logger().info(f"發布新錨點 ({xy[0]:.2f}, {xy[1]:.2f}, {np.degrees(yaw):.1f}°)，回到一般模式")
-        return "發布錨點"
 
     def on_info(self, msg: CameraInfo) -> None:
         if self.intr is None:
@@ -436,13 +539,21 @@ class Relocalizer(Node):
             # VIO 重啟後：當下的 map 位姿不可信，只做全域重新定位
             if now - self.last_try >= self.cfg["localize_period_s"]:
                 self.last_try = now
-                self.global_stats[self.global_localize(gray, msg.header.stamp)] += 1
+                try:
+                    result = self.global_localize(gray, msg.header.stamp)
+                except Exception as e:   # 同上：出錯只記錄，下一張影像再試
+                    self.get_logger().error(f"全域重新定位出錯：{e!r}")
+                    result = "出錯"
+                self.global_stats[result] += 1
                 if sum(self.global_stats.values()) % 10 == 0:
                     self.get_logger().info(f"全域重新定位嘗試統計：{dict(self.global_stats)}")
             return
         t_map_cam = self.camera_pose(msg)
         if t_map_cam is None:
             return
+        self.pose_hist.append((now, t_map_cam))
+        while self.pose_hist and now - self.pose_hist[0][0] > 30.0:
+            self.pose_hist.popleft()
         depth = np.frombuffer(msg.data, np.float32).reshape(msg.height, msg.step // 4)[:, : msg.width]
         if self.first_depth_t is None:
             self.first_depth_t = now
@@ -457,6 +568,15 @@ class Relocalizer(Node):
                 self.close_loop(gray, t_map_cam, msg.header.stamp)
             return
         if not self.localizing:
+            # 起點關鍵幀：出發前（還沒移動）就存，不等暖機。b1_gt3 起步後 10 s 內 VIO 漂了 0.5 m，暖機後才存的
+            # 前段關鍵幀已經偏了，迴環修正只量到 0.07 m，整張地圖偏 0.5 m（更新紀錄 020）
+            if not self.origin_done and not self.keyframes and self.traveled < 0.05:
+                self.add_keyframe(gray, depth, t_map_cam, now)
+                if self.keyframes:
+                    self.keyframes[-1].origin = True
+                    self.origin_done = True   # 只存一次：失效回滾後關鍵幀清空、距離歸零時不能再當起點
+                    self.get_logger().info("已存起點關鍵幀（出發前）")
+                return
             if now - self.first_depth_t < self.cfg["keyframe_warmup_s"]:
                 return
             if needs_keyframe(t_map_cam, self.last_kf_pose, self.cfg["keyframe_dist_m"], self.cfg["keyframe_angle_deg"]):
@@ -464,7 +584,10 @@ class Relocalizer(Node):
             return
         if now - self.last_try >= self.cfg["localize_period_s"]:
             self.last_try = now
-            self.localize(gray, t_map_cam, msg.header.stamp)
+            try:
+                self.localize(gray, t_map_cam, msg.header.stamp)
+            except Exception as e:   # 一次比對出錯不能讓節點結束（demo_interior13：節點結束後 14 次重啟都無法錨定）
+                self.get_logger().error(f"一般重新定位出錯：{e!r}")
 
     def add_keyframe(self, gray, depth, t_map_cam, stamp: float) -> None:
         kps, desc = self.orb.detectAndCompute(gray, None)
@@ -518,7 +641,11 @@ class Relocalizer(Node):
         cands = [kf for kf in early if np.linalg.norm(kf.t_map_cam[:2, 3] - here[:2]) < self.cfg["loop_max_m"] + 1.0
                  and float(kf.t_map_cam[:3, 2] @ fwd) > 0.5]
         cands.sort(key=lambda kf: np.linalg.norm(kf.t_map_cam[:2, 3] - here[:2]))
-        res = self.pnp(gray, cands[:4])
+        # 起點關鍵幀在候選內就先單獨用它：它是唯一沒有漂移的基準，和已經偏掉的前段關鍵幀混在一起會被拉偏
+        origin = [kf for kf in cands if kf.origin]
+        res = self.pnp(gray, origin) if origin else None
+        if res is None:
+            res = self.pnp(gray, cands[:4])
         if res is None:
             near = min(early, key=lambda kf: np.linalg.norm(kf.t_map_cam[:2, 3] - here[:2]), default=None)
             detail = "" if near is None else (f"；最近的前段關鍵幀距離 {np.linalg.norm(near.t_map_cam[:2, 3] - here[:2]):.2f} m、"
@@ -571,32 +698,37 @@ class Relocalizer(Node):
 
     def localize(self, gray, t_map_cam_vio, stamp) -> None:
         self.stats["attempts"] += 1
+        result = self._localize(gray, t_map_cam_vio, stamp)
+        self.local_reasons[result] += 1
+        if self.stats["attempts"] % 20 == 0:
+            self.get_logger().info(f"一般重新定位結果統計：{dict(self.local_reasons)}")
+
+    def _localize(self, gray, t_map_cam_vio, stamp) -> str:
+        """回傳這次的結果（統計用）。"""
         kps, desc = self.orb.detectAndCompute(gray, None)
         if desc is None or not self.keyframes:
-            return
+            return "沒有特徵點"
         here = t_map_cam_vio[:3, 3]
-        fwd = t_map_cam_vio[:3, 2]
-        cands = [kf for kf in self.keyframes
-                 if np.linalg.norm(kf.t_map_cam[:2, 3] - here[:2]) < self.cfg["search_radius_m"]
-                 and float(kf.t_map_cam[:3, 2] @ fwd) > 0.5]        # 朝向差 < 60°
-        cands.sort(key=lambda kf: np.linalg.norm(kf.t_map_cam[:2, 3] - here[:2]))
+        cands = visible_keyframes(self.keyframes, t_map_cam_vio, self.intr)
+        if not cands:
+            return "沒有候選關鍵幀"
+        # 依 VIO 預測的位姿做投影引導匹配（視角差大時比全域暴力匹配穩，見 guided_matches）
+        kp_xy = np.array([k.pt for k in kps], np.float64)
+        t_cam_map = np.linalg.inv(t_map_cam_vio)
         obj, img = [], []
-        for kf in cands[:4]:
-            for pair in self.matcher.knnMatch(desc, kf.descriptors, k=2):
-                if len(pair) == 2 and pair[0].distance < 0.75 * pair[1].distance:
-                    p3 = kf.points_map[pair[0].trainIdx]
-                    if np.all(np.isfinite(p3)):
-                        obj.append(p3)
-                        img.append(kps[pair[0].queryIdx].pt)
+        for kf in cands:
+            o, i = guided_matches(kp_xy, desc, kf, t_cam_map, self.intr)
+            obj.extend(o)
+            img.extend(i)
         if len(obj) < self.cfg["min_inliers"]:
             self.stats["rejected"] += 1
-            return
+            return "匹配太少"
         obj, img = np.array(obj, np.float64), np.array(img, np.float64)
         ok, rvec, tvec, inliers = cv2.solvePnPRansac(obj, img, self.intr, None, reprojectionError=3.0,
                                                      iterationsCount=200, confidence=0.99, flags=cv2.SOLVEPNP_EPNP)
         if not ok or inliers is None or len(inliers) < self.cfg["min_inliers"]:
             self.stats["rejected"] += 1
-            return
+            return "PnP 內點太少"
         idx = inliers[:, 0]
         rvec, tvec = cv2.solvePnPRefineLM(obj[idx], img[idx], self.intr, None, rvec, tvec)
         r, _ = cv2.Rodrigues(rvec)
@@ -608,7 +740,7 @@ class Relocalizer(Node):
         if shift > self.cfg["max_correction_m"] or dyaw > self.cfg["max_correction_deg"]:
             self.stats["rejected"] += 1
             self.get_logger().warn(f"修正量過大，忽略（{shift:.2f} m、{dyaw:.1f}°、內點 {len(idx)}）")
-            return
+            return "修正量過大"
         # 以車子目前位置為中心的修正：平移 shift_xy、旋轉 yaw
         shift_xy = corr[:2, 3] + corr[:2, :2] @ here[:2] - here[:2]
         yaw = yaw_of(corr[:3, :3])
@@ -616,7 +748,7 @@ class Relocalizer(Node):
                                                   self.cfg["consistency_m"], self.cfg["consistency_deg"]):
             self.pending = (shift_xy, yaw)
             self.stats["inconsistent"] += 1
-            return
+            return "等下一次確認"
         shift_xy = (shift_xy + self.pending[0]) / 2
         yaw = (yaw + self.pending[1]) / 2
         self.pending = None
@@ -625,7 +757,7 @@ class Relocalizer(Node):
         if np.linalg.norm(applied) > budget:
             self.stats["over_budget"] += 1
             self.get_logger().warn(f"累計修正 {np.linalg.norm(applied):.2f} m 超過上限 {budget:.2f} m，忽略")
-            return
+            return "累計超過上限"
         self.cumulative[:2] = applied
         self.cumulative[2] += self.cfg["smoothing"] * yaw
         r = rot_z(yaw)
@@ -639,6 +771,7 @@ class Relocalizer(Node):
         self.pub.publish(msg)
         self.get_logger().info(f"重新定位：修正 {shift:.2f} m、{dyaw:.1f}°（內點 {len(idx)}，"
                                f"累計接受 {self.stats['accepted']}/{self.stats['attempts']}）")
+        return "接受"
 
 
 def main() -> int:

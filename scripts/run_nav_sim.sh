@@ -98,8 +98,10 @@ fi
 echo "建圖圈開始：$(date +%T)"
 # 迴環修正時，繞完原地轉回出發朝向（實際操作：建圖圈結束時回到出發點、朝出發時的方向）
 FACE=(); [[ "${LOOP:-0}" == 1 ]] && FACE=(--face-start)
+# 放背景再 wait：前景指令執行中 bash 不處理 SIGTERM，建圖圈卡住時（b1_cam2：一直重新錨定不了）整個腳本停不下來
 python sim/collect_driver.py --manifest "$RUN/world.json" --laps 1 --style smooth --speed 0.05 0.32 3.0 \
-  --summary "$RUN/mapping_drive.json" --cmd-topic "$DRIVE_CMD" "${FACE[@]}"
+  --summary "$RUN/mapping_drive.json" --cmd-topic "$DRIVE_CMD" "${FACE[@]}" &
+wait $!
 python - "$RUN" <<'EOF'
 import json, sys, time
 from pathlib import Path
@@ -185,7 +187,8 @@ if ! nav2_ready; then
 fi
 set +e
 ros2 topic pub --once /vio_guard/nav_started std_msgs/msg/Empty "{}" > /dev/null 2>&1 || true
-python nav/run_goals.py --goals "$GOALS" --out "$RUN/goals_log.json" --timeout 150
+python nav/run_goals.py --goals "$GOALS" --out "$RUN/goals_log.json" --timeout 150 &
+wait $!
 nav_rc=$?
 set -e
 
