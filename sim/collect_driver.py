@@ -120,7 +120,8 @@ def path_lookahead(path, index: int, position, lookahead: float, window: int = 4
 
 class CollectDriver(Node):
     def __init__(self, route_world, start_xy_yaw, laps: int, timeout_s: float, summary_path: Path | None,
-                 style: str = "stop_turn", speed: tuple[float, float, float] = (MIN_LINEAR, MAX_LINEAR, SPEED_PERIOD_S)):
+                 style: str = "stop_turn", speed: tuple[float, float, float] = (MIN_LINEAR, MAX_LINEAR, SPEED_PERIOD_S),
+                 face_start: bool = False):
         super().__init__("collect_driver", parameter_overrides=[Parameter("use_sim_time", value=True)])
         corners = route_world[1:] * laps
         self.start_xy_yaw = start_xy_yaw
@@ -128,6 +129,7 @@ class CollectDriver(Node):
         self.route = None  # 收到第一筆真值後依其座標系換算
         self.style = style
         self.speed = speed
+        self.face_start = face_start   # 繞完後原地轉回出發時的朝向（迴環修正需要看到與出發時相同的畫面）
         self.path = None
         self.path_index = 0
         self.timeout_s = timeout_s
@@ -167,6 +169,7 @@ class CollectDriver(Node):
             if self.style == "smooth":
                 self.path = build_smooth_path(self.route)
             self.truth_origin = origin
+            self.start_yaw_frame = wrap(syaw - origin[2])
             self.get_logger().info(f"真值座標原點（世界座標）= {origin}")
         if self.last_xy is not None:
             self.distance += math.dist(xy, self.last_xy)
@@ -216,7 +219,7 @@ class CollectDriver(Node):
             if self.path_index >= len(self.path) - 3 and math.dist(self.pose, end) < ARRIVE_M:
                 self.segment = len(self.route) - 1
                 self.publish()
-                self.set_state("static_end")
+                self.set_state("face_start" if self.face_start else "static_end")
                 return
             error = wrap(math.atan2(ty - self.pose[1], tx - self.pose[0]) - self.yaw)
             # 前方 1 m 內有轉彎就降到圓弧速度
@@ -254,7 +257,14 @@ class CollectDriver(Node):
                     self.segment += 1
                     self.set_state("turn")
                 else:
-                    self.set_state("static_end")
+                    self.set_state("face_start" if self.face_start else "static_end")
+        elif self.state == "face_start":
+            error = wrap(self.start_yaw_frame - self.yaw)
+            if abs(error) < TURN_DONE_RAD:
+                self.publish()
+                self.set_state("static_end")
+            else:
+                self.publish(0.0, 1.5 * error)
         elif self.state == "static_end":
             self.publish()
             if elapsed >= STATIC_END_S:
@@ -274,6 +284,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=900.0, help="模擬時間上限（秒）")
     parser.add_argument("--summary", type=Path, default=None)
     parser.add_argument("--style", choices=("stop_turn", "smooth"), default="stop_turn")
+    parser.add_argument("--face-start", action="store_true", help="繞完後原地轉回出發時的朝向")
     parser.add_argument("--speed", type=float, nargs=3, default=(MIN_LINEAR, MAX_LINEAR, SPEED_PERIOD_S),
                         metavar=("LOW", "HIGH", "PERIOD"), help="速度曲線：最低、最高（m/s）與週期（s）")
     args = parser.parse_args()
@@ -283,7 +294,7 @@ def main() -> int:
     rclpy.init()
     node = CollectDriver(manifest["loop_route_world"], manifest["start_xy_yaw"], args.laps,
                          args.timeout, args.summary, style=args.style,
-                         speed=tuple(args.speed))
+                         speed=tuple(args.speed), face_start=args.face_start)
     try:
         while rclpy.ok() and not node.done:
             rclpy.spin_once(node, timeout_sec=0.1)

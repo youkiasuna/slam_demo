@@ -37,7 +37,7 @@
 
 ## 3. 相機內參
 
-1. 列印 [docs/assets/checkerboard_9x6_25mm.png](assets/checkerboard_9x6_25mm.png)（A4 橫式、「實際大小」），量格子邊長，貼在硬板上。
+1. 列印 [docs/assets/checkerboard_9x6_25mm.pdf](assets/checkerboard_9x6_25mm.pdf)（A4 橫式、「實際大小 / 100%」，不要「符合頁面」），量格子邊長，貼在硬板上。
 2. 手機串流開著，執行：
    ```bash
    pixi run python tools/calibrate_camera.py --topic /camera/image_raw --square <實測邊長 m>

@@ -1,8 +1,9 @@
-"""即時單目深度節點：RGB → DA3 公尺深度 → 用 VIO 特徵點校正尺度 → 發布深度影像。
+"""即時單目深度節點：RGB → 公尺深度（DA3，或蒸餾後的學生模型）→ 用 VIO 特徵點校正尺度 → 發布深度影像。
 
 部署時取代 Gazebo 真值深度，讓建圖、障礙層、collision monitor、重新定位都只靠相機。
 在 pixi depth 環境執行（同時有 ROS 與 PyTorch）：
   pixi run -e depth python depth/live_depth_node.py --ros-args -p use_sim_time:=true
+  學生模型：再加 -p student_ckpt:=outputs/distill/<名稱>/best.pt，或設環境變數 DEPTH_STUDENT_CKPT（更新紀錄 016）
 
 訂閱：/camera/image_raw、/camera/camera_info、/ov_msckf/points_slam、/ov_msckf/points_msckf、TF、/vio_guard/reset
 校正用最近 points_window_s 秒累積的 VIO 3D 點（只用最新一筆時每張只有 4–8 個點投影得進畫面，更新紀錄 015）。
@@ -13,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 import time
@@ -53,6 +55,8 @@ class LiveDepth(Node):
         p("rescale", True)
         p("smoothing", 0.3)
         p("points_window_s", 1.0)   # 離線比較：0 s AbsRel 0.155、1 s 0.105、2 s 0.108、4 s 0.110（更新紀錄 015）
+        # 空字串：DA3 Metric Large；否則用 depth/distill 訓練的學生模型。預設取環境變數，讓 run_nav_sim.sh 不用改就能切換
+        p("student_ckpt", os.environ.get("DEPTH_STUDENT_CKPT", ""))
         p("torch_threads", 2)   # PyTorch 預設用滿所有核心，會和 OpenVINS 搶 CPU（更新紀錄 013）
         g = lambda name: self.get_parameter(name).value
         self.camera_frame, self.vio_frame = g("camera_frame"), g("vio_frame")
@@ -68,8 +72,17 @@ class LiveDepth(Node):
         cv2.setNumThreads(1)
         torch.set_num_threads(int(g("torch_threads")))
         torch.set_num_interop_threads(1)
-        self.get_logger().info("載入 DA3 Metric Large…")
-        self.model = load_da3()
+        ckpt = g("student_ckpt")
+        if ckpt:
+            from distill.student import StudentDepth
+            path = Path(ckpt) if Path(ckpt).is_absolute() else ROOT / ckpt
+            self.get_logger().info(f"載入學生模型 {path}…")
+            student = StudentDepth(path)
+            self.predict = lambda rgb: student(rgb)
+        else:
+            self.get_logger().info("載入 DA3 Metric Large…")
+            model = load_da3()
+            self.predict = lambda rgb: predict_metric_depth(model, rgb, self.k, self.process_res)
         self.tf_buffer = Buffer(cache_time=Duration(seconds=10.0))
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.pub = self.create_publisher(Image, g("output_topic"), qos_profile_sensor_data)
@@ -108,7 +121,7 @@ class LiveDepth(Node):
         rgb = img.reshape(msg.height, msg.width, 3)
         if msg.encoding == "bgr8":
             rgb = rgb[..., ::-1]
-        depth = predict_metric_depth(self.model, np.ascontiguousarray(rgb), self.k, self.process_res)
+        depth = self.predict(np.ascontiguousarray(rgb))
         infer_ms = 1000 * (time.perf_counter() - t0)
         raw, n = None, 0
         if self.rescale and self.points:
@@ -123,7 +136,7 @@ class LiveDepth(Node):
         if raw is not None:
             self.scale = raw if self.scale is None else (1 - self.smoothing) * self.scale + self.smoothing * raw
         if self.rescale and self.scale is None:
-            # 還沒有 VIO 特徵點可校正：DA3 原始深度約高估 1.5 倍，寫進地圖會留下錯誤的障礙物，先不發布
+            # 還沒有 VIO 特徵點可校正：DA3（與學到它的學生）原始深度約高估 1.5 倍，寫進地圖會留下錯誤的障礙物，先不發布
             self.status_pub.publish(String(data=json.dumps({"infer_ms": round(infer_ms, 1), "waiting_for_scale": True})))
             return
         scale = self.scale if self.rescale else 1.0

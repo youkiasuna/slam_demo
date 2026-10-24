@@ -3,9 +3,12 @@
 另外把每張深度影像取樣成點雲 /camera/obstacle_points（相機座標），給 Nav2 的障礙層與 collision monitor
 做即時近距離避障：即時看到的障礙物是相對於車子的，不受全域地圖漂移影響。
 
-點雲與建圖分開：收到深度立刻發布點雲；地圖整合由計時器只處理最新一張（舊的丟掉），
-兩者在不同執行緒。否則整合跟不上深度頻率時，訊息在佇列裡堆積，點雲會晚 1–2 秒，
-collision monitor 判定來源過期而反覆煞車（更新紀錄 012）。
+點雲與建圖分開：收到深度立刻發布點雲；地圖整合由計時器只處理最新一張（舊的丟掉）。否則整合跟不上
+深度頻率時，訊息在佇列裡堆積，點雲會晚 1–2 秒，collision monitor 判定來源過期而反覆煞車（更新紀錄 012）。
+
+單執行緒：012 曾把整合放到另一條執行緒，但同一程序裡另一條執行緒忙著處理 /clock、TF 等回呼時，
+numpy 整合每個小運算都要重新搶 GIL，閉環中一張從約 40 ms 變成 1.4–2.1 s，只整合到一成的深度（更新紀錄 016）。
+整合向量化後一張約 40 ms，單執行緒即可。TF 還沒到就把這張留著下次再試（不能阻塞等待），超過 1 秒才放棄。
 
 迴環修正：建圖圈期間每張整合過的深度另存一份降取樣（每 4 像素取 1，float16）與位姿；收到 /reloc/loop_closed
 後依走過的距離比例修正位姿，從頭重建地圖（與 relocalizer 修正關鍵幀用同一個公式）。
@@ -28,7 +31,6 @@ from nav_msgs.msg import OccupancyGrid
 from std_msgs.msg import Bool, String
 from rclpy.duration import Duration
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
-from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
@@ -75,7 +77,7 @@ class LiveMapper(Node):
         self.declare_parameter("max_range", 4.0)
         self.declare_parameter("robot_radius", 0.2)
         self.declare_parameter("publish_period", 1.0)
-        self.declare_parameter("integrate_period", 0.2)
+        self.declare_parameter("integrate_period", 0.05)   # 檢查週期；TF 晚到時能盡快重試
         self.declare_parameter("cloud_stride", 8)
         self.declare_parameter("cloud_max_range", 3.0)
         self.declare_parameter("record_max_frames", 3000)   # 約 10 分鐘（5 Hz），每張約 38 KB
@@ -101,11 +103,13 @@ class LiveMapper(Node):
         self.create_timer(g("integrate_period"), self.integrate_latest, callback_group=map_group)
         self.create_timer(g("publish_period"), self.publish_map, callback_group=map_group)
         self.skipped = 0
+        self.stats = {"depth_in": 0, "integrated": 0, "tf_skipped": 0, "replaced": 0, "integrate_s": 0.0, "tf_wait_s": 0.0}
+        self.create_timer(20.0, self.report, callback_group=map_group)
         # 迴環修正用的紀錄：(降取樣深度, T_map_cam, base 的 xy, 走過的距離)
         self.record: list[tuple[np.ndarray, np.ndarray, np.ndarray, float]] = []
         self.recording = True
         self.record_max = g("record_max_frames")
-        self.create_subscription(String, "/reloc/loop_closed", self.on_loop_closed, 10, callback_group=map_group)
+        self.create_subscription(String, "/reloc/loop_closed", self.on_loop_closed, latched, callback_group=map_group)
 
     def on_info(self, msg: CameraInfo) -> None:
         if self.intrinsics is None:
@@ -129,28 +133,49 @@ class LiveMapper(Node):
         depth = np.frombuffer(msg.data, dtype=np.float32).reshape(msg.height, msg.step // 4)[:, : msg.width]
         if self.anchored:   # 未錨定時位姿相對地圖是錯的，點雲會在 costmap 標出錯位的障礙物
             self.publish_cloud(depth, msg)
+        self.stats["depth_in"] += 1
+        if self.latest_depth is not None:
+            self.stats["replaced"] += 1   # 上一張還沒整合（或還在等 TF）就被新的取代
         self.latest_depth = (depth, msg.header.stamp)   # 建圖只處理最新一張
 
     def integrate_latest(self) -> None:
-        item, self.latest_depth = self.latest_depth, None
+        item = self.latest_depth
         if item is None or not self.anchored:
             return
         depth, stamp_msg = item
         stamp = Time.from_msg(stamp_msg)
+        t0 = time.monotonic()
         try:
-            t_cam = self.tf_buffer.lookup_transform(self.map_frame, self.camera_frame, stamp, Duration(seconds=0.2))
-            t_base = self.tf_buffer.lookup_transform(self.map_frame, self.base_frame, stamp, Duration(seconds=0.05))
+            t_cam = self.tf_buffer.lookup_transform(self.map_frame, self.camera_frame, stamp)
+            t_base = self.tf_buffer.lookup_transform(self.map_frame, self.base_frame, stamp)
         except TransformException:
-            self.skipped += 1
+            # VIO 位姿通常比深度晚幾十毫秒到：先留著，下次計時器再試；太舊才放棄
+            if (self.get_clock().now() - stamp).nanoseconds > 1e9:
+                self.latest_depth = None
+                self.skipped += 1
+                self.stats["tf_skipped"] += 1
             return
+        self.latest_depth = None
+        t1 = time.monotonic()
+        self.stats["tf_wait_s"] += t1 - t0
         t_map_cam = transform_to_matrix(t_cam)
         self.mapper.integrate(depth, self.intrinsics, t_map_cam)
+        self.stats["integrated"] += 1
+        self.stats["integrate_s"] += time.monotonic() - t1
         base = transform_to_matrix(t_base)
         self.mapper.mark_free_disk((base[0, 3], base[1, 3]), self.robot_radius)
         if self.recording and len(self.record) < self.record_max:
             xy = base[:2, 3].copy()
             dist = self.record[-1][3] + float(np.linalg.norm(xy - self.record[-1][2])) if self.record else 0.0
             self.record.append((record_depth(depth), t_map_cam, xy, dist))
+
+    def report(self) -> None:
+        st = self.stats
+        n = max(st["integrated"], 1)
+        self.get_logger().info(f"20 s 統計：深度 {st['depth_in']}、整合 {st['integrated']}、TF 查不到 {st['tf_skipped']}、"
+                               f"未整合就被取代 {st['replaced']}；整合平均 {1e3 * st['integrate_s'] / n:.0f} ms、"
+                               f"查 TF 共 {st['tf_wait_s']:.2f} s")
+        self.stats = {k: 0 if isinstance(v, int) else 0.0 for k, v in st.items()}
 
     def on_loop_closed(self, msg: String) -> None:
         """依迴環修正量重建地圖。只做一次；之後不再記錄。"""
@@ -190,10 +215,8 @@ class LiveMapper(Node):
 def main() -> int:
     rclpy.init()
     node = LiveMapper()
-    executor = MultiThreadedExecutor(num_threads=2)
-    executor.add_node(node)
     try:
-        executor.spin()
+        rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:

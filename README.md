@@ -43,9 +43,9 @@
 | 0 | 專案骨架、pixi 環境 | 完成 |
 | 1 | Gazebo 場景：紋理、MPU6050 噪聲 IMU、資料收集路線、錄影 | 完成 |
 | 2 | SLAM 比較：ORB-SLAM3 vs OpenVINS（ATE / RPE / 尺度 / 延遲 / 跟丟） | 完成：選定 OpenVINS |
-| 3 | 建圖：SLAM 位姿 + 深度 → occupancy grid，與真值比較 | 進行中：DA3 + VIO 尺度校正 |
-| 4 | 導航：RViz 點目標 → Nav2 → 到達，5 個目標來回無碰撞 | 進行中：已 0 碰撞；VIO 失效偵測與自動恢復完成，基準待跑 |
-| 5 | 故障注入：IMU 時間偏移與抖動、掉幀、WiFi 延遲 | 工具完成，矩陣待跑 |
+| 3 | 建圖：SLAM 位姿 + 深度 → occupancy grid，與真值比較 | 進行中：DA3 + VIO 尺度校正；蒸餾學生模型（精度勝老師、延遲 1/3） |
+| 4 | 導航：RViz 點目標 → Nav2 → 到達，5 個目標來回無碰撞 | 進行中：真值深度 14/15、0 碰撞；迴環修正實測成功；建圖圈的 VIO 失效恢復待做 |
+| 5 | 故障注入：IMU 時間偏移與抖動、掉幀、WiFi 延遲 | 完成：抖動需 ≤ 5 ms；IMU 方案依實機量到的手機抖動決定 |
 | 6 | 實機：ESP32 IMU 韌體、手機串流、Kalibr 校正、監督下試車 | 手機串流、ESP32 韌體與橋接節點完成，待實機測試 |
 
 ## 環境
@@ -78,6 +78,7 @@ pixi run test                     # 單元測試
 | `pixi run nav-sim` | 閉環：建圖圈 → Nav2 導航到 5 個目標 → 評估（`RELOC`、`EXCITE`、`GUARD`、`DEPTH_TOPIC`；`TEST_FAULT_S` 強制觸發一次 VIO 失效） |
 | `pixi run bash scripts/view_sim.sh` | 在主機桌面開 Gazebo 畫面與 RViz，觀看正在跑的閉環模擬 |
 | `bash scripts/nav_benchmark.sh` | 同一設定連續跑 N 次閉環並彙整（`REPEATS`、`LABEL`） |
+| `pixi run bash depth/distill/prepare.sh`、`depth/distill/train.py` | 單目深度蒸餾：老師標註、訓練學生、`eval_student.sh` 在 seed 42 測試；即時節點用 `DEPTH_STUDENT_CKPT` 切換 |
 | `pixi run fault-matrix` | 階段 5：對錄影注入時間偏移、抖動、掉幀、延遲，離線跑 OpenVINS 並彙整 |
 | `pixi run python hw/esp32_selftest.py --ip <IP>` | 實機：ESP32 上線自檢（見 [docs/HARDWARE.md](docs/HARDWARE.md)）；`hw/fake_esp32.py` 可在沒有硬體時試跑 |
 | `pixi run python tools/calibrate_camera.py` | 實機：棋盤格相機內參校正 |

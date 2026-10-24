@@ -36,7 +36,7 @@ import rclpy
 from geometry_msgs.msg import PoseStamped
 from rclpy.duration import Duration
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import Empty, String
@@ -149,7 +149,9 @@ class Relocalizer(Node):
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.pub = self.create_publisher(PoseStamped, "/reloc/correction", 10)
         self.anchor_pub = self.create_publisher(PoseStamped, "/reloc/anchor", 10)
-        self.loop_pub = self.create_publisher(String, "/reloc/loop_closed", 10)
+        # latched：閉環腳本在呼叫 close_loop 之後才訂閱，結果可能早已發布
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
+        self.loop_pub = self.create_publisher(String, "/reloc/loop_closed", latched)
         self.create_service(Trigger, "~/close_loop", self.on_close_loop)
         self.create_subscription(Empty, "/vio_guard/reset", self.on_reset, 10)
         self.create_subscription(CameraInfo, g("camera_info_topic"), self.on_info, 10)

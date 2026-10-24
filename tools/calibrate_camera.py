@@ -129,8 +129,13 @@ def make_board(path: Path, cols: int, rows: int, square_mm: float) -> None:
         for j in range(cols + 1):
             if (i + j) % 2 == 0:
                 page[oy + i * px: oy + (i + 1) * px, ox + j * px: ox + (j + 1) * px] = 0
-    cv2.imwrite(str(path), page)
-    print(f"{path}：{cols}×{rows} 內角點、每格 {square_mm} mm（列印時選「實際大小」，印好量一下）")
+    # 寫入 300 dpi 資訊並另存 PDF：沒有 DPI 資訊時，看圖軟體按「實際大小」列印會把尺寸算錯
+    from PIL import Image as PilImage
+    img = PilImage.fromarray(page)
+    img.save(path, dpi=(dpi, dpi))
+    img.save(path.with_suffix(".pdf"), resolution=dpi)
+    print(f"{path}、{path.with_suffix('.pdf').name}：{cols}×{rows} 內角點、每格 {square_mm} mm"
+          f"（建議印 PDF，選「實際大小 / 100%」，印好量一下）")
 
 
 def main() -> int:

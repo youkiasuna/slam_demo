@@ -86,8 +86,10 @@ start record.log ros2 bag record --use-sim-time -s mcap --storage-preset-profile
 
 # --- 建圖圈 -----------------------------------------------------------------
 echo "建圖圈開始：$(date +%T)"
+# 迴環修正時，繞完原地轉回出發朝向（實際操作：建圖圈結束時回到出發點、朝出發時的方向）
+FACE=(); [[ "${LOOP:-0}" == 1 ]] && FACE=(--face-start)
 python sim/collect_driver.py --manifest "$RUN/world.json" --laps 1 --style smooth --speed 0.05 0.32 3.0 \
-  --summary "$RUN/mapping_drive.json"
+  --summary "$RUN/mapping_drive.json" "${FACE[@]}"
 python - "$RUN" <<'EOF'
 import json, sys, time
 from pathlib import Path
@@ -119,11 +121,13 @@ if [[ "$RELOC" == 1 && "$LOOP" == 1 ]]; then
 import json, sys, time
 from pathlib import Path
 import rclpy
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
 rclpy.init()
 node = rclpy.create_node("loop_wait")
 got = {}
-node.create_subscription(String, "/reloc/loop_closed", lambda m: got.setdefault("msg", m.data), 10)
+latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
+node.create_subscription(String, "/reloc/loop_closed", lambda m: got.setdefault("msg", m.data), latched)
 end = time.monotonic() + 20
 while "msg" not in got and time.monotonic() < end:
     rclpy.spin_once(node, timeout_sec=0.2)

@@ -156,7 +156,7 @@ def test_fault_injector_jitter_keeps_order():
 
     t = np.arange(0, 2_000_000_000, 5_000_000, dtype=np.int64)   # 200 Hz、2 秒
     out = jittered(t, 5.0, np.random.default_rng(0))
-    assert np.all(np.diff(out) > 0)
+    assert np.diff(out).min() >= 0.1 * 5_000_000 - 1   # 至少名目間隔的 10%
     assert 3.0 < np.std(out - t) / 1e6 < 7.0
 
 

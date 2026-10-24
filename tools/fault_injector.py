@@ -2,8 +2,8 @@
 
 故障種類（可同時使用）：
   --imu-offset-ms   IMU 時間戳整體偏移（相機與 IMU 時鐘不同步）。正值代表 IMU 時間戳比實際晚。
-  --imu-jitter-ms   IMU 時間戳抖動（例如在訓練機收到時才打時間戳）。加上常態分布噪聲後保持遞增，
-                    模擬封包依序到達、但到達時間不規則。
+  --imu-jitter-ms   IMU 時間戳抖動。加上常態分布噪聲後保持遞增，相鄰兩筆至少隔名目間隔的 10%
+                    （實際感測器的時間戳不會兩筆幾乎疊在一起）。
   --drop-frac       隨機丟掉這個比例的影像。
   --image-delay-ms  影像晚到（時間戳不變，播放時晚這麼久才發布），模擬傳輸延遲。
 
@@ -27,13 +27,14 @@ from rosidl_runtime_py.utilities import get_message
 IMU, IMAGE, CLOCK = "/imu/data", "/camera/image_raw", "/clock"
 
 
-def jittered(stamps_ns: np.ndarray, sigma_ms: float, rng: np.random.Generator) -> np.ndarray:
-    """加上常態噪聲後強制嚴格遞增（間隔至少 1 µs），保持原本的先後順序。"""
+def jittered(stamps_ns: np.ndarray, sigma_ms: float, rng: np.random.Generator, min_gap_frac: float = 0.1) -> np.ndarray:
+    """加上常態噪聲後強制遞增，相鄰間隔至少為名目間隔（中位數）的 min_gap_frac，保持原本的先後順序。"""
+    min_gap = min_gap_frac * float(np.median(np.diff(stamps_ns)))
     noisy = stamps_ns + rng.normal(0.0, sigma_ms * 1e6, len(stamps_ns))
     out = np.empty_like(stamps_ns)
     last = -np.inf
     for i, t in enumerate(noisy):
-        last = max(t, last + 1000)
+        last = max(t, last + min_gap)
         out[i] = last
     return out.astype(np.int64)
 
@@ -86,12 +87,16 @@ def main() -> int:
     if args.imu_jitter_ms > 0:
         new_stamps = jittered(new_stamps, args.imu_jitter_ms, rng)
     out = []
+    last_rec = -1
     for k, i in enumerate(imu_idx):
         if new_stamps[k] <= 0:   # 模擬時間從 0 開始：開頭幾筆加上抖動或負偏移後會變負數，ROS 時間不接受
             continue
         set_stamp(imu_msgs[k], int(new_stamps[k]))
-        # 錄影時間跟著時間戳走，播放順序才會和新的時間戳一致
-        out.append((IMU, serialize_message(imu_msgs[k]), int(records[i][2] + new_stamps[k] - imu_stamps[k])))
+        # 錄影時間跟著時間戳走，且強制與時間戳同順序：原本錄影時間與時間戳的差不固定，
+        # 只加位移量會讓播放順序與時間戳順序不同，OpenVINS 收到倒退的 IMU 會發散而結束
+        rec = max(int(records[i][2] + new_stamps[k] - imu_stamps[k]), last_rec + 1)
+        last_rec = rec
+        out.append((IMU, serialize_message(imu_msgs[k]), rec))
     dropped = images = 0
     delay_ns = int(round(args.image_delay_ms * 1e6))
     for topic, data, t in records:
