@@ -145,12 +145,27 @@ def multiview_anchor(views, intr: np.ndarray, x0s, inlier_px: float = 3.0):
     inl = err < inlier_px
     rms = float(np.sqrt(np.mean(err[inl] ** 2))) if inl.any() else math.inf
     jac = best.jac.reshape(-1, 2, 6)[inl].reshape(-1, 6)
+    sigma = (math.inf, math.inf, math.inf)
     try:
         cov = np.linalg.inv(jac.T @ jac) * max(rms, 0.5) ** 2
-        sigma = (math.sqrt(cov[0, 0]), math.sqrt(cov[1, 1]), math.sqrt(cov[5, 5]))   # 旋轉向量的 z 分量 ≈ yaw（傾角小）
+        d = np.diag(cov)[[0, 1, 5]]   # 旋轉向量的 z 分量 ≈ yaw（傾角小）
+        # 內點太少或幾何退化時 JᵀJ 接近奇異，反矩陣的對角線可能是負的或非有限（demo_interior11 的 math domain error
+        # 讓 relocalizer 整個結束，之後 13 次重啟都無法錨定）
+        if np.all(np.isfinite(d)) and np.all(d > 0):
+            sigma = tuple(float(math.sqrt(v)) for v in d)
     except np.linalg.LinAlgError:
-        sigma = (math.inf, math.inf, math.inf)
+        pass
     return anchor_of(best.x), int(inl.sum()), rms, sigma
+
+
+def plausible_anchor(anchor: np.ndarray, max_tilt_deg: float = 8.0, max_z_m: float = 0.5, max_xy_m: float = 50.0) -> bool:
+    """單張 PnP 的 map → odom 錨點是否合理：兩者都以重力為 z 軸，傾角只差重新初始化的誤差（0.5–2°），高度差很小。
+    退化的 PnP 會給出 1e12 m 之類的錨點（demo_interior11），當作多視角的初值會把求解帶壞。"""
+    if not np.all(np.isfinite(anchor)):
+        return False
+    tilt = math.degrees(math.acos(float(np.clip(anchor[2, 2], -1.0, 1.0))))
+    # VIO 重啟後 odom 原點就在車子當下的位置，錨點的平移不會超出場地範圍
+    return tilt <= max_tilt_deg and abs(anchor[2, 3]) <= max_z_m and float(np.hypot(anchor[0, 3], anchor[1, 3])) <= max_xy_m
 
 
 def occupied_near(grid: np.ndarray, origin_xy, resolution: float, xy, radius: float) -> bool:
@@ -333,6 +348,8 @@ class Relocalizer(Node):
         r, _ = cv2.Rodrigues(rvec)
         t_map_cam = np.linalg.inv(se3(r, tvec[:, 0]))
         anchor = t_map_cam @ np.linalg.inv(t_odom_cam)
+        if not plausible_anchor(anchor):
+            return "單張錨點不合理"
         anchor4 = se3(rot_z(yaw_of(anchor[:3, :3])), (anchor[0, 3], anchor[1, 3], 0.0))
         now = stamp.sec + stamp.nanosec * 1e-9
         self.views = [v for v in self.views if now - v[0] <= self.cfg["anchor_window_s"]]
@@ -345,7 +362,13 @@ class Relocalizer(Node):
         if total < self.cfg["mv_min_inliers"] or spread < self.cfg["mv_min_spread_deg"]:
             return "收集視角"
         best = sorted(self.views, key=lambda v: -v[5])[:3]
-        full, n_inl, rms, sigma = multiview_anchor([(v[1], v[2], v[3]) for v in self.views], self.intr, [v[4] for v in best])
+        try:
+            full, n_inl, rms, sigma = multiview_anchor([(v[1], v[2], v[3]) for v in self.views], self.intr,
+                                                       [v[4] for v in best])
+        except Exception as e:   # 求解失敗不能讓節點結束，否則之後再也無法重新錨定
+            self.get_logger().warn(f"多視角求解失敗：{e!r}，丟掉累積的視角")
+            self.views = []
+            return "多視角求解失敗"
         est = se3(rot_z(yaw_of(full[:3, :3])), (full[0, 3], full[1, 3], 0.0))
         t_map_cam_now = full @ t_odom_cam
         blocked = self.map is not None and occupied_near(self.map[0], self.map[1], self.map[2], t_map_cam_now[:2, 3],

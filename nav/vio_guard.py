@@ -23,6 +23,10 @@ live_mapper 與 relocalizer 收到 reset 後丟掉失效前 rollback_s 秒的地
 只在恢復期間使用：連續 ZUPT 時 OpenVINS 會清掉那段的特徵量測，開頭靜止與每次到點停車也全程強制的話，
 起步時幾乎沒有視覺約束，位姿會跳（demo_interior8 起步跳 0.84 m；沒有提示時起步最大單步 0.07–0.16 m）。
 
+正常導航中也會用，但只在 VIO 已經開始發散時（更新紀錄 019）：車子確定靜止、VIO 卻估出 > still_drift_mps 的速度，
+就啟用提示直到下一次送出非 0 指令（`StillDriftLatch`）。車子動過之後才用（開頭靜止時不用）。demo_interior10 車子被 collision monitor 擋住停下後，
+VIO 估計的速度在 6 秒內從 0.07 線性增加到 0.24 m/s（真值 0），被判定失效；VIO 沒在漂時不介入，不影響起步。
+
 注意：OpenVINS 原版在「靜止中初始化、之後一直 ZUPT」時不會發布位姿（initialized() 要等第一次 MSCKF 更新），
 恢復時車子是停著的，需要 patches/open_vins_zupt_output.patch。
 """
@@ -110,6 +114,22 @@ class StationaryTracker:
         return self.zero_since is None or t - self.zero_since >= self.settle_s
 
 
+class StillDriftLatch:
+    """正常導航中：車子確定靜止、VIO 卻估出速度 > speed 時鎖定為 True，直到車子再動。
+    鎖定後 ZUPT 會把 VIO 速度拉回 0，所以不能每次都重新比較速度。"""
+
+    def __init__(self, speed: float = 0.03):
+        self.speed = speed
+        self.on = False
+
+    def update(self, stationary: bool, vio_speed: float) -> bool:
+        if not stationary:
+            self.on = False
+        elif vio_speed > self.speed:
+            self.on = True
+        return self.on
+
+
 def kill_matching(match: str, sig: int = signal.SIGTERM) -> list[int]:
     """結束命令列含 run_subscribe_msckf 與 match 的程序。
     不用 pkill -f：本節點的參數也含同一個設定檔路徑，會把自己一起殺掉。"""
@@ -150,6 +170,7 @@ class VioGuard(Node):
         self.declare_parameter("openvins_match", "")   # pkill -f 用的字串（例如這次的 estimator_config 路徑）
         self.declare_parameter("startup_grace_s", 20.0)
         self.declare_parameter("stationary_settle_s", 0.5)   # 指令歸零後多久才算確定靜止（車子減速時間）
+        self.declare_parameter("still_drift_mps", 0.03)       # 正常導航中靜止時 VIO 速度超過這個值就啟用靜止提示
         self.declare_parameter("recover_timeout_s", 120.0)   # 恢復期間這麼久沒重新錨定，就再重啟一次 OpenVINS（要夠掃描一圈）
         self.declare_parameter("scan_after_s", 8.0)
         self.declare_parameter("scan_turn_s", 1.3)
@@ -176,6 +197,9 @@ class VioGuard(Node):
         self.faults = 0
         self.pub = self.create_publisher(Twist, "/cmd_vel", 10)
         self.stationary = StationaryTracker(g("stationary_settle_s"))
+        self.drift_latch = StillDriftLatch(g("still_drift_mps"))
+        self.vio_speed = 0.0
+        self.drift_hints = 0
         self.hint_pub = self.create_publisher(Bool, "/ov_msckf/stationary_hint", 10)
         # 牆鐘計時：模擬比即時慢時，模擬時間的計時器會讓提示間隔超過 OpenVINS 的 0.3 s 有效期
         self.create_timer(0.05, self.publish_hint, clock=Clock(clock_type=ClockType.STEADY_TIME))
@@ -202,6 +226,7 @@ class VioGuard(Node):
         if self.state == "recovering" and self.vio_back is None and t - self.recover_started > 2.0:
             self.vio_back = t
         v = msg.twist.twist.linear
+        self.vio_speed = (v.x ** 2 + v.y ** 2) ** 0.5
         if self.state == "ok":
             self.detector.add_vio(t, (v.x ** 2 + v.y ** 2) ** 0.5)
 
@@ -213,8 +238,15 @@ class VioGuard(Node):
 
     def publish_hint(self) -> None:
         if self.now() > 0:
-            hint = self.state == "recovering" and self.stationary.stationary(self.now())
-            self.hint_pub.publish(Bool(data=hint))
+            still = self.stationary.stationary(self.now())
+            was = self.drift_latch.on
+            # 車子動過之後才用：開頭靜止時 VIO 剛初始化，強制 ZUPT 會讓起步時沒有視覺約束（demo_interior8、11）
+            drift = (self.state == "ok" and self.stationary.zero_since is not None
+                     and self.drift_latch.update(still, self.vio_speed))
+            if drift and not was:
+                self.drift_hints += 1
+                self.get_logger().warn(f"車子靜止但 VIO 估計速度 {self.vio_speed:.2f} m/s，啟用靜止提示（第 {self.drift_hints} 次）")
+            self.hint_pub.publish(Bool(data=still and (self.state == "recovering" or drift)))
 
     def on_cmd(self, msg: Twist) -> None:
         if self.state != "ok":
@@ -267,6 +299,7 @@ class VioGuard(Node):
         self.state = "recovering"
         self.recover_started = self.now()
         self.vio_back = None
+        self.drift_latch.on = False
         self.state_pub.publish(String(data=self.state))   # 立刻通知，不等下一個 tick
         self.send(Twist())
         self.get_logger().error(f"{reason}，判定 VIO 失效（第 {self.faults} 次）：停車並重啟 OpenVINS")
@@ -301,7 +334,7 @@ def main() -> int:
     except KeyboardInterrupt:
         pass
     finally:
-        node.get_logger().info(f"失效次數 {node.faults}")
+        node.get_logger().info(f"失效次數 {node.faults}，正常導航中啟用靜止提示 {node.drift_hints} 次")
         node.destroy_node()
         rclpy.try_shutdown()
     return 0

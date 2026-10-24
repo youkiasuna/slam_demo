@@ -98,7 +98,7 @@ def main() -> int:
     results = []
     for x, y in goals:
         node.get_logger().info(f"前往 ({x:.2f}, {y:.2f})")
-        recoveries = 0
+        recoveries = quick = 0
         for attempt in range(8):
             node.wait_until_healthy()
             node.recovered_during_goal = False
@@ -115,6 +115,12 @@ def main() -> int:
             if r["status"] != "succeeded" and node.recovered_during_goal and recoveries < 2:
                 recoveries += 1
                 node.get_logger().warn("目標在 VIO 恢復期間失敗，等恢復後重送")
+                continue
+            # 幾秒內就失敗通常是 Nav2 還沒準備好（demo_interior10 第一個目標：2.2 s「Costmap timed out waiting for update」）
+            if r["status"] == "aborted" and r["end_s"] - r["start_s"] < 5.0 and quick < 2:
+                quick += 1
+                node.get_logger().warn("目標很快就失敗，3 秒後重送")
+                time.sleep(3.0)
                 continue
             break
         r["vio_recoveries"] = recoveries

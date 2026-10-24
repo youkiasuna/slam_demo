@@ -49,7 +49,7 @@ controller_server:
       max_lookahead_dist: 0.9
       lookahead_time: 1.5
       use_velocity_scaled_lookahead_dist: true
-      min_approach_linear_velocity: 0.05
+      min_approach_linear_velocity: 0.08
       approach_velocity_scaling_dist: 0.6
       use_collision_detection: true
       max_allowed_time_to_collision_up_to_carrot: 1.0
@@ -227,7 +227,7 @@ collision_monitor:
       points: "[[0.80, 0.30], [0.80, -0.30], [0.10, -0.30], [0.10, 0.30]]"
       action_type: slowdown
       min_points: 4
-      slowdown_ratio: 0.3
+      slowdown_ratio: 0.6   # 0.3 時內部窄道車速常只剩 0.03 m/s，VIO 尺度不可觀（更新紀錄 019）
       visualize: true
       polygon_pub_topic: polygon_slowdown
       enabled: true

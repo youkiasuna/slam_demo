@@ -96,6 +96,16 @@ def test_excitation_keeps_curvature():
     assert (w * k) / (v * k) == pytest.approx(w / v)   # 曲率不變
 
 
+def test_excitation_floor_keeps_curvature():
+    from nav.excitation import apply_floor
+    v, w = apply_floor(0.04, -0.02, 0.08)
+    assert v == pytest.approx(0.08) and w / v == pytest.approx(-0.5)
+    v, w = apply_floor(-0.04, 0.02, 0.08)   # 倒退也一樣
+    assert v == pytest.approx(-0.08) and w == pytest.approx(0.04)
+    assert apply_floor(0.15, 0.1, 0.08) == (0.15, 0.1)
+    assert apply_floor(0.0, 0.5, 0.08) == (0.0, 0.5)   # 原地旋轉不動
+
+
 def test_consistent_corrections():
     from nav.relocalizer import consistent
     assert consistent((np.array([0.3, 0.1]), 0.02), (np.array([0.35, 0.05]), 0.03), 0.15, 3.0)
@@ -227,6 +237,18 @@ def test_rollback_keyframes_drops_recent_and_rewinds_distance():
     assert rollback_keyframes(kfs, cutoff=5.0) == ([], 0.0)
 
 
+def test_still_drift_latch():
+    from nav.vio_guard import StillDriftLatch
+
+    d = StillDriftLatch(0.03)
+    assert not d.update(True, 0.01)      # 靜止、VIO 沒在漂：不介入
+    assert not d.update(False, 0.2)      # 在動：不介入
+    assert d.update(True, 0.07)          # 靜止但 VIO 估出速度
+    assert d.update(True, 0.0)           # ZUPT 把速度拉回 0 後仍保持
+    assert not d.update(False, 0.0)      # 車子再動就解除
+    assert not d.update(True, 0.0)
+
+
 def test_stationary_tracker():
     from nav.vio_guard import StationaryTracker
 
@@ -285,6 +307,30 @@ def test_multiview_anchor_recovers_pose_from_rotating_views():
         narrow.append((t_odom_cam, far[vis], uv[vis] + rng.normal(0, 0.5, (int(vis.sum()), 2))))
     _, _, _, sigma_narrow = multiview_anchor(narrow, intr, [true])
     assert max(sigma_narrow[:2]) > 5 * max(sigma[:2])
+
+
+
+def test_multiview_anchor_degenerate_does_not_raise():
+    """全是錯誤匹配、初值荒謬（demo_interior11：單張錨點 1e12 m）：不能拋例外，標準差要是無限大或很大。"""
+    from nav.relocalizer import multiview_anchor, plausible_anchor
+
+    rng = np.random.default_rng(1)
+    intr = np.array([[468.0, 0, 320.0], [0, 468.0, 240.0], [0, 0, 1]])
+    views = [(se3(rot_z(h), (0.0, 0.0, 0.0)), rng.uniform(-3, 3, (8, 3)), rng.uniform(0, 640, (8, 2))) for h in (0.0, 0.8)]
+    crazy = se3(rot_z(0.6), (-1.6e12, 6e11, 0.0))
+    _, n_inl, _, sigma = multiview_anchor(views, intr, [crazy])
+    assert n_inl < 8 or max(sigma) > 1.0
+    assert not plausible_anchor(crazy)
+
+    import cv2
+    tilt, _ = cv2.Rodrigues(np.radians([1.5, -1.0, 0.0]))
+    assert plausible_anchor(se3(rot_z(2.0) @ tilt, (0.5, -2.0, 0.1)))           # 重新初始化的正常傾角差
+    tilt, _ = cv2.Rodrigues(np.radians([25.0, 0.0, 0.0]))
+    assert not plausible_anchor(se3(tilt, (0.5, -2.0, 0.0)))                    # 傾 25°：退化的 PnP
+    assert not plausible_anchor(se3(rot_z(0.3), (0.5, -2.0, 3.0)))               # 高度差 3 m
+    bad = np.eye(4); bad[0, 3] = np.nan
+    assert not plausible_anchor(bad)
+
 
 def test_scan_command_timeline():
     from nav.vio_guard import scan_command
