@@ -5,6 +5,9 @@
 偵測：比較 VIO 估計的車速（/slam/odom）與實際下達的速度指令。單目 VIO 發散時常見「車子停了，VIO 還以為在動」
 （更新紀錄 013：指令 0、VIO 估計 0.35–0.38 m/s）。視窗內兩者平均差持續超過門檻，或 VIO 輸出中斷，就判定失效。
 
+從建圖圈開始就監測（更新紀錄 017）：建圖圈的資料收集駕駛也經過這裡，失效時一樣停車；
+live_mapper 與 relocalizer 收到 reset 後丟掉失效前 rollback_s 秒的地圖資料與關鍵幀。
+
 恢復：
   1. 指令歸零，發布 /vio_guard/reset
   2. 結束目前的 OpenVINS（閉環腳本用迴圈包住它，會自動重啟；車子靜止時由 ZUPT 初始化）
@@ -68,7 +71,7 @@ class SpeedMismatchDetector:
         return mean_vio - mean_cmd > self.margin
 
 
-def kill_matching(match: str) -> list[int]:
+def kill_matching(match: str, sig: int = signal.SIGTERM) -> list[int]:
     """結束命令列含 run_subscribe_msckf 與 match 的程序。
     不用 pkill -f：本節點的參數也含同一個設定檔路徑，會把自己一起殺掉。"""
     killed = []
@@ -81,11 +84,22 @@ def kill_matching(match: str) -> list[int]:
             continue
         if "run_subscribe_msckf" in cmd and match in cmd and "vio_guard" not in cmd:
             try:
-                os.kill(int(d.name), signal.SIGTERM)
+                os.kill(int(d.name), sig)
                 killed.append(int(d.name))
             except OSError:
                 pass
     return killed
+
+
+def still_alive(pids: list[int]) -> list[int]:
+    alive = []
+    for pid in pids:
+        try:
+            os.kill(pid, 0)
+            alive.append(pid)
+        except OSError:
+            pass
+    return alive
 
 
 class VioGuard(Node):
@@ -99,12 +113,15 @@ class VioGuard(Node):
         self.declare_parameter("recover_timeout_s", 60.0)   # 恢復期間這麼久沒重新錨定，就再重啟一次 OpenVINS
         # 測試用：導航開始後幾秒強制觸發一次失效。允許整數或浮點數（命令列傳 40 會被當成整數）
         self.declare_parameter("test_fault_after_nav_s", -1.0, ParameterDescriptor(dynamic_typing=True))
+        # 測試用：節點啟動（建圖圈開始）後幾秒強制觸發一次失效，測建圖圈中的恢復
+        self.declare_parameter("test_fault_after_start_s", -1.0, ParameterDescriptor(dynamic_typing=True))
         g = lambda n: self.get_parameter(n).value
         self.detector = SpeedMismatchDetector(g("window_s"), g("margin_mps"))
         self.stale_s, self.match, self.grace = g("stale_s"), g("openvins_match"), g("startup_grace_s")
         self.recover_timeout = g("recover_timeout_s")
         self.recover_started = None
         self.test_fault_after = float(g("test_fault_after_nav_s"))
+        self.test_fault_start = float(g("test_fault_after_start_s"))
         self.nav_started = None
         self.state = "ok"
         self.last_vio = None
@@ -167,6 +184,10 @@ class VioGuard(Node):
             self.test_fault_after = -1.0
             self.trigger("測試用強制失效")
             return
+        if self.test_fault_start >= 0 and t - self.started >= self.test_fault_start:
+            self.test_fault_start = -1.0
+            self.trigger("測試用強制失效（建圖圈）")
+            return
         stale = self.last_vio is not None and t - self.last_vio > self.stale_s
         if stale or self.detector.faulty():
             self.trigger("VIO 輸出中斷" if stale else "VIO 速度與指令不符")
@@ -180,7 +201,23 @@ class VioGuard(Node):
         self.get_logger().error(f"{reason}，判定 VIO 失效（第 {self.faults} 次）：停車並重啟 OpenVINS")
         self.reset_pub.publish(Empty())
         if self.match:
-            self.get_logger().info(f"已結束 OpenVINS 程序：{kill_matching(self.match)}")
+            pids = kill_matching(self.match)
+            self.get_logger().info(f"已結束 OpenVINS 程序：{pids}")
+            # OpenVINS 收到 SIGTERM 後偶爾卡在結束流程（glibc tpp.c 錯誤）沒有退出，閉環腳本的迴圈已經啟動新的一份；
+            # 舊的若還在發布位姿，兩份互相干擾，重新定位一直失敗（gt_m1b 第 3 次連續失效 13 次，更新紀錄 017）
+            timer = None
+
+            def force_kill() -> None:
+                timer.cancel()
+                alive = still_alive(pids)
+                for pid in alive:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                if alive:
+                    self.get_logger().warn(f"OpenVINS 程序 {alive} 收到 SIGTERM 3 秒後仍未結束，已強制結束")
+            timer = self.create_timer(3.0, force_kill)
         self.detector.reset()
         self.last_vio = None
 

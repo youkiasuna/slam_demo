@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 階段 4 閉環測試：Gazebo → OpenVINS（即時）→ TF 橋接 → 即時建圖 → 建圖圈 → Nav2 導航到多個目標 → 評估。
 # 在 pixi 環境內執行：pixi run nav-sim
-# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）RUN_NAME FORCE_GPU
+# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）TEST_MAP_FAULT_S（同上，建圖圈開始後幾秒）RUN_NAME FORCE_GPU
 #
 # 真值的用途只有兩個：建圖圈用它開車（代替實際上人工遙控繞場）、事後評估。
 # SLAM、建圖、Nav2 都只看相機與 IMU。
@@ -84,12 +84,22 @@ start pose_logger.log python tools/pose_logger.py --topic /slam/odom --type odom
 start record.log ros2 bag record --use-sim-time -s mcap --storage-preset-profile zstd_fast -o "$RUN/bag" \
   /clock /sim/truth_odom /slam/odom /cmd_vel /cmd_vel_nav /collision_monitor_state /map /tf_static /reloc/correction /reloc/anchor /vio_guard/state /camera/depth_est/status
 
+GUARD="${GUARD:-1}"   # 1：VIO 健康監測與失效恢復（建圖圈：駕駛 → vio_guard；導航：collision monitor → vio_guard → /cmd_vel）
+DRIVE_CMD=/cmd_vel
+if [[ "$GUARD" == 1 ]]; then
+  # 建圖圈就開始監測：建圖圈中失效時停車、重啟 OpenVINS、回滾地圖與關鍵幀、對已建的關鍵幀重新錨定（更新紀錄 017）
+  start vio_guard.log python nav/vio_guard.py --ros-args -p use_sim_time:=true \
+    -p openvins_match:="config_path:=$RUN/openvins/estimator_config.yaml" \
+    -p test_fault_after_nav_s:="${TEST_FAULT_S:--1.0}" -p test_fault_after_start_s:="${TEST_MAP_FAULT_S:--1.0}"
+  DRIVE_CMD=/cmd_vel_safe
+fi
+
 # --- 建圖圈 -----------------------------------------------------------------
 echo "建圖圈開始：$(date +%T)"
 # 迴環修正時，繞完原地轉回出發朝向（實際操作：建圖圈結束時回到出發點、朝出發時的方向）
 FACE=(); [[ "${LOOP:-0}" == 1 ]] && FACE=(--face-start)
 python sim/collect_driver.py --manifest "$RUN/world.json" --laps 1 --style smooth --speed 0.05 0.32 3.0 \
-  --summary "$RUN/mapping_drive.json" "${FACE[@]}"
+  --summary "$RUN/mapping_drive.json" --cmd-topic "$DRIVE_CMD" "${FACE[@]}"
 python - "$RUN" <<'EOF'
 import json, sys, time
 from pathlib import Path
@@ -143,12 +153,8 @@ fi
 
 # --- Nav2 導航 --------------------------------------------------------------
 sed "s|__BT_XML__|$ROOT/nav/config/navigate_to_pose.xml|" "$ROOT/nav/config/nav2_params.yaml" > "$RUN/nav2_params.yaml"
-GUARD="${GUARD:-1}"   # 1：VIO 健康監測與失效恢復（collision monitor → vio_guard → /cmd_vel）
 if [[ "$GUARD" == 1 ]]; then
   sed -i "s|    cmd_vel_out_topic: cmd_vel$|    cmd_vel_out_topic: cmd_vel_safe|" "$RUN/nav2_params.yaml"
-  start vio_guard.log python nav/vio_guard.py --ros-args -p use_sim_time:=true \
-    -p openvins_match:="config_path:=$RUN/openvins/estimator_config.yaml" \
-    -p test_fault_after_nav_s:="${TEST_FAULT_S:--1.0}"
 fi
 EXCITE="${EXCITE:-0}"   # 1：導航時注入速度激勵（控制器 → excitation → collision monitor）
 if [[ "$EXCITE" == 1 ]]; then

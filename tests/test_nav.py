@@ -150,6 +150,31 @@ def test_kill_matching_spares_unrelated_processes():
             p.wait()
 
 
+
+def test_kill_matching_escalates_for_process_ignoring_sigterm():
+    """卡在結束流程（忽略 SIGTERM）的 OpenVINS：still_alive 找得到，SIGKILL 才結束。"""
+    import signal
+    import subprocess
+    import time
+
+    from nav.vio_guard import kill_matching, still_alive
+
+    cfg = "/tmp/slam_demo_test_kill2/estimator_config.yaml"
+    stubborn = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"
+    target = subprocess.Popen(["bash", "-c", f"exec -a run_subscribe_msckf {sys.executable} -c '{stubborn}' config_path:={cfg}"])
+    try:
+        time.sleep(0.3)
+        pids = kill_matching(f"config_path:={cfg}")
+        assert pids == [target.pid]
+        time.sleep(0.3)
+        assert still_alive(pids) == [target.pid]
+        kill_matching(f"config_path:={cfg}", signal.SIGKILL)
+        assert target.wait(timeout=5) == -signal.SIGKILL
+    finally:
+        target.kill()
+        target.wait()
+
+
 def test_correction_budget_fresh_window():
     from nav.relocalizer import correction_budget
 
@@ -189,3 +214,14 @@ def test_partial_loop_correction():
     assert yaw_of(full[:3, :3]) == pytest.approx(yaw)
     half = partial_loop_correction(c, s, yaw, 0.5)
     np.testing.assert_allclose(half @ np.array([1.0, -2.0, 0.0, 1.0]), [1.15, -2.2, 0.0, 1.0], atol=1e-12)
+
+
+def test_rollback_keyframes_drops_recent_and_rewinds_distance():
+    from nav.relocalizer import Keyframe, rollback_keyframes
+
+    kfs = [Keyframe(np.eye(4), np.zeros((0, 2)), np.zeros((0, 32), np.uint8), np.zeros((0, 3)), traveled=0.3 * i, stamp=10.0 + i)
+           for i in range(10)]
+    kept, traveled = rollback_keyframes(kfs, cutoff=15.0)
+    assert [kf.stamp for kf in kept] == [10.0, 11.0, 12.0, 13.0, 14.0]
+    assert traveled == pytest.approx(1.2)
+    assert rollback_keyframes(kfs, cutoff=5.0) == ([], 0.0)

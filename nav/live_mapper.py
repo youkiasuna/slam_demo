@@ -13,6 +13,10 @@ numpy 整合每個小運算都要重新搶 GIL，閉環中一張從約 40 ms 變
 迴環修正：建圖圈期間每張整合過的深度另存一份降取樣（每 4 像素取 1，float16）與位姿；收到 /reloc/loop_closed
 後依走過的距離比例修正位姿，從頭重建地圖（與 relocalizer 修正關鍵幀用同一個公式）。
 
+VIO 失效回滾：VIO 發散到 vio_guard 判定失效之間有幾秒，這段整合進地圖的深度位姿是錯的。收到 /vio_guard/reset 時
+把地圖還原到 rollback_s 秒之前：每 snapshot_period_s 秒存一份地圖快照，回滾時取截止時間前最後一份，
+再重播快照之後、截止時間之前的紀錄（更新紀錄 017）。
+
 深度來源由參數決定：模擬時可用 Gazebo 真值深度（上限基準），部署時改成單目深度模型的輸出。
 相機位姿從 TF 查，所以位姿來源就是 slam_tf_bridge 發布的 SLAM 位姿。
 """
@@ -28,7 +32,7 @@ from pathlib import Path
 import numpy as np
 import rclpy
 from nav_msgs.msg import OccupancyGrid
-from std_msgs.msg import Bool, String
+from std_msgs.msg import Bool, Empty, String
 from rclpy.duration import Duration
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.node import Node
@@ -57,6 +61,63 @@ def record_intrinsics(intrinsics: tuple[float, float, float, float]) -> tuple[fl
     return fx / RECORD_STRIDE, fy / RECORD_STRIDE, cx / RECORD_STRIDE, cy / RECORD_STRIDE
 
 
+def replay_records(mapper: OccupancyMapper, records, intrinsics, robot_radius: float, correction=None) -> None:
+    """把降取樣深度紀錄 (深度, T_map_cam, base xy, 走過距離, 時間戳) 整合進 mapper。
+    correction(dist) 回傳要左乘到位姿上的修正（迴環用）；None 表示不修正。"""
+    params = mapper.params
+    mapper.params = dataclasses.replace(params, pixel_stride=max(1, params.pixel_stride // RECORD_STRIDE))
+    intr = record_intrinsics(intrinsics)
+    try:
+        for depth, t_map_cam, xy, dist, _stamp in records:
+            c = np.eye(4) if correction is None else correction(dist)
+            mapper.integrate(depth.astype(np.float32), intr, c @ t_map_cam)
+            q = c @ np.array([xy[0], xy[1], 0.0, 1.0])
+            mapper.mark_free_disk((q[0], q[1]), robot_radius)
+    finally:
+        mapper.params = params
+
+
+@dataclasses.dataclass
+class Snapshot:
+    stamp: float        # 已整合的最後一張深度的時間戳
+    logodds: np.ndarray
+    frames: int
+    n_record: int       # 當時紀錄的張數
+
+
+class MapHistory:
+    """定期的地圖快照，讓地圖能還原到某個時間點之前（VIO 失效回滾）。"""
+
+    def __init__(self, period_s: float = 10.0):
+        self.period_s = period_s
+        self.snapshots: list[Snapshot] = []
+
+    def maybe_snapshot(self, mapper: OccupancyMapper, stamp: float, n_record: int) -> None:
+        if not self.snapshots or stamp - self.snapshots[-1].stamp >= self.period_s:
+            self.snapshots.append(Snapshot(stamp, mapper.logodds.copy(), mapper.frames, n_record))
+
+    def clear(self) -> None:
+        self.snapshots = []
+
+    def rollback(self, mapper: OccupancyMapper, records: list, cutoff: float, intrinsics, robot_radius: float) -> list:
+        """地圖還原成只含時間戳 < cutoff 的深度；回傳保留的紀錄。
+        紀錄停止後（已滿或迴環之後）整合的深度沒有紀錄可重播，只能還原到快照。"""
+        while self.snapshots and self.snapshots[-1].stamp >= cutoff:
+            self.snapshots.pop()
+        if self.snapshots:
+            snap = self.snapshots[-1]
+            mapper.logodds[:] = snap.logodds
+            mapper.frames = snap.frames
+            start = snap.n_record
+        else:
+            mapper.logodds[:] = 0.0
+            mapper.frames = 0
+            start = 0
+        replay = [r for r in records[start:] if r[4] < cutoff]
+        replay_records(mapper, replay, intrinsics, robot_radius)
+        return records[:start] + replay
+
+
 def transform_to_matrix(tf) -> np.ndarray:
     t, q = tf.transform.translation, tf.transform.rotation
     return se3(quat_to_matrix(q), (t.x, t.y, t.z))
@@ -81,6 +142,8 @@ class LiveMapper(Node):
         self.declare_parameter("cloud_stride", 8)
         self.declare_parameter("cloud_max_range", 3.0)
         self.declare_parameter("record_max_frames", 3000)   # 約 10 分鐘（5 Hz），每張約 38 KB
+        self.declare_parameter("rollback_s", 5.0)           # VIO 失效時丟掉這麼多秒內整合的深度
+        self.declare_parameter("snapshot_period_s", 10.0)
         g = lambda name: self.get_parameter(name).value
         self.spec = GridSpec(g("resolution"), tuple(g("origin_xy")), tuple(int(v) for v in g("size_xy")))
         self.mapper = OccupancyMapper(self.spec, MapperParams(pixel_stride=g("pixel_stride"), max_range=g("max_range")))
@@ -105,11 +168,14 @@ class LiveMapper(Node):
         self.skipped = 0
         self.stats = {"depth_in": 0, "integrated": 0, "tf_skipped": 0, "replaced": 0, "integrate_s": 0.0, "tf_wait_s": 0.0}
         self.create_timer(20.0, self.report, callback_group=map_group)
-        # 迴環修正用的紀錄：(降取樣深度, T_map_cam, base 的 xy, 走過的距離)
-        self.record: list[tuple[np.ndarray, np.ndarray, np.ndarray, float]] = []
+        # 迴環修正與失效回滾用的紀錄：(降取樣深度, T_map_cam, base 的 xy, 走過的距離, 時間戳)
+        self.record: list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float]] = []
         self.recording = True
         self.record_max = g("record_max_frames")
+        self.rollback_s = g("rollback_s")
+        self.history = MapHistory(g("snapshot_period_s"))
         self.create_subscription(String, "/reloc/loop_closed", self.on_loop_closed, latched, callback_group=map_group)
+        self.create_subscription(Empty, "/vio_guard/reset", self.on_vio_reset, 10, callback_group=map_group)
 
     def on_info(self, msg: CameraInfo) -> None:
         if self.intrinsics is None:
@@ -164,10 +230,25 @@ class LiveMapper(Node):
         self.stats["integrate_s"] += time.monotonic() - t1
         base = transform_to_matrix(t_base)
         self.mapper.mark_free_disk((base[0, 3], base[1, 3]), self.robot_radius)
+        stamp_s = stamp.nanoseconds * 1e-9
         if self.recording and len(self.record) < self.record_max:
             xy = base[:2, 3].copy()
             dist = self.record[-1][3] + float(np.linalg.norm(xy - self.record[-1][2])) if self.record else 0.0
-            self.record.append((record_depth(depth), t_map_cam, xy, dist))
+            self.record.append((record_depth(depth), t_map_cam, xy, dist, stamp_s))
+        self.history.maybe_snapshot(self.mapper, stamp_s, len(self.record))
+
+    def on_vio_reset(self, _msg: Empty) -> None:
+        """VIO 失效：地圖回滾到 rollback_s 秒之前（失效前幾秒的位姿已經在發散）。"""
+        self.latest_depth = None
+        if self.intrinsics is None or self.mapper.frames == 0:
+            return
+        cutoff = self.get_clock().now().nanoseconds * 1e-9 - self.rollback_s
+        t0 = time.monotonic()
+        before = self.mapper.frames
+        self.record = self.history.rollback(self.mapper, self.record, cutoff, self.intrinsics, self.robot_radius)
+        self.get_logger().warn(f"VIO 失效：地圖回滾到 {self.rollback_s:.0f} 秒前（整合張數 {before} → {self.mapper.frames}，"
+                               f"{time.monotonic() - t0:.1f} s）")
+        self.publish_map()
 
     def report(self) -> None:
         st = self.stats
@@ -185,15 +266,11 @@ class LiveMapper(Node):
         t0 = time.monotonic()
         self.recording = False
         total = max(self.record[-1][3], 1e-6)
-        intr = record_intrinsics(self.intrinsics)
-        params = dataclasses.replace(self.mapper.params, pixel_stride=max(1, self.mapper.params.pixel_stride // RECORD_STRIDE))
-        rebuilt = OccupancyMapper(self.spec, params)
-        for depth, t_map_cam, xy, dist in self.record:
-            c = partial_loop_correction(d["center"], d["shift_xy"], d["yaw"], min(dist / total, 1.0))
-            rebuilt.integrate(depth.astype(np.float32), intr, c @ t_map_cam)
-            p = c @ np.array([xy[0], xy[1], 0.0, 1.0])
-            rebuilt.mark_free_disk((p[0], p[1]), self.robot_radius)
+        rebuilt = OccupancyMapper(self.spec, self.mapper.params)
+        replay_records(rebuilt, self.record, self.intrinsics, self.robot_radius,
+                       lambda dist: partial_loop_correction(d["center"], d["shift_xy"], d["yaw"], min(dist / total, 1.0)))
         self.mapper.logodds, self.mapper.frames = rebuilt.logodds, rebuilt.frames
+        self.history.clear()   # 修正前的快照不能再用來回滾
         self.get_logger().info(f"迴環修正：用 {len(self.record)} 張深度重建地圖（{time.monotonic() - t0:.1f} s）")
         self.record = []
         self.publish_map()

@@ -6,6 +6,9 @@
 兩種行駛方式：
   stop_turn  每個轉角停車、原地轉（壓力測試：純旋轉對單目 SLAM 是退化情況）
   smooth     轉角走圓弧、不停車（導航時可讓控制器避免原地轉）
+
+閉環的建圖圈（--cmd-topic /cmd_vel_safe）：指令經過 vio_guard；/vio_guard/state 不是 ok 時原地停住、
+計時暫停，等 VIO 重新錨定後接著走（相當於操作者看到警告就停車等待，更新紀錄 017）。
 """
 
 from __future__ import annotations
@@ -21,6 +24,8 @@ from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.parameter import Parameter
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from std_msgs.msg import String
 
 MAX_LINEAR = 0.30
 MIN_LINEAR = 0.10
@@ -121,7 +126,7 @@ def path_lookahead(path, index: int, position, lookahead: float, window: int = 4
 class CollectDriver(Node):
     def __init__(self, route_world, start_xy_yaw, laps: int, timeout_s: float, summary_path: Path | None,
                  style: str = "stop_turn", speed: tuple[float, float, float] = (MIN_LINEAR, MAX_LINEAR, SPEED_PERIOD_S),
-                 face_start: bool = False):
+                 face_start: bool = False, cmd_topic: str = "/cmd_vel"):
         super().__init__("collect_driver", parameter_overrides=[Parameter("use_sim_time", value=True)])
         corners = route_world[1:] * laps
         self.start_xy_yaw = start_xy_yaw
@@ -144,8 +149,13 @@ class CollectDriver(Node):
         self.last_xy = None
         self.done = False
         self.result = "running"
-        self.cmd = self.create_publisher(Twist, "/cmd_vel", 10)
+        self.cmd = self.create_publisher(Twist, cmd_topic, 10)
         self.create_subscription(Odometry, "/sim/truth_odom", self.on_truth, 20)
+        self.guard_state = "ok"
+        self.held_s = 0.0
+        self.last_tick = None
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
+        self.create_subscription(String, "/vio_guard/state", lambda m: setattr(self, "guard_state", m.data), latched)
         self.create_timer(0.05, self.tick)
 
     def now_s(self) -> float:
@@ -201,6 +211,15 @@ class CollectDriver(Node):
         if self.started is None:
             self.started = now
             self.state_since = now
+        dt = 0.0 if self.last_tick is None else now - self.last_tick
+        self.last_tick = now
+        if self.guard_state != "ok":
+            # VIO 失效恢復中：停車，所有計時往後延（逾時、狀態持續時間、速度曲線）
+            self.publish()
+            self.started += dt
+            self.state_since += dt
+            self.held_s += dt
+            return
         if now - self.started > self.timeout_s:
             self.get_logger().error("逾時")
             self.finish("timeout")
@@ -274,7 +293,8 @@ class CollectDriver(Node):
         return {"result": self.result, "segments_done": max(0, self.segment),
                 "segments_total": len(self.route_world) - 1,
                 "distance_m": round(self.distance, 3),
-                "sim_duration_s": round(self.now_s() - self.started, 3) if self.started else 0.0}
+                "sim_duration_s": round(self.now_s() - self.started, 3) if self.started else 0.0,
+                "held_for_vio_s": round(self.held_s, 1)}
 
 
 def main() -> int:
@@ -285,6 +305,7 @@ def main() -> int:
     parser.add_argument("--summary", type=Path, default=None)
     parser.add_argument("--style", choices=("stop_turn", "smooth"), default="stop_turn")
     parser.add_argument("--face-start", action="store_true", help="繞完後原地轉回出發時的朝向")
+    parser.add_argument("--cmd-topic", default="/cmd_vel", help="閉環時設 /cmd_vel_safe，讓指令經過 vio_guard")
     parser.add_argument("--speed", type=float, nargs=3, default=(MIN_LINEAR, MAX_LINEAR, SPEED_PERIOD_S),
                         metavar=("LOW", "HIGH", "PERIOD"), help="速度曲線：最低、最高（m/s）與週期（s）")
     args = parser.parse_args()
@@ -294,7 +315,7 @@ def main() -> int:
     rclpy.init()
     node = CollectDriver(manifest["loop_route_world"], manifest["start_xy_yaw"], args.laps,
                          args.timeout, args.summary, style=args.style,
-                         speed=tuple(args.speed), face_start=args.face_start)
+                         speed=tuple(args.speed), face_start=args.face_start, cmd_topic=args.cmd_topic)
     try:
         while rclpy.ok() and not node.done:
             rclpy.spin_once(node, timeout_sec=0.1)

@@ -173,3 +173,45 @@ def test_loop_rebuild_from_downsampled_depth_matches_full():
     a, b = full.grid() == OCCUPIED, small.grid() == OCCUPIED
     assert a.sum() > 20
     assert (a & b).sum() / (a | b).sum() > 0.95
+
+
+def _live_frames(n, bad_from=None):
+    """模擬即時建圖：第 i 張在 x = 0.1 i、時間戳 i 秒；bad_from 之後位姿是錯的（VIO 發散）。"""
+    from nav.live_mapper import record_depth
+
+    frames_ = []
+    for i in range(n):
+        t_true = camera_pose(x=0.1 * i, yaw=np.radians(10 * np.sin(i)))
+        depth = render_wall(t_true, wall_x=2.025)
+        t_est = camera_pose(x=0.1 * i, y=0.8 * (i - bad_from + 1), yaw=0.5) if bad_from is not None and i >= bad_from else t_true
+        frames_.append((depth, t_est, float(i)))
+    records = [(record_depth(d), t, t[:2, 3].copy(), 0.0, s) for d, t, s in frames_]
+    return frames_, records
+
+
+def test_map_rollback_restores_state_before_cutoff():
+    """回滾 = 快照 + 重播紀錄，結果應和「只整合截止時間前的影格」相同。"""
+    from nav.live_mapper import MapHistory
+
+    spec = GridSpec(0.05, (-1.0, -3.0), (100, 120))
+    frames_, records = _live_frames(14, bad_from=10)
+    for cutoff in (2.5, 8.0, 10.0):
+        live = OccupancyMapper(spec, MapperParams(pixel_stride=8))
+        hist = MapHistory(period_s=3.0)
+        rec = []
+        for (depth, t, s), r in zip(frames_, records):
+            live.integrate(depth, INTR, t)
+            live.mark_free_disk((t[0, 3], t[1, 3]), 0.2)
+            rec.append(r)
+            hist.maybe_snapshot(live, s, len(rec))
+        kept = hist.rollback(live, rec, cutoff, INTR, 0.2)
+        ref = OccupancyMapper(spec, MapperParams(pixel_stride=8))
+        for depth, t, s in frames_:
+            if s < cutoff:
+                ref.integrate(depth, INTR, t)
+                ref.mark_free_disk((t[0, 3], t[1, 3]), 0.2)
+        assert [r[4] for r in kept] == [s for _, _, s in frames_ if s < cutoff]
+        assert live.frames == ref.frames
+        a, b = live.grid(), ref.grid()
+        assert (a == b).all(), cutoff    # 錯誤位姿的影格會改變約 1.3% 的格子；回滾後應完全一致
+        assert all(sn.stamp < cutoff for sn in hist.snapshots)

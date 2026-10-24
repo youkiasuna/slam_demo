@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import dataclasses
 import json
 import sys
 from pathlib import Path
@@ -99,6 +100,8 @@ def main() -> int:
     parser.add_argument("--max-pose-gap-s", type=float, default=0.03)
     parser.add_argument("--pixel-stride", type=int, default=8)
     parser.add_argument("--depth-dir", type=Path, default=None, help="改用預測深度（<ns>.npy）")
+    parser.add_argument("--mapper", action="append", default=[], metavar="KEY=VALUE",
+                        help="覆蓋 MapperParams 的欄位（可重複），例如 --mapper hit_logodds=0.4 --mapper max_range=3")
     parser.add_argument("--label", required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     args = parser.parse_args()
@@ -112,7 +115,8 @@ def main() -> int:
     times = list(times)
     t_bc = t_base_camera(manifest)
     spec = GridSpec()
-    mapper = OccupancyMapper(spec, MapperParams(pixel_stride=args.pixel_stride))
+    overrides = {k: float(v) for k, v in (item.split("=", 1) for item in args.mapper)}
+    mapper = OccupancyMapper(spec, dataclasses.replace(MapperParams(pixel_stride=args.pixel_stride), **overrides))
     used, skipped, used_xy = 0, 0, []
     for t, depth in depth_frames(args.run / "bag", args.depth_dir):
         k = bisect.bisect_left(times, t)
@@ -129,7 +133,7 @@ def main() -> int:
     gt = gt_grid(manifest, spec)
     report = {"label": args.label, "pose": args.pose, "est": str(args.est) if args.est else None,
               "depth": str(args.depth_dir) if args.depth_dir else "gazebo_truth",
-              "depth_frames_used": used, "depth_frames_skipped": skipped, "alignment": alignment,
+              "mapper_overrides": overrides, "depth_frames_used": used, "depth_frames_skipped": skipped, "alignment": alignment,
               **evaluate(pred, gt)}
     args.out_dir.mkdir(parents=True, exist_ok=True)
     np.save(args.out_dir / f"grid_{args.label}.npy", pred)
