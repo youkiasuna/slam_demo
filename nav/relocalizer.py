@@ -721,6 +721,17 @@ class Relocalizer(Node):
             obj.extend(o)
             img.extend(i)
         if len(obj) < self.cfg["min_inliers"]:
+            # 漂移大到投影偏出搜尋半徑時（正是最需要修正的時候）引導匹配找不到：改用全域暴力匹配
+            # （b4_gt2：錨定後 VIO 漂了約 0.9 m，57 s 內沒有接受任何修正）
+            obj, img = [], []
+            for kf in cands:
+                for pair in self.matcher.knnMatch(desc, kf.descriptors, k=2):
+                    if len(pair) == 2 and pair[0].distance < 0.75 * pair[1].distance:
+                        p3 = kf.points_map[pair[0].trainIdx]
+                        if np.all(np.isfinite(p3)):
+                            obj.append(p3)
+                            img.append(kps[pair[0].queryIdx].pt)
+        if len(obj) < self.cfg["min_inliers"]:
             self.stats["rejected"] += 1
             return "匹配太少"
         obj, img = np.array(obj, np.float64), np.array(img, np.float64)

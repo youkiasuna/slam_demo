@@ -85,12 +85,58 @@ class SpeedMismatchDetector:
         return mean_vio - mean_cmd > self.margin
 
 
+class SlowVioDetector:
+    """車子在動、VIO 卻以為快停了：window_s 秒內指令速度平均 ≥ min_cmd，VIO 速度平均 < ratio × 指令平均就判定失效。
+    低速時單目 VIO 常把車速低估（尺度塌縮），SpeedMismatchDetector 只抓「VIO 比指令快」抓不到：
+    b6_gt4 真值 0.08 m/s、VIO 估 0.01–0.06，24 秒漂了 1.64 m 才因為最後暴衝被抓到，期間寫進地圖的牆是錯的（更新紀錄 021）。"""
+
+    def __init__(self, window_s: float = 4.0, min_cmd: float = 0.06, ratio: float = 0.6):
+        self.window_s, self.min_cmd, self.ratio = window_s, min_cmd, ratio
+        self.inner = SpeedMismatchDetector(window_s, 0.0, min_samples=20)
+
+    def add_vio(self, t: float, speed: float) -> None:
+        self.inner.add_vio(t, speed)
+
+    def add_cmd(self, t: float, speed: float) -> None:
+        self.inner.add_cmd(t, speed)
+
+    def reset(self) -> None:
+        self.inner.reset()
+
+    def faulty(self) -> bool:
+        cmd = self.inner.cmd
+        # 指令只在導航進行中才有：佇列要涵蓋夠長的時間，VIO 也只取同一段時間（b7_gt1：導航剛開始 1 s 的指令
+        # 對上前 4 s 大多靜止的 VIO，誤判失效）
+        if len(cmd) < 10 or cmd[-1][0] - cmd[0][0] < 0.8 * self.window_s:
+            return False
+        vio = [v for t, v in self.inner.vio if t >= cmd[0][0]]
+        if len(vio) < self.inner.min_samples:
+            return False
+        mean_vio = sum(vio) / len(vio)
+        mean_cmd = sum(c for _, c in cmd) / len(cmd)
+        return mean_cmd >= self.min_cmd and mean_vio < self.ratio * mean_cmd
+
+
 def scan_command(elapsed: float, after_s: float, turn_s: float, pause_s: float, max_steps: int, rate: float) -> float:
     """恢復掃描在 VIO 重新輸出後 elapsed 秒時的角速度：先停 after_s 秒，之後「轉 turn_s 秒、停 pause_s 秒」重複 max_steps 次。"""
     if elapsed < after_s:
         return 0.0
     k, phase = divmod(elapsed - after_s, turn_s + pause_s)
     return rate if k < max_steps and phase < turn_s else 0.0
+
+
+def recovery_turn(t: float, recover_started: float, vio_back: float | None, blind_after_s: float,
+                  scan: tuple[float, float, float, int, float]) -> float:
+    """恢復期間的角速度。VIO 回來後依 scan_command（先停再掃描）；VIO 一直沒回來（重啟的 OpenVINS 初始化不了，
+    例如正對沒有紋理的牆、特徵點不到 15 個）就在 blind_after_s 秒後直接掃描，轉到有紋理的方向
+    （b5_gt3：停在牆前，連續 6 次重啟、每次 120 s 都沒有 VIO 位姿，更新紀錄 021）。
+    掃描每轉一步會停 scan_pause_s 秒，靜止初始化只需要 1.5 s。"""
+    after_s, turn_s, pause_s, steps, rate = scan
+    if vio_back is not None:
+        return scan_command(t - vio_back, after_s, turn_s, pause_s, steps, rate)
+    if t - recover_started >= blind_after_s:
+        return scan_command(t - recover_started - blind_after_s, 0.0, turn_s, pause_s, steps, rate)
+    return 0.0
 
 
 class StationaryTracker:
@@ -177,16 +223,20 @@ class VioGuard(Node):
         self.declare_parameter("scan_rate", 0.4)            # rad/s；每次約 30°
         self.declare_parameter("scan_pause_s", 4.0)
         self.declare_parameter("scan_steps", 12)
+        self.declare_parameter("blind_scan_after_s", 15.0)   # 重啟後這麼久 VIO 還沒輸出就直接掃描
         # 測試用：導航開始後幾秒強制觸發一次失效。允許整數或浮點數（命令列傳 40 會被當成整數）
         self.declare_parameter("test_fault_after_nav_s", -1.0, ParameterDescriptor(dynamic_typing=True))
         # 測試用：節點啟動（建圖圈開始）後幾秒強制觸發一次失效，測建圖圈中的恢復
         self.declare_parameter("test_fault_after_start_s", -1.0, ParameterDescriptor(dynamic_typing=True))
         g = lambda n: self.get_parameter(n).value
         self.detector = SpeedMismatchDetector(g("window_s"), g("margin_mps"))
+        self.slow_detector = SlowVioDetector()
         self.stale_s, self.match, self.grace = g("stale_s"), g("openvins_match"), g("startup_grace_s")
         self.recover_timeout = g("recover_timeout_s")
         self.scan = (g("scan_after_s"), g("scan_turn_s"), g("scan_pause_s"), int(g("scan_steps")), g("scan_rate"))
+        self.blind_scan_after = g("blind_scan_after_s")
         self.vio_back = None   # 恢復期間新的 VIO 第一次輸出的時間
+        self.blind_logged = False
         self.recover_started = None
         self.test_fault_after = float(g("test_fault_after_nav_s"))
         self.test_fault_start = float(g("test_fault_after_start_s"))
@@ -229,6 +279,7 @@ class VioGuard(Node):
         self.vio_speed = (v.x ** 2 + v.y ** 2) ** 0.5
         if self.state == "ok":
             self.detector.add_vio(t, (v.x ** 2 + v.y ** 2) ** 0.5)
+            self.slow_detector.add_vio(t, (v.x ** 2 + v.y ** 2) ** 0.5)
 
     def send(self, msg: Twist) -> None:
         self.stationary.on_command(self.now(), msg.linear.x, msg.angular.z)
@@ -252,12 +303,14 @@ class VioGuard(Node):
         if self.state != "ok":
             return   # 恢復期間的指令由 tick 發出（停車或掃描）
         self.detector.add_cmd(self.now(), abs(msg.linear.x))
+        self.slow_detector.add_cmd(self.now(), abs(msg.linear.x))
         self.send(msg)
 
     def on_anchored(self, msg: Bool) -> None:
         if msg.data and self.state == "recovering":
             self.state = "ok"
             self.detector.reset()
+            self.slow_detector.reset()
             for c in self.clear_clients:
                 if c.service_is_ready():
                     c.call_async(ClearEntireCostmap.Request())
@@ -275,8 +328,10 @@ class VioGuard(Node):
             return
         if self.state == "recovering":
             cmd = Twist()
-            if self.vio_back is not None:
-                cmd.angular.z = scan_command(t - self.vio_back, *self.scan)
+            cmd.angular.z = recovery_turn(t, self.recover_started, self.vio_back, self.blind_scan_after, self.scan)
+            if self.vio_back is None and cmd.angular.z != 0.0 and not self.blind_logged:
+                self.blind_logged = True
+                self.get_logger().warn(f"重啟 {self.blind_scan_after:.0f} 秒後還沒有 VIO 位姿：直接原地掃描找有紋理的方向")
             self.send(cmd)
             return
         if self.state != "ok" or t - self.started < self.grace:
@@ -293,12 +348,15 @@ class VioGuard(Node):
         stale = self.last_vio is not None and t - self.last_vio > self.stale_s
         if stale or self.detector.faulty():
             self.trigger("VIO 輸出中斷" if stale else "VIO 速度與指令不符")
+        elif self.slow_detector.faulty():
+            self.trigger("VIO 估的車速遠低於指令（尺度塌縮）")
 
     def trigger(self, reason: str) -> None:
         self.faults += 1
         self.state = "recovering"
         self.recover_started = self.now()
         self.vio_back = None
+        self.blind_logged = False
         self.drift_latch.on = False
         self.state_pub.publish(String(data=self.state))   # 立刻通知，不等下一個 tick
         self.send(Twist())
@@ -323,6 +381,7 @@ class VioGuard(Node):
                     self.get_logger().warn(f"OpenVINS 程序 {alive} 收到 SIGTERM 3 秒後仍未結束，已強制結束")
             timer = self.create_timer(3.0, force_kill)
         self.detector.reset()
+        self.slow_detector.reset()
         self.last_vio = None
 
 

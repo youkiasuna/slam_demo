@@ -98,7 +98,7 @@ def main() -> int:
     results = []
     for x, y in goals:
         node.get_logger().info(f"前往 ({x:.2f}, {y:.2f})")
-        recoveries = quick = 0
+        recoveries = quick = retried = 0
         for attempt in range(8):
             node.wait_until_healthy()
             node.recovered_during_goal = False
@@ -121,6 +121,11 @@ def main() -> int:
                 quick += 1
                 node.get_logger().warn("目標很快就失敗，3 秒後重送")
                 time.sleep(3.0)
+                continue
+            # 其他中止重送一次：Nav2 常因暫時的原因中止（b2_gt3：「Failed to transform end pose」TF 太舊，11.7 s 就放棄）
+            if r["status"] == "aborted" and not retried:
+                retried = 1
+                node.get_logger().warn("目標中止，重送一次")
                 continue
             break
         r["vio_recoveries"] = recoveries

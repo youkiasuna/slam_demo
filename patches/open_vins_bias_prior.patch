@@ -1,0 +1,98 @@
+diff --git a/ov_init/src/static/StaticInitializer.cpp b/ov_init/src/static/StaticInitializer.cpp
+index be2308b..8fa36d9 100644
+--- a/ov_init/src/static/StaticInitializer.cpp
++++ b/ov_init/src/static/StaticInitializer.cpp
+@@ -30,6 +30,42 @@
+ #include "utils/quat_ops.h"
+ #include "utils/sensor_data.h"
+ 
++#include <array>
++#include <cstdlib>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++namespace {
++// slam_demo: OpenVINS 重啟時沿用上一段 VIO 估的加速度計 bias（OV_BIAS_FILE，每行「時間 ba(3) bg(3)」）。
++// 取最後一筆往前 10 s 的值：VIO 判定失效前幾秒已經在發散，那段的 bias 不可信。
++bool slam_demo_bias_prior(Eigen::Vector3d &ba) {
++  const char *path = std::getenv("OV_BIAS_FILE");
++  if (path == nullptr)
++    return false;
++  std::ifstream f(path);
++  std::vector<std::array<double, 7>> rows;
++  std::string line;
++  while (std::getline(f, line)) {
++    std::istringstream ss(line);
++    std::array<double, 7> r;
++    if (ss >> r[0] >> r[1] >> r[2] >> r[3] >> r[4] >> r[5] >> r[6])
++      rows.push_back(r);
++  }
++  if (rows.empty())
++    return false;
++  double cutoff = rows.back()[0] - 10.0;
++  for (auto it = rows.rbegin(); it != rows.rend(); ++it) {
++    if ((*it)[0] <= cutoff) {
++      ba << (*it)[1], (*it)[2], (*it)[3];
++      return true;
++    }
++  }
++  return false;
++}
++} // namespace
++
+ using namespace ov_core;
+ using namespace ov_type;
+ using namespace ov_init;
+@@ -119,7 +155,15 @@ bool StaticInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarianc
+   }
+ 
+   // Get rotation with z axis aligned with -g (z_in_G=0,0,1)
+-  Eigen::Vector3d z_axis = a_avg_2to1 / a_avg_2to1.norm();
++  // slam_demo: 靜止時量到的加速度 = 重力 + bias。原版把整個平均當成重力方向，水平方向的 bias 變成傾角誤差
++  // （模擬的 bias 標準差 0.1 m/s² → 約 0.6°），原地旋轉時兩者不再抵消，速度發散（更新紀錄 021）。
++  // 有上一段 VIO 的 bias 時先扣掉再求重力方向；ba 仍為 a_avg - R·g（= 先驗 bias + 沿重力方向的殘差）。
++  Eigen::Vector3d ba_prior = Eigen::Vector3d::Zero();
++  if (slam_demo_bias_prior(ba_prior)) {
++    PRINT_WARNING(YELLOW "[init-s]: using accelerometer bias prior %.4f,%.4f,%.4f\n" RESET, ba_prior(0), ba_prior(1), ba_prior(2));
++  }
++  Eigen::Vector3d a_grav = a_avg_2to1 - ba_prior;
++  Eigen::Vector3d z_axis = a_grav / a_grav.norm();
+   Eigen::Matrix3d Ro;
+   InitializerHelper::gram_schmidt(z_axis, Ro);
+   Eigen::Vector4d q_GtoI = rot_2_quat(Ro);
+diff --git a/ov_msckf/src/core/VioManager.cpp b/ov_msckf/src/core/VioManager.cpp
+index b1fb437..6e058b2 100644
+--- a/ov_msckf/src/core/VioManager.cpp
++++ b/ov_msckf/src/core/VioManager.cpp
+@@ -21,6 +21,10 @@
+ 
+ #include "VioManager.h"
+ 
++#include <cstdlib>
++#include <fstream>
++#include <iomanip>
++
+ #include "feat/Feature.h"
+ #include "feat/FeatureDatabase.h"
+ #include "feat/FeatureInitializer.h"
+@@ -656,6 +660,18 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
+   }
+   timelastupdate = message.timestamp;
+ 
++  // slam_demo: 每秒把 IMU bias 附加到 OV_BIAS_FILE，OpenVINS 重啟後的靜止初始化沿用（見 StaticInitializer）
++  if (const char *bias_file = std::getenv("OV_BIAS_FILE")) {
++    static double last_bias_write = -1;
++    if (message.timestamp - last_bias_write >= 1.0) {
++      last_bias_write = message.timestamp;
++      std::ofstream f(bias_file, std::ios::app);
++      Eigen::Vector3d ba = state->_imu->bias_a(), bg = state->_imu->bias_g();
++      f << std::fixed << std::setprecision(4) << message.timestamp << std::setprecision(6) << " " << ba(0) << " " << ba(1) << " "
++        << ba(2) << " " << bg(0) << " " << bg(1) << " " << bg(2) << "\n";
++    }
++  }
++
+   // Debug, print our current state
+   PRINT_INFO("q_GtoI = %.3f,%.3f,%.3f,%.3f | p_IinG = %.3f,%.3f,%.3f | dist = %.2f (meters)\n", state->_imu->quat()(0),
+              state->_imu->quat()(1), state->_imu->quat()(2), state->_imu->quat()(3), state->_imu->pos()(0), state->_imu->pos()(1),

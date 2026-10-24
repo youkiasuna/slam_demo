@@ -106,6 +106,16 @@ def test_excitation_floor_keeps_curvature():
     assert apply_floor(0.0, 0.5, 0.08) == (0.0, 0.5)   # 原地旋轉不動
 
 
+def test_excite_keeps_acceleration_at_low_speed():
+    """控制器給很低的速度時，輸出仍隨激勵係數變化（有加減速），且不低於 下限 × 最小係數。"""
+    from nav.excitation import excite, excitation_factor
+    outs = [excite(0.05, 0.02, excitation_factor(t / 10, 0.5, 3.0), 0.10)[0] for t in range(30)]
+    assert max(outs) - min(outs) > 0.09                  # 0.05–0.15：不是固定值
+    assert min(outs) >= 0.10 * 0.5 - 1e-6
+    v, w = excite(0.05, 0.02, 1.2, 0.10)
+    assert w / v == pytest.approx(0.02 / 0.05)            # 曲率不變
+
+
 def test_consistent_corrections():
     from nav.relocalizer import consistent
     assert consistent((np.array([0.3, 0.1]), 0.02), (np.array([0.35, 0.05]), 0.03), 0.15, 3.0)
@@ -235,6 +245,32 @@ def test_rollback_keyframes_drops_recent_and_rewinds_distance():
     assert [kf.stamp for kf in kept] == [10.0, 11.0, 12.0, 13.0, 14.0]
     assert traveled == pytest.approx(1.2)
     assert rollback_keyframes(kfs, cutoff=5.0) == ([], 0.0)
+
+
+def test_slow_vio_detector():
+    from nav.vio_guard import SlowVioDetector
+
+    def run(cmd_speed, vio_speed):
+        d = SlowVioDetector(window_s=4.0, min_cmd=0.06, ratio=0.6)
+        for i in range(100):                       # 5 s、20 Hz
+            t = i * 0.05
+            d.add_cmd(t, cmd_speed)
+            d.add_vio(t, vio_speed)
+        return d.faulty()
+
+    assert run(0.08, 0.035)          # b6_gt4：真值 0.08、VIO 估 0.01–0.06
+    assert not run(0.08, 0.072)      # 正常誤差 10%
+    assert not run(0.03, 0.0)        # 指令太小（接近停車）不判斷
+    assert not run(0.0, 0.0)
+
+    # 導航剛開始：只有最後 1 s 有指令，前面 4 s 車子靜止、VIO 0（b7_gt1 的誤判）
+    d = SlowVioDetector(window_s=4.0, min_cmd=0.06, ratio=0.6)
+    for i in range(100):
+        t = i * 0.05
+        d.add_vio(t, 0.0 if t < 4.0 else 0.1)
+        if t >= 4.0:
+            d.add_cmd(t, 0.12)
+    assert not d.faulty()
 
 
 def test_still_drift_latch():
@@ -410,6 +446,17 @@ def test_scan_command_timeline():
     assert scan_command(10.0, *args) == 0.0                                        # 停下來比對
     assert scan_command(8.0 + 5.3 + 0.5, *args) == 0.4                             # 第 2 次轉
     assert scan_command(8.0 + 12 * 5.3 + 0.5, *args) == 0.0                        # 轉滿一圈後停住
+
+
+def test_recovery_turn_scans_blind_when_vio_never_returns():
+    from nav.vio_guard import recovery_turn
+
+    scan = (8.0, 1.3, 4.0, 12, 0.4)
+    assert recovery_turn(105.0, 100.0, None, 15.0, scan) == 0.0          # 剛重啟：先等 VIO
+    assert recovery_turn(115.5, 100.0, None, 15.0, scan) == 0.4          # 15 s 還沒有 VIO：直接轉
+    assert recovery_turn(118.0, 100.0, None, 15.0, scan) == 0.0          # 停下來讓 OpenVINS 靜止初始化
+    assert recovery_turn(120.0, 100.0, 118.5, 15.0, scan) == 0.0         # VIO 回來：照一般流程先停 8 s
+    assert recovery_turn(127.0, 100.0, 118.5, 15.0, scan) == 0.4
 
 
 def test_occupied_near():

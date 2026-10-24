@@ -57,6 +57,8 @@ python tools/check_topics.py --timeout 90 | tee "$RUN/topic_check.json"
 # --- SLAM、TF、建圖 ---------------------------------------------------------
 python tools/make_openvins_config.py --manifest "$RUN/world.json" --out "$RUN/openvins" >/dev/null
 # 用迴圈包住 OpenVINS：vio_guard 判定失效時會結束它，這裡自動重啟（車子靜止時由 ZUPT 初始化）
+# OpenVINS 每秒寫 IMU bias；vio_guard 重啟 OpenVINS 後的靜止初始化沿用（patches/open_vins_bias_prior.patch）
+export OV_BIAS_FILE="$RUN/openvins/bias.txt"
 start openvins.log bash -c 'while true; do
   ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
     -p use_sim_time:=true -p verbosity:=WARNING -p use_stereo:=false -p max_cameras:=1 \
@@ -82,7 +84,8 @@ fi
 start pose_logger.log python tools/pose_logger.py --topic /slam/odom --type odometry \
   --out "$RUN/slam_base.tum" --stats "$RUN/pose_logger.json"
 start record.log ros2 bag record --use-sim-time -s mcap --storage-preset-profile zstd_fast -o "$RUN/bag" \
-  /clock /sim/truth_odom /slam/odom /cmd_vel /cmd_vel_nav /collision_monitor_state /map /tf_static /reloc/correction /reloc/anchor /vio_guard/state /camera/depth_est/status
+  /clock /sim/truth_odom /slam/odom /cmd_vel /cmd_vel_nav /collision_monitor_state /map /tf_static /reloc/correction /reloc/anchor /vio_guard/state /camera/depth_est/status \
+  /local_costmap/costmap /global_costmap/costmap /plan   # 卡住時要看 costmap 與路線（更新紀錄 021）
 
 GUARD="${GUARD:-1}"   # 1：VIO 健康監測與失效恢復（建圖圈：駕駛 → vio_guard；導航：collision monitor → vio_guard → /cmd_vel）
 DRIVE_CMD=/cmd_vel

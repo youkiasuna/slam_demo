@@ -20,6 +20,8 @@ if git diff --quiet; then
   git apply "$ROOT/patches/open_vins_zupt_output.patch"
   # 外部「確定靜止」提示：vio_guard 知道馬達已停，強制 ZUPT（影像雜訊讓視差檢查在靜止時也常常不過，更新紀錄 018）
   git apply "$ROOT/patches/open_vins_stationary_hint.patch"
+  # 重啟時沿用上一段的加速度計 bias（靜止初始化把水平 bias 當成傾角，原地旋轉時速度發散，更新紀錄 021）
+  git apply "$ROOT/patches/open_vins_bias_prior.patch"
 fi
 
 cd "$WS"
