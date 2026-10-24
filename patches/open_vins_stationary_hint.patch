@@ -1,0 +1,120 @@
+--- a/ov_msckf/src/update/UpdaterZeroVelocity.h
++++ b/ov_msckf/src/update/UpdaterZeroVelocity.h
+@@ -114,7 +114,15 @@
+    */
+   bool try_update(std::shared_ptr<State> state, double timestamp);
+ 
++  /// slam_demo: external hint that the platform is known to be stationary (e.g. motors commanded to stop).
++  /// When set, the disparity check is treated as passed, so ZUPT works even when image noise makes
++  /// the measured disparity exceed zupt_max_disparity.
++  void set_stationary_hint(bool hint) { _stationary_hint = hint; }
++
+ protected:
++  /// slam_demo: see set_stationary_hint()
++  bool _stationary_hint = false;
++
+   /// Options used during update (chi2 multiplier)
+   UpdaterOptions _options;
+ 
+--- a/ov_msckf/src/update/UpdaterZeroVelocity.cpp
++++ b/ov_msckf/src/update/UpdaterZeroVelocity.cpp
+@@ -236,6 +236,12 @@
+     }
+   }
+ 
++  // slam_demo: platform known to be stationary (motors commanded to stop)
++  if (_stationary_hint && !disparity_passed) {
++    disparity_passed = true;
++    PRINT_INFO(CYAN "[ZUPT]: passed by stationary hint\n" RESET);
++  }
++
+   // Check if we are currently zero velocity
+   // We need to pass the chi2 and not be above our velocity threshold
+   if (!disparity_passed && (chi2 > _options.chi2_multipler * chi2_check || state->_imu->vel().norm() > _zupt_max_velocity)) {
+--- a/ov_msckf/src/core/VioManager.h
++++ b/ov_msckf/src/core/VioManager.h
+@@ -25,6 +25,7 @@
+ #include <Eigen/StdVector>
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
+ #include <boost/filesystem.hpp>
+ #include <fstream>
+ #include <memory>
+@@ -98,6 +99,17 @@
+   /// If we are initialized or not
+   bool initialized() { return is_initialized_vio && timelastupdate != -1; }
+ 
++  /// slam_demo: platform known to be stationary; the hint expires after `valid_s` seconds (wall clock)
++  /// so a dead publisher cannot keep forcing ZUPT.
++  void set_stationary_hint(bool hint, double valid_s = 0.3) {
++    double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++    stationary_hint_until = hint ? now + valid_s : -1.0;
++  }
++  bool stationary_hint_active() const {
++    double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++    return now < stationary_hint_until.load();
++  }
++
+   /// Timestamp that the system was initialized at
+   double initialized_time() { return startup_time; }
+ 
+@@ -206,6 +218,9 @@
+   /// Our zero velocity tracker
+   std::shared_ptr<UpdaterZeroVelocity> updaterZUPT;
+ 
++  /// slam_demo: see set_stationary_hint()
++  std::atomic<double> stationary_hint_until{-1.0};
++
+   /// This is the queue of measurement times that have come in since we starting doing initialization
+   /// After we initialize, we will want to prop & update to the latest timestamp quickly
+   std::vector<double> camera_queue_init;
+--- a/ov_msckf/src/core/VioManager.cpp
++++ b/ov_msckf/src/core/VioManager.cpp
+@@ -221,6 +221,7 @@
+   if (is_initialized_vio && updaterZUPT != nullptr && (!params.zupt_only_at_beginning || !has_moved_since_zupt)) {
+     // If the same state time, use the previous timestep decision
+     if (state->_timestamp != timestamp) {
++      updaterZUPT->set_stationary_hint(stationary_hint_active());
+       did_zupt_update = updaterZUPT->try_update(state, timestamp);
+     }
+     if (did_zupt_update) {
+@@ -294,6 +295,7 @@
+   if (is_initialized_vio && updaterZUPT != nullptr && (!params.zupt_only_at_beginning || !has_moved_since_zupt)) {
+     // If the same state time, use the previous timestep decision
+     if (state->_timestamp != message.timestamp) {
++      updaterZUPT->set_stationary_hint(stationary_hint_active());
+       did_zupt_update = updaterZUPT->try_update(state, message.timestamp);
+     }
+     if (did_zupt_update) {
+--- a/ov_msckf/src/ros/ROS2Visualizer.h
++++ b/ov_msckf/src/ros/ROS2Visualizer.h
+@@ -39,6 +39,7 @@
+ #include <sensor_msgs/msg/point_cloud.hpp>
+ #include <sensor_msgs/msg/point_cloud2.hpp>
+ #include <sensor_msgs/point_cloud2_iterator.hpp>
++#include <std_msgs/msg/bool.hpp>
+ #include <std_msgs/msg/float64.hpp>
+ #include <tf2/LinearMath/Quaternion.h>
+ #include <tf2/transform_datatypes.h>
+@@ -157,6 +158,7 @@
+ 
+   // Our subscribers and camera synchronizers
+   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sub_imu;
++  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr sub_stationary;
+   std::vector<rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr> subs_cam;
+   typedef message_filters::sync_policies::ApproximateTime<sensor_msgs::msg::Image, sensor_msgs::msg::Image> sync_pol;
+   std::vector<std::shared_ptr<message_filters::Synchronizer<sync_pol>>> sync_cam;
+--- a/ov_msckf/src/ros/ROS2Visualizer.cpp
++++ b/ov_msckf/src/ros/ROS2Visualizer.cpp
+@@ -174,6 +174,10 @@
+                                                               std::bind(&ROS2Visualizer::callback_inertial, this, std::placeholders::_1));
+   PRINT_INFO("subscribing to IMU: %s\n", topic_imu.c_str());
+ 
++  // slam_demo: "platform is stationary" hint (relative topic -> /<ns>/stationary_hint)
++  sub_stationary = _node->create_subscription<std_msgs::msg::Bool>(
++      "stationary_hint", 10, [this](const std_msgs::msg::Bool::SharedPtr msg) { _app->set_stationary_hint(msg->data); });
++
+   // Logic for sync stereo subscriber
+   // https://answers.ros.org/question/96346/subscribe-to-two-image_raws-with-one-function/?answer=96491#post-id-96491
+   if (_app->get_params().state_options.num_cameras == 2) {

@@ -18,6 +18,8 @@ if git diff --quiet; then
   git apply "$ROOT/patches/open_vins_jazzy.patch"
   # 靜止中初始化後也要發布位姿（VIO 失效恢復時車子是停著的）
   git apply "$ROOT/patches/open_vins_zupt_output.patch"
+  # 外部「確定靜止」提示：vio_guard 知道馬達已停，強制 ZUPT（影像雜訊讓視差檢查在靜止時也常常不過，更新紀錄 018）
+  git apply "$ROOT/patches/open_vins_stationary_hint.patch"
 fi
 
 cd "$WS"

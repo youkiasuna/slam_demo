@@ -11,7 +11,12 @@
   - 關鍵幀暖機：深度開始輸出後的前 keyframe_warmup_s 秒不存關鍵幀（單目深度的尺度係數還在收斂）
 
 VIO 重啟後的全域模式（收到 /vio_guard/reset）：VIO 換了新座標，不再依當下位姿挑候選，
-改為比對全部關鍵幀、取匹配最多的幾張做 PnP，求 map → odom 錨點；連續 anchor_votes 次一致才發布 /reloc/anchor。
+改為比對全部關鍵幀、取匹配最多的幾張做 PnP。每張的 RANSAC 內點連同當時的 VIO 位姿存成一個「視角」；
+最近 anchor_window_s 秒內的視角合計夠多、方向差夠大時，所有對應點一起解 map → odom 的 4 自由度錨點
+（multiview_anchor），重投影誤差夠小才發布 /reloc/anchor（更新紀錄 018）。
+原因：在建圖圈沒看過的房間內部只能對遠處的關鍵幀匹配，單張 PnP 的錨點彼此差 0.5–1 m、10°，連續投票湊不滿，
+靜止時同一個畫面重算的結果又會「一致」但不獨立。vio_guard 恢復時會原地掃描，掃描期間 VIO 的旋轉誤差 < 0.2°、
+位移 1–3 cm，所以不同方向的觀測可以合起來解。
 建圖圈中失效時，先丟掉 rollback_s 秒內建立的關鍵幀（VIO 發散到判定失效之間的位姿是錯的），
 建圖圈走過的距離退回最後一個保留的關鍵幀；重新錨定後繼續建圖（更新紀錄 017）。
 
@@ -36,6 +41,7 @@ import cv2
 import numpy as np
 import rclpy
 from geometry_msgs.msg import PoseStamped
+from nav_msgs.msg import OccupancyGrid
 from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
@@ -92,6 +98,73 @@ def correction_budget(cfg: dict, traveled: float, fresh: bool) -> float:
     return budget
 
 
+def project(t_map_cam_inv: np.ndarray, pts_map: np.ndarray, intr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """map 座標的點投影到相機（t_map_cam_inv = T_cam_map）；回傳像素與深度。"""
+    pc = pts_map @ t_map_cam_inv[:3, :3].T + t_map_cam_inv[:3, 3]
+    z = pc[:, 2]
+    zs = np.where(z > 0.05, z, 0.05)
+    uv = np.stack([intr[0, 0] * pc[:, 0] / zs + intr[0, 2], intr[1, 1] * pc[:, 1] / zs + intr[1, 2]], axis=1)
+    return uv, z
+
+
+def multiview_anchor(views, intr: np.ndarray, x0s, inlier_px: float = 3.0):
+    """多視角錨點：views 為 (T_odom_cam, 地圖 3D 點 N×3, 影像 2D 點 N×2)。
+    VIO 給出各視角之間準確的相對位姿，所有對應點一起解 map → odom，Huber 損失壓低錯誤匹配。
+    解 6 自由度：重新初始化的 VIO 與建圖時的重力方向差 0.5–2°，只解 (x, y, yaw) 的話 3 m 外的點會偏約 8 px，
+    全部被當成外點（demo_interior9）。發布時再取 (x, y, yaw)。
+    x0s 為初值（各視角單獨 PnP 的 4×4 錨點）；回傳 (錨點 4×4, 內點數, 內點 RMS 像素, 標準差 (σx, σy, σyaw))。
+    標準差由內點的 Jacobian 估計（σ² (JᵀJ)⁻¹）。"""
+    from scipy.optimize import least_squares
+
+    cams = [np.linalg.inv(t_odom_cam) for t_odom_cam, _, _ in views]
+    pts = [p for _, p, _ in views]
+    obs = [u for _, _, u in views]
+
+    def anchor_of(x):
+        r, _ = cv2.Rodrigues(np.asarray(x[3:], float))
+        return se3(r, x[:3])
+
+    def residual(x):
+        a_inv = np.linalg.inv(anchor_of(x))
+        out = []
+        for cam, p, u in zip(cams, pts, obs):
+            uv, z = project(cam @ a_inv, p, intr)
+            r = uv - u
+            r[z <= 0.05] = 100.0       # 跑到相機後面：當成大誤差
+            out.append(r.ravel())
+        return np.concatenate(out)
+
+    best = None
+    for a0 in x0s:
+        rv, _ = cv2.Rodrigues(np.ascontiguousarray(a0[:3, :3]))
+        sol = least_squares(residual, np.concatenate([a0[:3, 3], rv[:, 0]]), loss="huber", f_scale=2.0, max_nfev=300)
+        if best is None or sol.cost < best.cost:
+            best = sol
+    r = residual(best.x).reshape(-1, 2)
+    err = np.linalg.norm(r, axis=1)
+    inl = err < inlier_px
+    rms = float(np.sqrt(np.mean(err[inl] ** 2))) if inl.any() else math.inf
+    jac = best.jac.reshape(-1, 2, 6)[inl].reshape(-1, 6)
+    try:
+        cov = np.linalg.inv(jac.T @ jac) * max(rms, 0.5) ** 2
+        sigma = (math.sqrt(cov[0, 0]), math.sqrt(cov[1, 1]), math.sqrt(cov[5, 5]))   # 旋轉向量的 z 分量 ≈ yaw（傾角小）
+    except np.linalg.LinAlgError:
+        sigma = (math.inf, math.inf, math.inf)
+    return anchor_of(best.x), int(inl.sum()), rms, sigma
+
+
+def occupied_near(grid: np.ndarray, origin_xy, resolution: float, xy, radius: float) -> bool:
+    """地圖（OccupancyGrid 的 data，H×W，100 = occupied）在 xy 半徑 radius 內有沒有 occupied 格。"""
+    r = int(math.ceil(radius / resolution))
+    i, j = int((xy[0] - origin_xy[0]) / resolution), int((xy[1] - origin_xy[1]) / resolution)
+    win = grid[max(0, j - r):j + r + 1, max(0, i - r):i + r + 1]
+    if win.size == 0:
+        return False
+    v, u = np.mgrid[max(0, j - r):j + r + 1, max(0, i - r):i + r + 1]
+    inside = (u - i) ** 2 + (v - j) ** 2 <= r * r
+    return bool(np.any((win == 100) & inside[:win.shape[0], :win.shape[1]]))
+
+
 def needs_keyframe(t_map_cam: np.ndarray, last: np.ndarray | None, dist_m: float, angle_deg: float) -> bool:
     if last is None:
         return True
@@ -126,6 +199,14 @@ class Relocalizer(Node):
         p("fresh_window_m", 20.0)
         p("keyframe_warmup_s", 10.0)
         p("anchor_votes", 3)
+        p("anchor_window_s", 30.0)     # 全域重新定位只看最近這麼多秒的錨點
+        p("view_min_inliers", 20)       # 單一視角 RANSAC 內點至少這麼多才收進多視角估計
+        p("mv_min_inliers", 150)        # 多視角估計的對應點總數下限
+        p("mv_min_spread_deg", 45.0)    # 參與的視角朝向至少差這麼多（同一個畫面重算不算獨立）
+        p("mv_max_rms_px", 2.0)
+        p("mv_max_sigma_m", 0.10)       # 多視角解的位置標準差上限
+        p("mv_max_sigma_deg", 2.0)
+        p("anchor_free_radius_m", 0.12)   # 錨定後相機位置這個半徑內不能有地圖上的 occupied 格（車子不可能在障礙物裡）
         p("loop_early_frac", 0.3)      # 迴環修正只比對建圖圈前段（走過距離的前 30%）的關鍵幀
         p("loop_max_m", 2.0)           # 整圈漂移超過這個值視為誤匹配
         p("rollback_s", 5.0)           # VIO 失效時丟掉這麼多秒內建立的關鍵幀（與 live_mapper 相同）
@@ -133,12 +214,14 @@ class Relocalizer(Node):
         self.cfg = {k: g(k) for k in ("keyframe_dist_m", "keyframe_angle_deg", "localize_period_s", "search_radius_m",
                                       "min_inliers", "max_correction_m", "max_correction_deg", "smoothing",
                                       "consistency_m", "consistency_deg", "budget_base_m", "budget_per_m", "fresh_budget_per_m", "fresh_window_m",
-                                      "keyframe_warmup_s", "anchor_votes", "loop_early_frac", "loop_max_m")}
+                                      "keyframe_warmup_s", "anchor_votes", "anchor_window_s", "view_min_inliers", "mv_min_inliers",
+                                      "mv_min_spread_deg", "mv_max_rms_px", "mv_max_sigma_m", "mv_max_sigma_deg", "anchor_free_radius_m",
+                                      "loop_early_frac", "loop_max_m")}
         self.global_mode = False
         self.loop_mode = False
         self.loop_votes: list[tuple[np.ndarray, float]] = []
         self.global_stats: Counter[str] = Counter()
-        self.anchor_votes: list[np.ndarray] = []
+        self.views: list[tuple] = []   # 全域重新定位的視角：(時間, T_odom_cam, 地圖點, 像素, 單張錨點, 內點數)
         self.pending = None            # 上一次通過其他檢查、等待第二次確認的修正 (shift_xy, yaw)
         self.cumulative = np.zeros(3)  # 累計已發布的修正 (x, y, yaw)
         self.fresh = False             # 是否為 VIO 重啟、重新錨定之後
@@ -170,6 +253,12 @@ class Relocalizer(Node):
         self.create_subscription(Image, g("image_topic"), self.on_image, qos_profile_sensor_data)
         self.create_subscription(Image, g("depth_topic"), self.on_depth, qos_profile_sensor_data)
         self.create_service(SetBool, "~/localize", self.on_localize)
+        self.map = None
+        self.create_subscription(OccupancyGrid, "/map", self.on_map, latched)
+
+    def on_map(self, msg: OccupancyGrid) -> None:
+        self.map = (np.array(msg.data, np.int8).reshape(msg.info.height, msg.info.width),
+                    (msg.info.origin.position.x, msg.info.origin.position.y), msg.info.resolution)
 
     def on_close_loop(self, _request, response):
         self.loop_mode, self.loop_votes = True, []
@@ -189,7 +278,7 @@ class Relocalizer(Node):
     def on_reset(self, _msg: Empty) -> None:
         self.global_mode = True
         self.global_stats = Counter()
-        self.anchor_votes = []
+        self.views = []
         self.pending = None
         self.last_vio_xy = None
         if not self.localizing:   # 建圖圈中：失效前幾秒建立的關鍵幀位姿是錯的
@@ -238,22 +327,40 @@ class Relocalizer(Node):
         obj, img = np.array(obj, np.float64), np.array(img, np.float64)
         ok, rvec, tvec, inliers = cv2.solvePnPRansac(obj, img, self.intr, None, reprojectionError=3.0,
                                                      iterationsCount=300, confidence=0.99, flags=cv2.SOLVEPNP_EPNP)
-        if not ok or inliers is None or len(inliers) < self.cfg["min_inliers"]:
+        if not ok or inliers is None or len(inliers) < self.cfg["view_min_inliers"]:
             return "PnP 內點太少"
+        idx = inliers[:, 0]
         r, _ = cv2.Rodrigues(rvec)
         t_map_cam = np.linalg.inv(se3(r, tvec[:, 0]))
         anchor = t_map_cam @ np.linalg.inv(t_odom_cam)
         anchor4 = se3(rot_z(yaw_of(anchor[:3, :3])), (anchor[0, 3], anchor[1, 3], 0.0))
-        if self.anchor_votes and not all(
-                consistent((v[:2, 3], yaw_of(v[:3, :3])), (anchor4[:2, 3], yaw_of(anchor4[:3, :3])),
-                           self.cfg["consistency_m"], self.cfg["consistency_deg"]) for v in self.anchor_votes):
-            self.anchor_votes = []
-        self.anchor_votes.append(anchor4)
-        self.get_logger().info(f"全域重新定位：內點 {len(inliers)}，一致票數 {len(self.anchor_votes)}/{self.cfg['anchor_votes']}")
-        if len(self.anchor_votes) < self.cfg["anchor_votes"]:
-            return "投票"
-        xy = np.mean([v[:2, 3] for v in self.anchor_votes], axis=0)
-        yaw = float(np.mean([yaw_of(v[:3, :3]) for v in self.anchor_votes]))
+        now = stamp.sec + stamp.nanosec * 1e-9
+        self.views = [v for v in self.views if now - v[0] <= self.cfg["anchor_window_s"]]
+        self.views.append((now, t_odom_cam, obj[idx], img[idx], anchor, len(idx)))
+        total = sum(v[5] for v in self.views)
+        heads = np.array([math.atan2(v[1][1, 2], v[1][0, 2]) for v in self.views])   # 光軸在 odom 的水平方向
+        spread = max((abs(math.degrees(math.atan2(math.sin(a - b), math.cos(a - b)))) for a in heads for b in heads), default=0.0)
+        self.get_logger().info(f"全域重新定位：這個視角內點 {len(idx)}、單張錨點 ({anchor4[0, 3]:.2f}, {anchor4[1, 3]:.2f}, "
+                               f"{np.degrees(yaw_of(anchor4[:3, :3])):.1f}°)；累積 {len(self.views)} 個視角、{total} 點、方向差 {spread:.0f}°")
+        if total < self.cfg["mv_min_inliers"] or spread < self.cfg["mv_min_spread_deg"]:
+            return "收集視角"
+        best = sorted(self.views, key=lambda v: -v[5])[:3]
+        full, n_inl, rms, sigma = multiview_anchor([(v[1], v[2], v[3]) for v in self.views], self.intr, [v[4] for v in best])
+        est = se3(rot_z(yaw_of(full[:3, :3])), (full[0, 3], full[1, 3], 0.0))
+        t_map_cam_now = full @ t_odom_cam
+        blocked = self.map is not None and occupied_near(self.map[0], self.map[1], self.map[2], t_map_cam_now[:2, 3],
+                                                         self.cfg["anchor_free_radius_m"])
+        sig_m, sig_deg = max(sigma[0], sigma[1]), math.degrees(sigma[2])
+        verdict = (f"多視角錨點 ({est[0, 3]:.2f}, {est[1, 3]:.2f}, {np.degrees(yaw_of(est[:3, :3])):.1f}°)："
+                   f"內點 {n_inl}/{total}、RMS {rms:.2f} px、標準差 {sig_m:.3f} m / {sig_deg:.2f}°")
+        uncertain = sig_m > self.cfg["mv_max_sigma_m"] or sig_deg > self.cfg["mv_max_sigma_deg"]
+        if (n_inl < max(0.5 * total, 0.8 * self.cfg["mv_min_inliers"]) or rms > self.cfg["mv_max_rms_px"] or blocked
+                or uncertain):
+            why = "位置在地圖的障礙物上" if blocked else ("不確定度太大" if uncertain else "不夠一致")
+            self.get_logger().info(f"{verdict}，{why}，繼續收集")
+            return "多視角不一致"
+        self.get_logger().info(verdict + "，接受")
+        xy, yaw = est[:2, 3], yaw_of(est[:3, :3])
         msg = PoseStamped()
         msg.header.stamp, msg.header.frame_id = stamp, "map"
         msg.pose.position.x, msg.pose.position.y = float(xy[0]), float(xy[1])
@@ -261,7 +368,7 @@ class Relocalizer(Node):
         msg.pose.orientation.x, msg.pose.orientation.y, msg.pose.orientation.z, msg.pose.orientation.w = qx, qy, qz, qw
         self.anchor_pub.publish(msg)
         self.global_mode = False
-        self.anchor_votes = []
+        self.views = []
         self.cumulative[:] = 0.0
         self.since_anchor = 0.0
         self.fresh = True
@@ -390,7 +497,11 @@ class Relocalizer(Node):
         cands.sort(key=lambda kf: np.linalg.norm(kf.t_map_cam[:2, 3] - here[:2]))
         res = self.pnp(gray, cands[:4])
         if res is None:
-            self.get_logger().info(f"迴環修正：前段關鍵幀 {len(early)} 個、候選 {len(cands)} 個，匹配不足")
+            near = min(early, key=lambda kf: np.linalg.norm(kf.t_map_cam[:2, 3] - here[:2]), default=None)
+            detail = "" if near is None else (f"；最近的前段關鍵幀距離 {np.linalg.norm(near.t_map_cam[:2, 3] - here[:2]):.2f} m、"
+                                             f"朝向夾角 {np.degrees(np.arccos(np.clip(near.t_map_cam[:3, 2] @ fwd, -1, 1))):.0f}°、"
+                                             f"建立時走了 {near.traveled:.1f} m")
+            self.get_logger().info(f"迴環修正：前段關鍵幀 {len(early)} 個、候選 {len(cands)} 個，匹配不足{detail}")
             return
         corr = correction_4dof(res[0], t_map_cam_vio)
         shift_xy = corr[:2, 3] + corr[:2, :2] @ here[:2] - here[:2]

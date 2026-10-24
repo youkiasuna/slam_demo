@@ -13,6 +13,15 @@ live_mapper 與 relocalizer 收到 reset 後丟掉失效前 rollback_s 秒的地
   2. 結束目前的 OpenVINS（閉環腳本用迴圈包住它，會自動重啟；車子靜止時由 ZUPT 初始化）
   3. slam_tf_bridge 收到 reset 後重新計算高度修正、等待重新錨定；relocalizer 進入全域模式求絕對位姿
   4. 收到 /slam/anchored 後恢復輸出、清除 costmap；recover_timeout_s 內沒重新錨定就從 1. 重來
+  恢復期間的指令由這裡發出（不轉發控制器）：新的 VIO 開始輸出後先停 scan_after_s 秒；還沒錨定就原地掃描，
+  每次轉約 30° 再停 scan_pause_s 秒，最多一圈，找一個看得到已建關鍵幀的方向（更新紀錄 018：在建圖圈沒看過的
+  房間內部或轉角，當下的畫面對不上任何關鍵幀，全域重新定位一直「PnP 內點太少」）。
+
+靜止提示（更新紀錄 018）：恢復期間送出的指令為 0 超過 settle_s 秒，就以 20 Hz（牆鐘）發布
+/ov_msckf/stationary_hint = true，OpenVINS（patches/open_vins_stationary_hint.patch）據此強制 ZUPT。
+影像雜訊讓 KLT 視差在靜止時常常 > 0.05 px，ZUPT 不觸發，停著等重新定位的 VIO 會發散（停車 60 秒漂 293 m；有提示時 6 mm）。
+只在恢復期間使用：連續 ZUPT 時 OpenVINS 會清掉那段的特徵量測，開頭靜止與每次到點停車也全程強制的話，
+起步時幾乎沒有視覺約束，位姿會跳（demo_interior8 起步跳 0.84 m；沒有提示時起步最大單步 0.07–0.16 m）。
 
 注意：OpenVINS 原版在「靜止中初始化、之後一直 ZUPT」時不會發布位姿（initialized() 要等第一次 MSCKF 更新），
 恢復時車子是停著的，需要 patches/open_vins_zupt_output.patch。
@@ -30,6 +39,7 @@ from geometry_msgs.msg import Twist
 from nav2_msgs.srv import ClearEntireCostmap
 from nav_msgs.msg import Odometry
 from rcl_interfaces.msg import ParameterDescriptor
+from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, Empty, String
@@ -71,6 +81,35 @@ class SpeedMismatchDetector:
         return mean_vio - mean_cmd > self.margin
 
 
+def scan_command(elapsed: float, after_s: float, turn_s: float, pause_s: float, max_steps: int, rate: float) -> float:
+    """恢復掃描在 VIO 重新輸出後 elapsed 秒時的角速度：先停 after_s 秒，之後「轉 turn_s 秒、停 pause_s 秒」重複 max_steps 次。"""
+    if elapsed < after_s:
+        return 0.0
+    k, phase = divmod(elapsed - after_s, turn_s + pause_s)
+    return rate if k < max_steps and phase < turn_s else 0.0
+
+
+class StationaryTracker:
+    """依實際送出的速度指令判斷車子是否確定靜止：指令歸零後已持續 settle_s 秒（等車子減速停下）。
+    還沒送過任何非 0 指令時視為靜止（車子沒被命令動過）。"""
+
+    def __init__(self, settle_s: float = 0.5, eps: float = 1e-3):
+        self.settle_s, self.eps = settle_s, eps
+        self.moving = False
+        self.zero_since = None     # 指令從非 0 變成 0 的時刻；None 表示從沒動過
+
+    def on_command(self, t: float, linear: float, angular: float) -> None:
+        moving = abs(linear) > self.eps or abs(angular) > self.eps
+        if self.moving and not moving:
+            self.zero_since = t
+        self.moving = moving
+
+    def stationary(self, t: float) -> bool:
+        if self.moving:
+            return False
+        return self.zero_since is None or t - self.zero_since >= self.settle_s
+
+
 def kill_matching(match: str, sig: int = signal.SIGTERM) -> list[int]:
     """結束命令列含 run_subscribe_msckf 與 match 的程序。
     不用 pkill -f：本節點的參數也含同一個設定檔路徑，會把自己一起殺掉。"""
@@ -110,7 +149,13 @@ class VioGuard(Node):
         self.declare_parameter("stale_s", 1.0)
         self.declare_parameter("openvins_match", "")   # pkill -f 用的字串（例如這次的 estimator_config 路徑）
         self.declare_parameter("startup_grace_s", 20.0)
-        self.declare_parameter("recover_timeout_s", 60.0)   # 恢復期間這麼久沒重新錨定，就再重啟一次 OpenVINS
+        self.declare_parameter("stationary_settle_s", 0.5)   # 指令歸零後多久才算確定靜止（車子減速時間）
+        self.declare_parameter("recover_timeout_s", 120.0)   # 恢復期間這麼久沒重新錨定，就再重啟一次 OpenVINS（要夠掃描一圈）
+        self.declare_parameter("scan_after_s", 8.0)
+        self.declare_parameter("scan_turn_s", 1.3)
+        self.declare_parameter("scan_rate", 0.4)            # rad/s；每次約 30°
+        self.declare_parameter("scan_pause_s", 4.0)
+        self.declare_parameter("scan_steps", 12)
         # 測試用：導航開始後幾秒強制觸發一次失效。允許整數或浮點數（命令列傳 40 會被當成整數）
         self.declare_parameter("test_fault_after_nav_s", -1.0, ParameterDescriptor(dynamic_typing=True))
         # 測試用：節點啟動（建圖圈開始）後幾秒強制觸發一次失效，測建圖圈中的恢復
@@ -119,6 +164,8 @@ class VioGuard(Node):
         self.detector = SpeedMismatchDetector(g("window_s"), g("margin_mps"))
         self.stale_s, self.match, self.grace = g("stale_s"), g("openvins_match"), g("startup_grace_s")
         self.recover_timeout = g("recover_timeout_s")
+        self.scan = (g("scan_after_s"), g("scan_turn_s"), g("scan_pause_s"), int(g("scan_steps")), g("scan_rate"))
+        self.vio_back = None   # 恢復期間新的 VIO 第一次輸出的時間
         self.recover_started = None
         self.test_fault_after = float(g("test_fault_after_nav_s"))
         self.test_fault_start = float(g("test_fault_after_start_s"))
@@ -128,6 +175,10 @@ class VioGuard(Node):
         self.started = None
         self.faults = 0
         self.pub = self.create_publisher(Twist, "/cmd_vel", 10)
+        self.stationary = StationaryTracker(g("stationary_settle_s"))
+        self.hint_pub = self.create_publisher(Bool, "/ov_msckf/stationary_hint", 10)
+        # 牆鐘計時：模擬比即時慢時，模擬時間的計時器會讓提示間隔超過 OpenVINS 的 0.3 s 有效期
+        self.create_timer(0.05, self.publish_hint, clock=Clock(clock_type=ClockType.STEADY_TIME))
         self.reset_pub = self.create_publisher(Empty, "/vio_guard/reset", 10)
         # 狀態用 transient local：晚訂閱的節點（例如目標執行器）也能拿到最新狀態
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
@@ -147,16 +198,29 @@ class VioGuard(Node):
     def on_odom(self, msg: Odometry) -> None:
         t = self.now()
         self.last_vio = t
+        # 剛判定失效時舊的 OpenVINS 可能還送出最後幾筆，2 秒後的才算新的 VIO
+        if self.state == "recovering" and self.vio_back is None and t - self.recover_started > 2.0:
+            self.vio_back = t
         v = msg.twist.twist.linear
         if self.state == "ok":
             self.detector.add_vio(t, (v.x ** 2 + v.y ** 2) ** 0.5)
 
+    def send(self, msg: Twist) -> None:
+        self.stationary.on_command(self.now(), msg.linear.x, msg.angular.z)
+        if self.stationary.moving:
+            self.hint_pub.publish(Bool(data=False))   # 要動了：立刻撤銷，不等下一次計時器
+        self.pub.publish(msg)
+
+    def publish_hint(self) -> None:
+        if self.now() > 0:
+            hint = self.state == "recovering" and self.stationary.stationary(self.now())
+            self.hint_pub.publish(Bool(data=hint))
+
     def on_cmd(self, msg: Twist) -> None:
         if self.state != "ok":
-            self.pub.publish(Twist())
-            return
+            return   # 恢復期間的指令由 tick 發出（停車或掃描）
         self.detector.add_cmd(self.now(), abs(msg.linear.x))
-        self.pub.publish(msg)
+        self.send(msg)
 
     def on_anchored(self, msg: Bool) -> None:
         if msg.data and self.state == "recovering":
@@ -177,6 +241,12 @@ class VioGuard(Node):
         if self.state == "recovering" and t - self.recover_started > self.recover_timeout:
             self.trigger(f"{self.recover_timeout:.0f} 秒內沒有重新錨定")
             return
+        if self.state == "recovering":
+            cmd = Twist()
+            if self.vio_back is not None:
+                cmd.angular.z = scan_command(t - self.vio_back, *self.scan)
+            self.send(cmd)
+            return
         if self.state != "ok" or t - self.started < self.grace:
             return
         if (self.test_fault_after >= 0 and self.nav_started is not None
@@ -196,8 +266,9 @@ class VioGuard(Node):
         self.faults += 1
         self.state = "recovering"
         self.recover_started = self.now()
+        self.vio_back = None
         self.state_pub.publish(String(data=self.state))   # 立刻通知，不等下一個 tick
-        self.pub.publish(Twist())
+        self.send(Twist())
         self.get_logger().error(f"{reason}，判定 VIO 失效（第 {self.faults} 次）：停車並重啟 OpenVINS")
         self.reset_pub.publish(Empty())
         if self.match:

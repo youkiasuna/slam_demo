@@ -192,11 +192,33 @@ collision_monitor:
     base_shift_correction: false
     stop_pub_timeout: 2.0
     polygons: ["StopZone", "SlowZone"]
+    # 依速度切換形狀：前進時是車前 0.45 m；原地旋轉時只看車身本身（差速車原地轉不會掃到車身外）。
+    # 原本固定的停止區連原地旋轉也擋：恢復掃描或重新錨定後車頭朝向任意，前方 0.45 m 內剛好有障礙物時，
+    # 控制器要原地轉向路線卻一直被擋，卡住整個目標的時間（demo_interior6，更新紀錄 018）。
     StopZone:
-      type: polygon
-      points: "[[0.45, 0.22], [0.45, -0.22], [0.10, -0.22], [0.10, 0.22]]"   # 比車身（半寬 0.16）寬
+      type: velocity_polygon
       action_type: stop
       min_points: 4
+      holonomic: false
+      velocity_polygons: ["rotation", "forward", "backward"]
+      rotation:
+        points: "[[0.22, 0.17], [0.22, -0.17], [-0.22, -0.17], [-0.22, 0.17]]"   # 車身（footprint 外擴 1 cm）
+        linear_min: -0.02
+        linear_max: 0.02
+        theta_min: -2.0
+        theta_max: 2.0
+      forward:
+        points: "[[0.45, 0.22], [0.45, -0.22], [0.10, -0.22], [0.10, 0.22]]"   # 比車身（半寬 0.16）寬
+        linear_min: 0.02
+        linear_max: 1.0
+        theta_min: -2.0
+        theta_max: 2.0
+      backward:
+        points: "[[-0.10, 0.22], [-0.10, -0.22], [-0.45, -0.22], [-0.45, 0.22]]"
+        linear_min: -1.0
+        linear_max: -0.02
+        theta_min: -2.0
+        theta_max: 2.0
       visualize: true
       polygon_pub_topic: polygon_stop
       enabled: true

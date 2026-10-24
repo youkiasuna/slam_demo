@@ -225,3 +225,86 @@ def test_rollback_keyframes_drops_recent_and_rewinds_distance():
     assert [kf.stamp for kf in kept] == [10.0, 11.0, 12.0, 13.0, 14.0]
     assert traveled == pytest.approx(1.2)
     assert rollback_keyframes(kfs, cutoff=5.0) == ([], 0.0)
+
+
+def test_stationary_tracker():
+    from nav.vio_guard import StationaryTracker
+
+    st = StationaryTracker(settle_s=0.5)
+    assert st.stationary(0.0)                      # 還沒送過指令
+    st.on_command(1.0, 0.2, 0.0)
+    assert not st.stationary(1.0)
+    st.on_command(2.0, 0.0, 0.0)                   # 剛歸零：還在減速
+    assert not st.stationary(2.3)
+    assert st.stationary(2.6)
+    st.on_command(3.0, 0.0, 0.4)                   # 原地轉也是在動
+    assert not st.stationary(10.0)
+    st.on_command(4.0, 0.0, 0.0)
+    assert st.stationary(4.6)
+
+
+def test_multiview_anchor_recovers_pose_from_rotating_views():
+    """原地掃描：VIO 給準確的相對位姿，多個方向的對應點（含 20% 錯誤匹配）一起解出錨點。"""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import frames
+    import cv2
+    from nav.relocalizer import multiview_anchor, project
+
+    rng = np.random.default_rng(0)
+    intr = np.array([[468.0, 0, 320.0], [0, 468.0, 240.0], [0, 0, 1]])
+    ang = rng.uniform(-np.pi, np.pi, 600)                     # 房間四周的牆上的點（距離 2.5–4 m）
+    rad = rng.uniform(2.5, 4.0, 600)
+    pts_map = np.stack([rad * np.cos(ang), rad * np.sin(ang), rng.uniform(0.05, 1.5, 600)], axis=1)
+    # map → odom：重新初始化的 VIO 重力方向和地圖差約 1°（roll、pitch）
+    tilt, _ = cv2.Rodrigues(np.radians([0.8, -0.6, 0.0]))
+    true = se3(rot_z(0.4) @ tilt, (0.5, -0.3, 0.02))
+    views = []
+    for heading in np.radians([0, 30, 60, 90]):
+        t_odom_base = se3(rot_z(heading), (0.0, 0.0, 0.0))
+        t_base_cam = se3(frames.R_BASE_OPTICAL, (0.1, 0.0, 0.16))
+        t_odom_cam = t_odom_base @ t_base_cam
+        uv, z = project(np.linalg.inv(true @ t_odom_cam), pts_map, intr)
+        vis = (z > 0.1) & (uv[:, 0] > 0) & (uv[:, 0] < 640) & (uv[:, 1] > 0) & (uv[:, 1] < 480)
+        p, u = pts_map[vis], uv[vis] + rng.normal(0, 0.5, (int(vis.sum()), 2))
+        bad = rng.random(len(u)) < 0.2
+        u[bad] = rng.uniform([0, 0], [640, 480], (int(bad.sum()), 2))
+        views.append((t_odom_cam, p, u))
+    est, n_inl, rms, sigma = multiview_anchor(views, intr, [se3(rot_z(0.4 + np.radians(10)), (0.9, -0.1, 0.0))])
+    assert np.linalg.norm(est[:2, 3] - true[:2, 3]) < 0.02
+    assert abs(yaw_of(est[:3, :3]) - 0.4) < np.radians(0.3)
+    assert rms < 1.5 and n_inl > 0.7 * sum(len(u) for _, _, u in views)
+    assert max(sigma[:2]) < 0.02                                # 視角涵蓋 90°、地標分散：解很確定
+
+    # 地標全在同一個方向、很遠、視角只差 10°：沿視線方向的位置幾乎不可觀，標準差要反映出來
+    far = np.stack([rng.uniform(7.0, 9.0, 300), rng.uniform(-1.0, 1.0, 300), rng.uniform(0.05, 1.5, 300)], axis=1)
+    narrow = []
+    for heading in np.radians([0, 10]):
+        t_odom_cam = se3(rot_z(heading), (0.0, 0.0, 0.0)) @ se3(frames.R_BASE_OPTICAL, (0.1, 0.0, 0.16))
+        uv, z = project(np.linalg.inv(true @ t_odom_cam), far, intr)
+        vis = (z > 0.1) & (uv[:, 0] > 0) & (uv[:, 0] < 640) & (uv[:, 1] > 0) & (uv[:, 1] < 480)
+        narrow.append((t_odom_cam, far[vis], uv[vis] + rng.normal(0, 0.5, (int(vis.sum()), 2))))
+    _, _, _, sigma_narrow = multiview_anchor(narrow, intr, [true])
+    assert max(sigma_narrow[:2]) > 5 * max(sigma[:2])
+
+def test_scan_command_timeline():
+    from nav.vio_guard import scan_command
+
+    args = (8.0, 1.3, 4.0, 12, 0.4)
+    assert scan_command(0.0, *args) == 0.0 and scan_command(7.9, *args) == 0.0     # 先停著讓 VIO、重新定位試試看
+    assert scan_command(8.5, *args) == 0.4                                         # 第 1 次轉
+    assert scan_command(10.0, *args) == 0.0                                        # 停下來比對
+    assert scan_command(8.0 + 5.3 + 0.5, *args) == 0.4                             # 第 2 次轉
+    assert scan_command(8.0 + 12 * 5.3 + 0.5, *args) == 0.0                        # 轉滿一圈後停住
+
+
+def test_occupied_near():
+    from nav.relocalizer import occupied_near
+
+    grid = np.zeros((40, 40), np.int8)
+    grid[20, 25] = 100                                   # 格子 (i=25, j=20) → 世界 (1.25, 1.0)，解析度 0.05、原點 (0, 0)
+    assert occupied_near(grid, (0.0, 0.0), 0.05, (1.25, 1.0), 0.12)
+    assert occupied_near(grid, (0.0, 0.0), 0.05, (1.15, 1.0), 0.12)   # 2 格外，在半徑內
+    assert not occupied_near(grid, (0.0, 0.0), 0.05, (0.9, 1.0), 0.12)
+    grid[5, 5] = -1                                      # unknown 不算
+    assert not occupied_near(grid, (0.0, 0.0), 0.05, (0.25, 0.25), 0.12)
+    assert not occupied_near(grid, (0.0, 0.0), 0.05, (-5.0, -5.0), 0.12)  # 地圖外
