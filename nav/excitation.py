@@ -23,17 +23,21 @@ def excitation_factor(t: float, amplitude: float, period: float) -> float:
     return 1.0 + amplitude * math.sin(2 * math.pi * t / period)
 
 
-def excite(linear: float, angular: float, k: float, floor: float) -> tuple[float, float]:
+def excite(linear: float, angular: float, k: float, floor: float, max_angular: float = 0.8) -> tuple[float, float]:
     """先把速度提高到下限，再乘激勵係數 k：低速時仍有加減速。"""
-    v, w = apply_floor(linear, angular, floor)
+    v, w = apply_floor(linear, angular, floor, max_angular)
     return v * k, w * k
 
 
-def apply_floor(linear: float, angular: float, floor: float) -> tuple[float, float]:
-    """|linear| < floor 時把線速度與角速度等比例放大到 |linear| = floor。"""
+def apply_floor(linear: float, angular: float, floor: float, max_angular: float = 0.8) -> tuple[float, float]:
+    """|linear| < floor 時把線速度與角速度等比例放大到 |linear| = floor，但放大後的 |角速度| 不超過
+    max(max_angular, 原本的 |角速度|)。MPPI 常給「小線速度 + 大角速度」（0.03 m/s、0.8 rad/s），等比例放大到 0.10 m/s 時
+    角速度變成 2.7 rad/s，超出車子能力與 collision monitor 速度多邊形的範圍（b8mppi_gt1 擦撞，更新紀錄 022）。"""
     if linear == 0.0 or abs(linear) >= floor:
         return linear, angular
     s = floor / abs(linear)
+    if angular != 0.0:
+        s = max(1.0, min(s, max(max_angular, abs(angular)) / abs(angular)))
     return linear * s, angular * s
 
 
@@ -44,8 +48,10 @@ class Excitation(Node):
         self.declare_parameter("period_s", 3.0)
         self.declare_parameter("min_linear", 0.03)
         self.declare_parameter("min_output", 0.10)   # 乘激勵前的下限：輸出在 0.05–0.15 m/s 之間變化
+        self.declare_parameter("max_angular", 0.8)   # 套下限時角速度最多放大到這裡（控制器的 wz_max / 原地旋轉速度）
         self.amplitude = self.get_parameter("amplitude").value
         self.min_output = self.get_parameter("min_output").value
+        self.max_angular = self.get_parameter("max_angular").value
         self.period = self.get_parameter("period_s").value
         self.min_linear = self.get_parameter("min_linear").value
         self.pub = self.create_publisher(Twist, "/cmd_vel_exc", 10)
@@ -56,7 +62,7 @@ class Excitation(Node):
         out.linear, out.angular = msg.linear, msg.angular
         if abs(msg.linear.x) >= self.min_linear:
             k = excitation_factor(self.get_clock().now().nanoseconds * 1e-9, self.amplitude, self.period)
-            out.linear.x, out.angular.z = excite(msg.linear.x, msg.angular.z, k, self.min_output)
+            out.linear.x, out.angular.z = excite(msg.linear.x, msg.angular.z, k, self.min_output, self.max_angular)
         self.pub.publish(out)
 
 

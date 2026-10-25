@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 階段 4 閉環測試：Gazebo → OpenVINS（即時）→ TF 橋接 → 即時建圖 → 建圖圈 → Nav2 導航到多個目標 → 評估。
 # 在 pixi 環境內執行：pixi run nav-sim
-# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）TEST_MAP_FAULT_S（同上，建圖圈開始後幾秒）ALLOW_UNKNOWN（1 規劃可穿過未知區）RUN_NAME FORCE_GPU
+# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）TEST_MAP_FAULT_S（同上，建圖圈開始後幾秒）ALLOW_UNKNOWN（1 規劃可穿過未知區）CONTROLLER（rpp 或 mppi）STATIC_LAYER（0：全域 costmap 不用靜態地圖）RUN_NAME FORCE_GPU
 #
 # 真值的用途只有兩個：建圖圈用它開車（代替實際上人工遙控繞場）、事後評估。
 # SLAM、建圖、Nav2 都只看相機與 IMU。
@@ -161,6 +161,15 @@ sed "s|__BT_XML__|$ROOT/nav/config/navigate_to_pose.xml|" "$ROOT/nav/config/nav2
 if [[ "${ALLOW_UNKNOWN:-0}" == 1 ]]; then
   # 探索式導航：路線可以穿過建圖圈沒看過的區域，邊走邊由即時深度補上障礙物、重新規劃
   sed -i "s|      allow_unknown: false|      allow_unknown: true|" "$RUN/nav2_params.yaml"
+fi
+if [[ "${STATIC_LAYER:-1}" == 0 ]]; then
+  # 全域 costmap 不用建圖圈的靜態地圖，只用即時深度累積的障礙物：定位有 0.2–0.45 m 誤差時，靜態地圖與即時觀測的同一個
+  # 障礙物在 costmap 上出現兩次，窄道被擠到不能走，RPP 一直「collision ahead」（更新紀錄 022）
+  sed -i 's|      plugins: \["static_layer", "obstacle_layer", "inflation_layer"\]|      plugins: ["obstacle_layer", "inflation_layer"]|' "$RUN/nav2_params.yaml"
+fi
+if [[ "${CONTROLLER:-rpp}" == mppi ]]; then
+  # MPPI：依 local costmap 取樣軌跡，定位有誤差、路線穿過真實障礙物時可以繞開（更新紀錄 022）
+  sed -i -e "s|^    FollowPath:$|    FollowPathRPP:|" -e "s|^    FollowPathMPPI:$|    FollowPath:|" "$RUN/nav2_params.yaml"
 fi
 if [[ "$GUARD" == 1 ]]; then
   sed -i "s|    cmd_vel_out_topic: cmd_vel$|    cmd_vel_out_topic: cmd_vel_safe|" "$RUN/nav2_params.yaml"

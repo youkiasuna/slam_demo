@@ -104,6 +104,12 @@ def test_excitation_floor_keeps_curvature():
     assert v == pytest.approx(-0.08) and w == pytest.approx(0.04)
     assert apply_floor(0.15, 0.1, 0.08) == (0.15, 0.1)
     assert apply_floor(0.0, 0.5, 0.08) == (0.0, 0.5)   # 原地旋轉不動
+    v, w = apply_floor(0.03, 0.8, 0.10, max_angular=0.8)   # MPPI 的小線速度 + 大角速度：角速度不再放大
+    assert w == pytest.approx(0.8) and v == pytest.approx(0.03)
+    v, w = apply_floor(0.04, 0.3, 0.10, max_angular=0.8)   # 放大到 0.10 時角速度 0.75，還在範圍內
+    assert v == pytest.approx(0.10) and w == pytest.approx(0.75)
+    v, w = apply_floor(0.04, 0.5, 0.10, max_angular=0.8)   # 放大到角速度上限為止，曲率不變
+    assert w == pytest.approx(0.8) and w / v == pytest.approx(0.5 / 0.04)
 
 
 def test_excite_keeps_acceleration_at_low_speed():

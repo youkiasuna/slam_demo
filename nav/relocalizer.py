@@ -65,6 +65,7 @@ class Keyframe:
     traveled: float = 0.0      # 建立時建圖圈已走的距離（迴環修正的比例用）
     stamp: float = 0.0         # 影像時間戳（秒），VIO 失效回滾用
     origin: bool = False       # 出發前靜止時存的起點關鍵幀（VIO 還沒漂移，迴環修正的基準）
+    nav: bool = False          # 導航中定位可信時補存的關鍵幀（只給一般重新定位用）
 
 
 def visible_keyframes(keyframes: list[Keyframe], t_map_cam: np.ndarray, intr: np.ndarray, k: int = 4,
@@ -305,13 +306,22 @@ class Relocalizer(Node):
         p("loop_early_frac", 0.3)      # 迴環修正只比對建圖圈前段（走過距離的前 30%）的關鍵幀
         p("loop_max_m", 2.0)           # 整圈漂移超過這個值視為誤匹配
         p("rollback_s", 5.0)           # VIO 失效時丟掉這麼多秒內建立的關鍵幀（與 live_mapper 相同）
+        # 導航關鍵幀：建圖圈只繞外圈，房間內部沒有關鍵幀，一般重新定位接受率很低（b7：12/95）。一次小而一致的修正被接受後
+        # nav_kf_window_s 秒內定位可信（殘差 < 修正量），這段時間在離既有關鍵幀夠遠的地方補存（更新紀錄 022）
+        p("nav_kf_window_s", 5.0)
+        p("nav_kf_max_shift_m", 0.10)   # 0.05 m、1° 時 b10 每次只補存 1 個
+        p("nav_kf_max_deg", 2.0)
+        p("nav_kf_dist_m", 0.5)
+        p("nav_kf_max", 60)
         g = lambda name: self.get_parameter(name).value
         self.cfg = {k: g(k) for k in ("keyframe_dist_m", "keyframe_angle_deg", "localize_period_s",
                                       "min_inliers", "max_correction_m", "max_correction_deg", "smoothing",
                                       "consistency_m", "consistency_deg", "budget_base_m", "budget_per_m", "fresh_budget_per_m", "fresh_window_m",
                                       "keyframe_warmup_s", "anchor_votes", "anchor_window_s", "view_min_inliers", "mv_min_inliers",
                                       "mv_min_spread_deg", "mv_max_rms_px", "mv_max_sigma_m", "mv_max_sigma_deg", "anchor_free_radius_m",
-                                      "loop_early_frac", "loop_max_m")}
+                                      "loop_early_frac", "loop_max_m", "nav_kf_window_s", "nav_kf_max_shift_m",
+                                      "nav_kf_max_deg", "nav_kf_dist_m", "nav_kf_max")}
+        self.nav_kf_until = -1.0
         self.global_mode = False
         self.loop_mode = False
         self.loop_votes: list[tuple[np.ndarray, float]] = []
@@ -393,6 +403,13 @@ class Relocalizer(Node):
             self.last_vio_xy = self.keyframes[-1].t_map_cam[:2, 3].copy() if self.keyframes else None
             self.get_logger().warn(f"建圖圈中 VIO 失效：丟掉 {n - len(self.keyframes)} 個關鍵幀，"
                                    f"建圖圈距離退回 {self.traveled:.1f} m")
+        if self.localizing:   # 導航中：失效前幾秒補存的導航關鍵幀位姿是錯的
+            cutoff = self.get_clock().now().nanoseconds * 1e-9 - self.rollback_s
+            n = len(self.keyframes)
+            self.keyframes = [kf for kf in self.keyframes if not (kf.nav and kf.stamp >= cutoff)]
+            if len(self.keyframes) < n:
+                self.get_logger().warn(f"丟掉失效前 {self.rollback_s:.0f} 秒內的 {n - len(self.keyframes)} 個導航關鍵幀")
+            self.nav_kf_until = -1.0
         self.get_logger().warn("VIO 重啟：進入全域重新定位模式")
 
     def odom_camera(self, stamp) -> np.ndarray | None:
@@ -427,6 +444,8 @@ class Relocalizer(Node):
             return "沒有特徵點"
         scored = []
         for kf in self.keyframes:
+            if kf.nav:
+                continue   # 導航關鍵幀的位姿帶有導航時的定位誤差，不用來求絕對錨點
             good = [p[0] for p in self.matcher.knnMatch(desc, kf.descriptors, k=2)
                     if len(p) == 2 and p[0].distance < 0.75 * p[1].distance]
             scored.append((len(good), kf, good))
@@ -582,6 +601,8 @@ class Relocalizer(Node):
             if needs_keyframe(t_map_cam, self.last_kf_pose, self.cfg["keyframe_dist_m"], self.cfg["keyframe_angle_deg"]):
                 self.add_keyframe(gray, depth, t_map_cam, now)
             return
+        if now < self.nav_kf_until:
+            self.maybe_add_nav_keyframe(gray, depth, t_map_cam, now)
         if now - self.last_try >= self.cfg["localize_period_s"]:
             self.last_try = now
             try:
@@ -604,6 +625,20 @@ class Relocalizer(Node):
         pts_map[~valid] = np.nan
         self.keyframes.append(Keyframe(t_map_cam.copy(), uv, desc, pts_map, self.traveled, stamp))
         self.last_kf_pose = t_map_cam
+
+    def maybe_add_nav_keyframe(self, gray, depth, t_map_cam, stamp: float) -> None:
+        n_nav = sum(kf.nav for kf in self.keyframes)
+        if n_nav >= self.cfg["nav_kf_max"]:
+            return
+        here, fwd = t_map_cam[:2, 3], t_map_cam[:3, 2]
+        for kf in self.keyframes:   # 同方向、太近的已經有了
+            if np.linalg.norm(kf.t_map_cam[:2, 3] - here) < self.cfg["nav_kf_dist_m"] and float(kf.t_map_cam[:3, 2] @ fwd) > 0.7:
+                return
+        n = len(self.keyframes)
+        self.add_keyframe(gray, depth, t_map_cam, stamp)
+        if len(self.keyframes) > n:
+            self.keyframes[-1].nav = True
+            self.get_logger().info(f"補存導航關鍵幀（第 {n_nav + 1} 個）於 ({here[0]:.2f}, {here[1]:.2f})")
 
     def pnp(self, gray, keyframes: list[Keyframe]) -> tuple[np.ndarray, int] | None:
         """當下影像對指定關鍵幀做 PnP，回傳 (T_map_cam, 內點數)。"""
@@ -782,6 +817,8 @@ class Relocalizer(Node):
         self.pub.publish(msg)
         self.get_logger().info(f"重新定位：修正 {shift:.2f} m、{dyaw:.1f}°（內點 {len(idx)}，"
                                f"累計接受 {self.stats['accepted']}/{self.stats['attempts']}）")
+        if shift < self.cfg["nav_kf_max_shift_m"] and dyaw < self.cfg["nav_kf_max_deg"]:
+            self.nav_kf_until = stamp.sec + stamp.nanosec * 1e-9 + self.cfg["nav_kf_window_s"]
         return "接受"
 
 

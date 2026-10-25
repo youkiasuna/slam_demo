@@ -2,6 +2,8 @@
 <!--
   slam_demo 版：由 Nav2 預設 navigate_to_pose_w_replanning_and_recovery 修改。
   恢復動作拿掉倒車（相機只看前方，倒車等於盲退）、原地轉改為 0.8 rad（讓相機掃一下周圍更新障礙層）。
+  加回很短的倒車（0.15 m、0.05 m/s）：定位有誤差時車子可能停在離障礙物幾公分的地方（b10navkf_gt3 車頭離障礙物轉角 0.06 m），
+  RPP 不倒車、原地轉會掃到轉角，只能卡住；剛開過來的路相機看過、local costmap 還記得，退一小段風險低（更新紀錄 022）。
 
   This Behavior Tree replans the global path periodically at 1 Hz and it also has
   recovery actions specific to planning / control as well as general system issues.
@@ -43,6 +45,7 @@
               <ClearEntireCostmap name="ClearGlobalCostmap-Subtree" service_name="global_costmap/clear_entirely_global_costmap"/>
             </Sequence>
             <Spin spin_dist="0.8" error_code_id="{spin_error_code}"/>
+            <BackUp backup_dist="0.15" backup_speed="0.05" error_code_id="{backup_error_code}"/>
             <Wait wait_duration="3.0"/>
             
           </RoundRobin>

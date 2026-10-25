@@ -63,6 +63,57 @@ controller_server:
       allow_reversing: false
       max_angular_accel: 2.0
       transform_tolerance: 0.2
+    # CONTROLLER=mppi 時 run_nav_sim.sh 把這段改名成 FollowPath（RPP 那段改成 FollowPathRPP）。
+    # RPP 只會跟著路線走：路線在靜態地圖上規劃，定位有 0.2–0.45 m 誤差時，窄道裡路線轉到 odom 會穿過 local costmap 上
+    # 真實的障礙物，RPP 就一直「collision ahead」停住（b6_gt2/gt4、b7_gt2/gt4）。MPPI 依 local costmap 取樣軌跡，
+    # 路線被擋住時（PathAlignCritic 的 max_path_occupancy_ratio）可以偏離路線繞開（更新紀錄 022）。
+    FollowPathMPPI:
+      plugin: "nav2_mppi_controller::MPPIController"
+      time_steps: 56
+      model_dt: 0.05
+      batch_size: 1000            # 這台機器 CPU 是瓶頸，預設 2000 減半
+      iteration_count: 1
+      vx_std: 0.2
+      vy_std: 0.2
+      wz_std: 0.4
+      vx_max: 0.18                # 和 RPP 的 desired_linear_vel 相同，速度激勵的範圍不變
+      vx_min: -0.08
+      vy_max: 0.0
+      wz_max: 0.8
+      ax_max: 1.0
+      ax_min: -1.0
+      az_max: 2.0
+      temperature: 0.3
+      gamma: 0.015
+      motion_model: "DiffDrive"
+      prune_distance: 1.5
+      transform_tolerance: 0.2
+      regenerate_noises: true
+      visualize: false
+      critics: ["ConstraintCritic", "CostCritic", "GoalCritic", "PathAlignCritic", "PathFollowCritic", "PathAngleCritic", "PreferForwardCritic"]
+      ConstraintCritic: {enabled: true, cost_power: 1, cost_weight: 4.0}
+      CostCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 3.81
+        critical_cost: 300.0
+        consider_footprint: true
+        collision_cost: 1000000.0
+        near_goal_distance: 0.5
+        trajectory_point_step: 2
+      GoalCritic: {enabled: true, cost_power: 1, cost_weight: 5.0, threshold_to_consider: 1.0}
+      PathAlignCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 14.0
+        max_path_occupancy_ratio: 0.05
+        trajectory_point_step: 4
+        threshold_to_consider: 0.5
+        offset_from_furthest: 20
+        use_path_orientations: false
+      PathFollowCritic: {enabled: true, cost_power: 1, cost_weight: 5.0, offset_from_furthest: 5, threshold_to_consider: 1.0}
+      PathAngleCritic: {enabled: true, cost_power: 1, cost_weight: 2.0, offset_from_furthest: 4, threshold_to_consider: 0.5, max_angle_to_furthest: 1.0, mode: 0}
+      PreferForwardCritic: {enabled: true, cost_power: 1, cost_weight: 5.0, threshold_to_consider: 0.5}
 
 local_costmap:
   local_costmap:
@@ -115,6 +166,11 @@ global_costmap:
       resolution: 0.05
       track_unknown_space: true
       transform_tolerance: 0.3
+      # 有 static_layer 時大小跟著地圖；STATIC_LAYER=0（run_nav_sim.sh）拿掉時用下面的固定範圍（房間 ±4 m 外加 0.5 m）
+      width: 9
+      height: 9
+      origin_x: -4.5
+      origin_y: -4.5
       plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
@@ -208,20 +264,20 @@ collision_monitor:
         points: "[[0.22, 0.17], [0.22, -0.17], [-0.22, -0.17], [-0.22, 0.17]]"   # 車身（footprint 外擴 1 cm）
         linear_min: -0.02
         linear_max: 0.02
-        theta_min: -2.0
-        theta_max: 2.0
+        theta_min: -10.0   # 涵蓋所有角速度：不在任何速度多邊形範圍內時停止區不作用（更新紀錄 022）
+        theta_max: 10.0
       forward:
         points: "[[0.24, 0.17], [0.24, -0.17], [0.10, -0.17], [0.10, 0.17]]"   # 車頭（0.21）外 3 cm，最後防線
         linear_min: 0.02
         linear_max: 1.0
-        theta_min: -2.0
-        theta_max: 2.0
+        theta_min: -10.0   # 涵蓋所有角速度：不在任何速度多邊形範圍內時停止區不作用（更新紀錄 022）
+        theta_max: 10.0
       backward:
         points: "[[-0.10, 0.22], [-0.10, -0.22], [-0.45, -0.22], [-0.45, 0.22]]"
         linear_min: -1.0
         linear_max: -0.02
-        theta_min: -2.0
-        theta_max: 2.0
+        theta_min: -10.0   # 涵蓋所有角速度：不在任何速度多邊形範圍內時停止區不作用（更新紀錄 022）
+        theta_max: 10.0
       visualize: true
       polygon_pub_topic: polygon_stop
       enabled: true
