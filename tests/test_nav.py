@@ -477,6 +477,55 @@ def test_warmup_route_stays_near_start_corner():
     assert np.all(np.abs(path - [-r, -r]).max(axis=1) <= 1.55)     # 不離開出發角 1.5 m 外
 
 
+def test_nearest_lethal_m():
+    from nav.vio_guard import nearest_lethal_m
+
+    w = h = 61
+    grid = np.zeros((h, w), np.int16)
+    assert nearest_lethal_m(grid.ravel(), w, h, 0.05) == float("inf")
+    grid[30, 36] = 100                                   # 中心右邊 6 格
+    grid[30, 20] = 99                                    # 內切（99）不算
+    assert nearest_lethal_m(grid.ravel(), w, h, 0.05) == pytest.approx(0.30)
+
+
+def test_rear_clear_and_clearance():
+    from nav.vio_guard import clearance_from, lethal_points, rear_clear
+
+    w = h = 60
+    grid = np.zeros((h, w), np.int16)
+    grid[30, 36] = 100                                   # 車子 (0, 0) 前方 0.325 m（格心）
+    pts = lethal_points(grid.ravel(), w, h, 0.05, (-1.5, -1.5))
+    assert clearance_from(pts, (0.0, 0.0)) == pytest.approx(0.3354, abs=0.01)
+    assert rear_clear(pts, (0.0, 0.0), 0.0, 0.2)        # 朝 +x：障礙物在前方，後面空
+    assert not rear_clear(pts, (0.0, 0.0), np.pi, 0.2)  # 朝 −x：障礙物在車尾後方
+    assert clearance_from(pts, (-0.2, 0.0)) > clearance_from(pts, (0.0, 0.0))
+    assert clearance_from(lethal_points(np.zeros(w * h), w, h, 0.05, (0, 0)), (0, 0)) == float("inf")
+
+
+def test_cam_heading_and_angle_diff():
+    sys.path.insert(0, str(ROOT / "tools"))
+    import frames
+    from nav.relocalizer import angle_diff_deg, cam_heading
+
+    for yaw in (0.0, 1.0, -2.5):
+        t = se3(rot_z(yaw), (0.0, 0.0, 0.0)) @ se3(frames.R_BASE_OPTICAL, (0.1, 0.0, 0.16))
+        assert cam_heading(t) == pytest.approx(yaw)        # 光學座標 z 朝車頭方向
+    assert angle_diff_deg(np.radians(179), np.radians(-179)) == pytest.approx(2.0)
+    assert angle_diff_deg(0.0, np.radians(94)) == pytest.approx(94.0)
+
+
+def test_starts_new_vio():
+    from nav.relocalizer import starts_new_vio
+
+    # b21_s3：310.2 判定失效，舊的 OpenVINS 又發到 310.40；新的 316.01 才有第一筆
+    assert not starts_new_vio(310.35, 310.40, 310.2)      # 舊 VIO 收到結束訊號後的連續位姿
+    assert starts_new_vio(310.40, 316.01, 310.2)          # 新 VIO 初始化後的第一筆
+    assert starts_new_vio(300.0, 305.0, 304.0)            # 舊 VIO 失效前就停了
+    assert not starts_new_vio(290.0, 300.0, 304.0)        # 失效前的舊位姿
+    assert starts_new_vio(None, 5.0, 4.0)
+
+
+
 def test_occupied_near():
     from nav.relocalizer import occupied_near
 

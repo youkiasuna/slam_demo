@@ -33,6 +33,7 @@ VIO 估計的速度在 6 秒內從 0.07 線性增加到 0.24 m/s（真值 0）�
 
 from __future__ import annotations
 
+import math
 import os
 import signal
 from collections import deque
@@ -41,7 +42,7 @@ from pathlib import Path
 import rclpy
 from geometry_msgs.msg import Twist
 from nav2_msgs.srv import ClearEntireCostmap
-from nav_msgs.msg import Odometry
+from nav_msgs.msg import OccupancyGrid, Odometry
 from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
@@ -139,6 +140,50 @@ def recovery_turn(t: float, recover_started: float, vio_back: float | None, blin
     return 0.0
 
 
+def nearest_lethal_m(data, width: int, height: int, resolution: float) -> float:
+    """rolling window local costmap（OccupancyGrid，車子在中心）上，中心到最近致命格（100）的距離；沒有則 inf。"""
+    import numpy as np
+
+    g = np.asarray(data, dtype=np.int16).reshape(height, width)
+    rows, cols = np.nonzero(g == 100)
+    if len(rows) == 0:
+        return float("inf")
+    return float(np.min(np.hypot(rows - (height - 1) / 2, cols - (width - 1) / 2)) * resolution)
+
+
+def lethal_points(data, width: int, height: int, resolution: float, origin_xy):
+    """OccupancyGrid 致命格（100）的中心座標 (N, 2)。"""
+    import numpy as np
+
+    g = np.asarray(data, dtype=np.int16).reshape(height, width)
+    rows, cols = np.nonzero(g == 100)
+    return np.stack([origin_xy[0] + (cols + 0.5) * resolution, origin_xy[1] + (rows + 0.5) * resolution], axis=1)
+
+
+def clearance_from(points, xy) -> float:
+    import numpy as np
+
+    if len(points) == 0:
+        return float("inf")
+    return float(np.min(np.hypot(points[:, 0] - xy[0], points[:, 1] - xy[1])))
+
+
+def rear_clear(points, xy, yaw: float, dist: float, body_back: float = 0.21, half_width: float = 0.19,
+               margin: float = 0.03) -> bool:
+    """往後退 dist 公尺時車尾掃過的矩形（車子座標 x ∈ [−body_back − dist − margin, 0]、|y| ≤ half_width）內沒有致命格。"""
+    import math
+
+    import numpy as np
+
+    if len(points) == 0:
+        return True
+    c, s = math.cos(yaw), math.sin(yaw)
+    d = points - np.asarray(xy)
+    x, y = d[:, 0] * c + d[:, 1] * s, -d[:, 0] * s + d[:, 1] * c
+    inside = (x <= 0.0) & (x >= -(body_back + dist + margin)) & (np.abs(y) <= half_width)
+    return not bool(inside.any())
+
+
 class StationaryTracker:
     """依實際送出的速度指令判斷車子是否確定靜止：指令歸零後已持續 settle_s 秒（等車子減速停下）。
     還沒送過任何非 0 指令時視為靜止（車子沒被命令動過）。"""
@@ -224,6 +269,13 @@ class VioGuard(Node):
         self.declare_parameter("scan_pause_s", 4.0)
         self.declare_parameter("scan_steps", 12)
         self.declare_parameter("blind_scan_after_s", 15.0)   # 重啟後這麼久 VIO 還沒輸出就直接掃描
+        # 原地掃描前要求車身旋轉半徑（矩形半對角線 0.27 m）+ 餘量內沒有障礙物。掃描指令直接發 /cmd_vel、不經過
+        # collision monitor：b16/b17 換場景的接觸樣本大多（215/329、625/670、100/100）發生在恢復期間（更新紀錄 024）
+        self.declare_parameter("scan_clearance_m", 0.32)
+        # 太靠近障礙物不能掃描時先倒退這麼遠（車尾那一側在失效當下的 local costmap 上要是空的），再看能不能掃描。
+        # 只停著不掃描的話，正對近距離障礙物時 OpenVINS 常常初始化不了（b18b_s3：離障礙物 0.23 m，連續 6 次重啟）
+        # 預設關閉：b18c_s57 倒退時撞到車後的障礙物（local costmap 不記錄未知區、VIO 發散時朝向也可能不準，判斷不可靠）
+        self.declare_parameter("backup_m", 0.0)
         # 測試用：導航開始後幾秒強制觸發一次失效。允許整數或浮點數（命令列傳 40 會被當成整數）
         self.declare_parameter("test_fault_after_nav_s", -1.0, ParameterDescriptor(dynamic_typing=True))
         # 測試用：節點啟動（建圖圈開始）後幾秒強制觸發一次失效，測建圖圈中的恢復
@@ -235,6 +287,13 @@ class VioGuard(Node):
         self.recover_timeout = g("recover_timeout_s")
         self.scan = (g("scan_after_s"), g("scan_turn_s"), g("scan_pause_s"), int(g("scan_steps")), g("scan_rate"))
         self.blind_scan_after = g("blind_scan_after_s")
+        self.scan_clearance = g("scan_clearance_m")
+        self.backup_m = g("backup_m")
+        self.backup_window = None   # (開始, 結束) 時間；None 表示不倒退
+        self.last_pose_xyyaw = None
+        self.local_costmap = None
+        self.scan_allowed = True
+        self.create_subscription(OccupancyGrid, "/local_costmap/costmap", lambda m: setattr(self, "local_costmap", m), 1)
         self.vio_back = None   # 恢復期間新的 VIO 第一次輸出的時間
         self.blind_logged = False
         self.recover_started = None
@@ -277,6 +336,10 @@ class VioGuard(Node):
             self.vio_back = t
         v = msg.twist.twist.linear
         self.vio_speed = (v.x ** 2 + v.y ** 2) ** 0.5
+        if self.state == "ok":
+            q = msg.pose.pose.orientation
+            yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y ** 2 + q.z ** 2))
+            self.last_pose_xyyaw = (msg.pose.pose.position.x, msg.pose.pose.position.y, yaw)
         if self.state == "ok":
             self.detector.add_vio(t, (v.x ** 2 + v.y ** 2) ** 0.5)
             self.slow_detector.add_vio(t, (v.x ** 2 + v.y ** 2) ** 0.5)
@@ -328,7 +391,15 @@ class VioGuard(Node):
             return
         if self.state == "recovering":
             cmd = Twist()
-            cmd.angular.z = recovery_turn(t, self.recover_started, self.vio_back, self.blind_scan_after, self.scan)
+            scan_t0 = self.recover_started
+            if self.backup_window is not None:
+                b0, b1 = self.backup_window
+                if b0 <= t < b1:
+                    cmd.linear.x = -self.backup_m / (b1 - b0)
+                scan_t0 = b1   # 倒退完才開始掃描的時間軸
+            if self.scan_allowed and t >= scan_t0:
+                vio_back = None if self.vio_back is None else max(self.vio_back, scan_t0)
+                cmd.angular.z = recovery_turn(t, scan_t0, vio_back, self.blind_scan_after, self.scan)
             if self.vio_back is None and cmd.angular.z != 0.0 and not self.blind_logged:
                 self.blind_logged = True
                 self.get_logger().warn(f"重啟 {self.blind_scan_after:.0f} 秒後還沒有 VIO 位姿：直接原地掃描找有紋理的方向")
@@ -358,6 +429,28 @@ class VioGuard(Node):
         self.vio_back = None
         self.blind_logged = False
         self.drift_latch.on = False
+        # 失效當下的 local costmap（之後 VIO 重啟、odom 換了，但車子停著，障礙物相對車子的位置不變）
+        cm = self.local_costmap
+        self.backup_window = None
+        self.scan_allowed = True
+        if cm is not None and self.last_pose_xyyaw is not None:
+            pts = lethal_points(cm.data, cm.info.width, cm.info.height, cm.info.resolution,
+                                (cm.info.origin.position.x, cm.info.origin.position.y))
+            x, y, yaw = self.last_pose_xyyaw
+            d = clearance_from(pts, (x, y))
+            if d <= self.scan_clearance and self.backup_m <= 0:
+                self.scan_allowed = False
+                self.get_logger().warn(f"車子旁邊 {d:.2f} m 有障礙物，這次恢復不做原地掃描")
+            elif d <= self.scan_clearance:
+                back_xy = (x - self.backup_m * math.cos(yaw), y - self.backup_m * math.sin(yaw))
+                d_back = clearance_from(pts, back_xy)
+                if rear_clear(pts, (x, y), yaw, self.backup_m) and d_back > self.scan_clearance:
+                    t0 = self.recover_started + 1.0
+                    self.backup_window = (t0, t0 + self.backup_m / 0.05)   # 0.05 m/s
+                    self.get_logger().warn(f"車子旁邊 {d:.2f} m 有障礙物：先倒退 {self.backup_m:.2f} m（之後 {d_back:.2f} m）再掃描")
+                else:
+                    self.scan_allowed = False
+                    self.get_logger().warn(f"車子旁邊 {d:.2f} m 有障礙物、後方也不夠空，這次恢復不做原地掃描")
         self.state_pub.publish(String(data=self.state))   # 立刻通知，不等下一個 tick
         self.send(Twist())
         self.get_logger().error(f"{reason}，判定 VIO 失效（第 {self.faults} 次）：停車並重啟 OpenVINS")

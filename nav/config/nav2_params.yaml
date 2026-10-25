@@ -150,7 +150,7 @@ local_costmap:
           expected_update_rate: 3.0   # 純相機時深度偶爾延遲超過 1 s，costmap 會被判定過期；即時安全由 collision monitor 負責
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 3.0
+        cost_scaling_factor: 1.5   # 3.0 時換場景常貼著障礙物走（b16 最小間距 0.00–0.07 m），1.5 離遠一點（更新紀錄 024）
         inflation_radius: 0.6
       always_send_full_costmap: true
 
@@ -191,7 +191,7 @@ global_costmap:
           expected_update_rate: 3.0   # 純相機時深度偶爾延遲超過 1 s，costmap 會被判定過期；即時安全由 collision monitor 負責
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 3.0
+        cost_scaling_factor: 1.5   # 3.0 時換場景常貼著障礙物走（b16 最小間距 0.00–0.07 m），1.5 離遠一點（更新紀錄 024）
         inflation_radius: 0.6
       always_send_full_costmap: true
 

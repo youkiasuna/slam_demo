@@ -193,3 +193,19 @@ def test_calibrate_camera_recovers_synthetic_intrinsics():
     assert res["cx"] == pytest.approx(322.0, abs=3.0)
     assert res["rms_px"] < 0.5
     assert board_points(cols, rows, sq)[-1, 0] == pytest.approx(8 * sq)
+
+
+def test_interior_goals_avoid_obstacles_and_corridor():
+    from interior_goals import clearance_map, pick_goals
+
+    manifest = {"seed": 0, "room_half_m": 4.0, "start_xy_yaw": [-2.8, -2.8, 1.57],
+                "loop_route_world": [[-2.8, -2.8], [-2.8, 2.8], [2.8, 2.8], [2.8, -2.8], [-2.8, -2.8]],
+                "obstacles": [{"x": 0.0, "y": 0.0, "sx": 1.0, "sy": 1.0}, {"x": 1.2, "y": -1.2, "sx": 0.6, "sy": 0.6}]}
+    goals = pick_goals(manifest, n=3, min_clearance=0.6)
+    assert len(goals) == 4 and goals[-1] == [-2.8, -2.8]          # 最後回到出發點
+    xx, yy, d = clearance_map(manifest)
+    for x, y in goals[:3]:
+        assert max(abs(x), abs(y)) < 2.8 - 0.7 - 0.3 + 1e-6       # 在走廊內側
+        assert d.flat[np.argmin(np.hypot(xx - x, yy - y))] >= 0.6 - 1e-6
+    a, b, c = (np.array(g) for g in goals[:3])
+    assert min(np.linalg.norm(a - b), np.linalg.norm(a - c), np.linalg.norm(b - c)) >= 1.5

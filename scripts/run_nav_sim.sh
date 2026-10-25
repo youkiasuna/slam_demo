@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 階段 4 閉環測試：Gazebo → OpenVINS（即時）→ TF 橋接 → 即時建圖 → 建圖圈 → Nav2 導航到多個目標 → 評估。
 # 在 pixi 環境內執行：pixi run nav-sim
-# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）TEST_MAP_FAULT_S（同上，建圖圈開始後幾秒）ALLOW_UNKNOWN（1 規劃可穿過未知區）WARMUP（1：建圖圈前先暖機）CONTROLLER（rpp 或 mppi）STATIC_LAYER（0：全域 costmap 不用靜態地圖）RUN_NAME FORCE_GPU
+# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）TEST_MAP_FAULT_S（同上，建圖圈開始後幾秒）ALLOW_UNKNOWN（1 規劃可穿過未知區）WARMUP（1：建圖圈前先暖機）INFLATION（膨脹半徑 m）COST_SCALING（膨脹成本衰減）CONTROLLER（rpp 或 mppi）STATIC_LAYER（0：全域 costmap 不用靜態地圖）RUN_NAME FORCE_GPU
 #
 # 真值的用途只有兩個：建圖圈用它開車（代替實際上人工遙控繞場）、事後評估。
 # SLAM、建圖、Nav2 都只看相機與 IMU。
@@ -185,6 +185,14 @@ sed "s|__BT_XML__|$ROOT/nav/config/navigate_to_pose.xml|" "$ROOT/nav/config/nav2
 if [[ "${ALLOW_UNKNOWN:-0}" == 1 ]]; then
   # 探索式導航：路線可以穿過建圖圈沒看過的區域，邊走邊由即時深度補上障礙物、重新規劃
   sed -i "s|      allow_unknown: false|      allow_unknown: true|" "$RUN/nav2_params.yaml"
+fi
+if [[ -n "${INFLATION:-}" ]]; then
+  # 純相機的深度誤差讓障礙物在地圖上本來就比實際胖 10–20 cm，再膨脹 0.6 m 窄道就堵住；可改小（更新紀錄 024）
+  sed -i "s|        inflation_radius: 0.6$|        inflation_radius: $INFLATION|" "$RUN/nav2_params.yaml"
+fi
+if [[ -n "${COST_SCALING:-}" ]]; then
+  # 膨脹成本隨距離下降的速度（預設 1.5）：小一點，路線離障礙物遠一點（更新紀錄 024）
+  sed -i -E "s|^        cost_scaling_factor: [0-9.]+|        cost_scaling_factor: $COST_SCALING|" "$RUN/nav2_params.yaml"
 fi
 if [[ "${STATIC_LAYER:-1}" == 0 ]]; then
   # 全域 costmap 不用建圖圈的靜態地圖，只用即時深度累積的障礙物：定位有 0.2–0.45 m 誤差時，靜態地圖與即時觀測的同一個
