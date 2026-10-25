@@ -140,6 +140,17 @@ def recovery_turn(t: float, recover_started: float, vio_back: float | None, blin
     return 0.0
 
 
+def chained_scan_decision(chain_allowed: bool, chain_noscan: int, escalate_after: int) -> tuple[bool, bool, int]:
+    """恢復中又失效（120 s 沒錨定、連續重啟）時要不要掃描，回傳 (掃描, 慢速, 連續不能掃描且沒錨定的次數)。
+    這時 local costmap 已經換成新 VIO 的 odom 座標，和失效前的位姿對不上，不能重算距離；車子在這串恢復中沒有移動過，
+    沿用第一次的判斷。不能掃描的恢復已經連續 escalate_after 次沒錨定時改用慢速掃描：失效當下的 costmap 常被發散的 VIO
+    標錯（b23_s3：快照說右邊 0.14–0.21 m 有障礙物，真實最近的在左邊 0.39 m），一直不掃描就一直對不上、無限重啟（更新紀錄 027）。"""
+    if chain_allowed:
+        return True, False, 0
+    chain_noscan += 1
+    return (True, True, chain_noscan) if chain_noscan >= escalate_after else (False, False, chain_noscan)
+
+
 def nearest_lethal_m(data, width: int, height: int, resolution: float) -> float:
     """rolling window local costmap（OccupancyGrid，車子在中心）上，中心到最近致命格（100）的距離；沒有則 inf。"""
     import numpy as np
@@ -272,6 +283,7 @@ class VioGuard(Node):
         # 原地掃描前要求車身旋轉半徑（矩形半對角線 0.27 m）+ 餘量內沒有障礙物。掃描指令直接發 /cmd_vel、不經過
         # collision monitor：b16/b17 換場景的接觸樣本大多（215/329、625/670、100/100）發生在恢復期間（更新紀錄 024）
         self.declare_parameter("scan_clearance_m", 0.32)
+        self.declare_parameter("escalate_noscan_after", 1)   # 不能掃描的恢復連續幾次沒錨定後改用慢速掃描（chained_scan_decision）
         # 太靠近障礙物不能掃描時先倒退這麼遠（車尾那一側在失效當下的 local costmap 上要是空的），再看能不能掃描。
         # 只停著不掃描的話，正對近距離障礙物時 OpenVINS 常常初始化不了（b18b_s3：離障礙物 0.23 m，連續 6 次重啟）
         # 預設關閉：b18c_s57 倒退時撞到車後的障礙物（local costmap 不記錄未知區、VIO 發散時朝向也可能不準，判斷不可靠）
@@ -293,6 +305,10 @@ class VioGuard(Node):
         self.last_pose_xyyaw = None
         self.local_costmap = None
         self.scan_allowed = True
+        self.scan_slow = False
+        self.chain_scan_allowed = True   # 這串恢復第一次失效時的掃描判斷（連續重啟時沿用）
+        self.chain_noscan = 0
+        self.escalate_after = int(g("escalate_noscan_after"))
         self.create_subscription(OccupancyGrid, "/local_costmap/costmap", lambda m: setattr(self, "local_costmap", m), 1)
         self.vio_back = None   # 恢復期間新的 VIO 第一次輸出的時間
         self.blind_logged = False
@@ -399,7 +415,11 @@ class VioGuard(Node):
                 scan_t0 = b1   # 倒退完才開始掃描的時間軸
             if self.scan_allowed and t >= scan_t0:
                 vio_back = None if self.vio_back is None else max(self.vio_back, scan_t0)
-                cmd.angular.z = recovery_turn(t, scan_t0, vio_back, self.blind_scan_after, self.scan)
+                scan = self.scan
+                if self.scan_slow:   # 每步角度不變、轉速減半
+                    after_s, turn_s, pause_s, steps, rate = scan
+                    scan = (after_s, 2 * turn_s, pause_s, steps, rate / 2)
+                cmd.angular.z = recovery_turn(t, scan_t0, vio_back, self.blind_scan_after, scan)
             if self.vio_back is None and cmd.angular.z != 0.0 and not self.blind_logged:
                 self.blind_logged = True
                 self.get_logger().warn(f"重啟 {self.blind_scan_after:.0f} 秒後還沒有 VIO 位姿：直接原地掃描找有紋理的方向")
@@ -424,6 +444,7 @@ class VioGuard(Node):
 
     def trigger(self, reason: str) -> None:
         self.faults += 1
+        chained = self.state == "recovering"
         self.state = "recovering"
         self.recover_started = self.now()
         self.vio_back = None
@@ -433,7 +454,15 @@ class VioGuard(Node):
         cm = self.local_costmap
         self.backup_window = None
         self.scan_allowed = True
-        if cm is not None and self.last_pose_xyyaw is not None:
+        self.scan_slow = False
+        if chained:
+            self.scan_allowed, self.scan_slow, self.chain_noscan = chained_scan_decision(
+                self.chain_scan_allowed, self.chain_noscan, self.escalate_after)
+            if self.scan_slow:
+                self.get_logger().warn(f"不能掃描的恢復已經連續 {self.chain_noscan} 次沒有錨定：這次改用慢速原地掃描")
+            elif not self.scan_allowed:
+                self.get_logger().warn("連續重啟：車子沒有移動，沿用這串恢復第一次的判斷，不做原地掃描")
+        elif cm is not None and self.last_pose_xyyaw is not None:
             pts = lethal_points(cm.data, cm.info.width, cm.info.height, cm.info.resolution,
                                 (cm.info.origin.position.x, cm.info.origin.position.y))
             x, y, yaw = self.last_pose_xyyaw
@@ -451,6 +480,8 @@ class VioGuard(Node):
                 else:
                     self.scan_allowed = False
                     self.get_logger().warn(f"車子旁邊 {d:.2f} m 有障礙物、後方也不夠空，這次恢復不做原地掃描")
+        if not chained:
+            self.chain_scan_allowed, self.chain_noscan = self.scan_allowed, 0
         self.state_pub.publish(String(data=self.state))   # 立刻通知，不等下一個 tick
         self.send(Twist())
         self.get_logger().error(f"{reason}，判定 VIO 失效（第 {self.faults} 次）：停車並重啟 OpenVINS")

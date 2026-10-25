@@ -633,6 +633,15 @@ def test_heading_prior_tracks_rotation_until_old_vio_ends():
     assert h2.predict(0.0) is None
 
 
+def test_chained_scan_decision():
+    from nav.vio_guard import chained_scan_decision
+
+    assert chained_scan_decision(True, 0, 1) == (True, False, 0)       # 第一次就能掃描：照常
+    assert chained_scan_decision(False, 0, 1) == (True, True, 1)       # 不能掃描的恢復沒錨定：改慢速掃描
+    assert chained_scan_decision(False, 0, 2) == (False, False, 1)     # 門檻 2：再等一次
+    assert chained_scan_decision(False, 1, 2) == (True, True, 2)
+
+
 def test_occupied_near():
     from nav.relocalizer import occupied_near
 
