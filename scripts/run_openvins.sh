@@ -21,8 +21,9 @@ source "$ROOT/third_party/ws/install/setup.bash"
 set -u
 set_args=()
 for kv in ${OV_SET:-}; do set_args+=(--set "$kv"); done
-python "$ROOT/tools/make_openvins_config.py" --manifest "$RUN/world.json" --out "$OUT/config" "${set_args[@]}" >/dev/null
-echo "${OV_SET:-}" > "$OUT/overrides.txt"
+python "$ROOT/tools/make_openvins_config.py" --manifest "$RUN/world.json" --out "$OUT/config" "${set_args[@]}" \
+  ${OV_ACCEL_SCALE:+--accel-scale $OV_ACCEL_SCALE} >/dev/null
+echo "${OV_SET:-} accel_scale=${OV_ACCEL_SCALE:-1 1 1}" > "$OUT/overrides.txt"
 [[ -f "$RUN/truth.tum" ]] || python "$ROOT/tools/export_truth.py" --bag "$RUN/bag" --out "$RUN/truth.tum"
 
 # 注意：非互動式 bash 放到背景的程式會忽略 SIGINT，所以一律用 SIGTERM 讓它們正常收尾
@@ -50,7 +51,7 @@ PIDS+=("$SLAMBAG")
 sleep 3
 
 start_wall=$(date +%s.%N)
-ros2 bag play "$RUN/bag" --clock 200 --rate "$RATE" \
+ros2 bag play "$RUN/bag" --clock "${PLAY_CLOCK_HZ:-200}" --rate "$RATE" \
   --topics /clock /camera/image_raw /imu/data >"$OUT/play.log" 2>&1
 end_wall=$(date +%s.%N)
 sleep 2

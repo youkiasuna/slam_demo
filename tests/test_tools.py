@@ -89,6 +89,12 @@ def test_openvins_config_files(tmp_path):
     est = (tmp_path / "ov" / "estimator_config.yaml").read_text()
     assert str(tmp_path / "ov" / "timing.txt") in est
     assert "max_cameras: 1" in est and "try_zupt: true" in est
+    assert "[1, 0, 0]" in imu.split("Ta:")[1].split("R_IMUtoACC")[0]
+    # 場景清單帶的模擬 IMU 前進軸比例會寫進 Ta（更新紀錄 026）；舊清單沒有這個欄位時不補償
+    mo.write_config({**manifest, "imu": {**manifest["imu"], "accel_scale": [1.07, 1.0, 1.0]}}, tmp_path / "ov2")
+    assert "[1.07, 0, 0]" in (tmp_path / "ov2" / "kalibr_imu_chain.yaml").read_text().split("Ta:")[1]
+    mo.write_config({**manifest, "imu": {k: v for k, v in manifest["imu"].items() if k != "accel_scale"}}, tmp_path / "ov3")
+    assert "[1, 0, 0]" in (tmp_path / "ov3" / "kalibr_imu_chain.yaml").read_text().split("Ta:")[1]
 
 
 def test_driver_helpers():

@@ -30,6 +30,12 @@ OBSTACLE_GAP_M = 0.5
 # MPU6050 資料表：gyro 0.005 °/s/√Hz、accel 400 µg/√Hz。
 # 車上震動與溫漂會更差，所以連續噪聲密度取資料表的 2 倍；
 # bias 為開機靜止校正後殘留的量（每次執行固定一個隨機值）。
+# 模擬 IMU 前進軸的比例（量測 / 真實），寫進場景清單，OpenVINS 設定用它補償（kalibr 模型的 Ta；更新紀錄 026）。
+# 物理步長 2.5 ms、/clock 不降頻時約 1.07（10/25 的錄影 1.061–1.079，b22 的 VIO 尺度也高估約 6%），
+# 但導航模擬把 /clock 降到 100 Hz（025）後量到 0.995（b24_s3 的 IMU），所以導航用 1。
+# 改物理步長或 /clock 時要重新量（scratchpad 的 imu_scale_check3.py，導航 bag 有錄 /imu/data）。
+SIM_ACCEL_SCALE = (1.0, 1.0, 1.0)
+
 MPU6050_NOISE = {
     "gyro_noise_density": 2 * math.radians(0.005),      # rad/s/√Hz
     "accel_noise_density": 2 * 400e-6 * 9.80665,         # m/s²/√Hz
@@ -277,7 +283,7 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
         "camera": camera,
         "camera_xyz_in_base": list(CAMERA_XYZ),
         "imu": {"mount": imu_mount, "xyz_in_base": list(IMU_MOUNTS[imu_mount]),
-                "rate_hz": imu_rate_hz, **MPU6050_NOISE, **imu_discrete},
+                "rate_hz": imu_rate_hz, **MPU6050_NOISE, **imu_discrete, "accel_scale": list(SIM_ACCEL_SCALE)},
         "with_depth": with_depth,
         "depth_rate_hz": depth_rate_hz if with_depth else None,
         "files": {"sdf": str(sdf_path), "urdf": str(urdf_path)},

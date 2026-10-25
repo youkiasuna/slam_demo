@@ -38,9 +38,14 @@ def apply_overrides(text: str, overrides: dict[str, str]) -> str:
 
 
 def write_config(manifest: dict, out_dir: Path, image_topic: str = "/camera/image_raw",
-                 imu_topic: str = "/imu/data", overrides: dict[str, str] | None = None) -> Path:
+                 imu_topic: str = "/imu/data", overrides: dict[str, str] | None = None,
+                 accel_scale: tuple[float, float, float] | None = None) -> Path:
+    """accel_scale：加速度計各軸的比例（量測 = 比例 × 真實），寫進 kalibr 模型的 Ta，OpenVINS 傳播時用 Ta⁻¹ 修正。
+    沒給時用場景清單的 imu.accel_scale（模擬的校正值，見 sim/generate_world.py），舊清單沒有就是 1。"""
     out_dir.mkdir(parents=True, exist_ok=True)
     imu, cam = manifest["imu"], manifest["camera"]
+    if accel_scale is None:
+        accel_scale = tuple(imu.get("accel_scale", (1.0, 1.0, 1.0)))
 
     estimator = TEMPLATE.read_text(encoding="utf-8")
     estimator = estimator.replace('filepath_est: "/tmp/ov_estimate.txt"', f'filepath_est: "{out_dir}/ov_estimate.txt"')
@@ -71,7 +76,7 @@ imu0:
   R_IMUtoGYRO:
 {identity3}
   Ta:
-{identity3}
+{_matrix_yaml(np.diag(accel_scale), "    ")}
   R_IMUtoACC:
 {identity3}
   Tg:
@@ -98,12 +103,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--accel-scale", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"),
+                        help="加速度計各軸比例（量測 = 比例 × 真實）；預設用場景清單的 imu.accel_scale")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                         help="覆蓋 estimator_config.yaml 的參數，可重複")
     args = parser.parse_args()
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     overrides = dict(item.split("=", 1) for item in args.set)
-    print(write_config(manifest, args.out.resolve(), overrides=overrides))
+    print(write_config(manifest, args.out.resolve(), overrides=overrides,
+                       accel_scale=tuple(args.accel_scale) if args.accel_scale else None))
     return 0
 
 
