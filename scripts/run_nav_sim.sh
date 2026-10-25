@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 階段 4 閉環測試：Gazebo → OpenVINS（即時）→ TF 橋接 → 即時建圖 → 建圖圈 → Nav2 導航到多個目標 → 評估。
 # 在 pixi 環境內執行：pixi run nav-sim
-# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）TEST_MAP_FAULT_S（同上，建圖圈開始後幾秒）ALLOW_UNKNOWN（1 規劃可穿過未知區）CONTROLLER（rpp 或 mppi）STATIC_LAYER（0：全域 costmap 不用靜態地圖）RUN_NAME FORCE_GPU
+# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）TEST_MAP_FAULT_S（同上，建圖圈開始後幾秒）ALLOW_UNKNOWN（1 規劃可穿過未知區）WARMUP（1：建圖圈前先暖機）CONTROLLER（rpp 或 mppi）STATIC_LAYER（0：全域 costmap 不用靜態地圖）RUN_NAME FORCE_GPU
 #
 # 真值的用途只有兩個：建圖圈用它開車（代替實際上人工遙控繞場）、事後評估。
 # SLAM、建圖、Nav2 都只看相機與 IMU。
@@ -97,6 +97,48 @@ if [[ "$GUARD" == 1 ]]; then
   DRIVE_CMD=/cmd_vel_safe
 fi
 
+# --- 暖機（WARMUP=1，需要 RELOC=1）--------------------------------------------
+# 第一段 VIO 的加速度計 bias 從 0 開始（靜止初始化看不到水平 bias），建圖圈前段漂移大、迴環修正依距離比例分配也修不好
+# （23 次中 3 次 > 0.6 m，b11_gt4 1.39 m）。先在出發角繞一個小三角形讓 VIO 估出 bias，對起點關鍵幀做迴環修正，
+# 再清空地圖與關鍵幀（保留起點）開始正式的建圖圈（更新紀錄 023）
+wait_loop_closed() {   # 參數：輸出檔、要忽略的舊訊息（/reloc/loop_closed 是 latched）
+  python - "$1" "${2:-}" <<'PYEOF'
+import json, sys, time
+from pathlib import Path
+import rclpy
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from std_msgs.msg import String
+rclpy.init()
+node = rclpy.create_node("loop_wait")
+old = sys.argv[2]
+got = {}
+latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
+def on_msg(m):
+    if m.data != old:
+        got.setdefault("msg", m.data)
+node.create_subscription(String, "/reloc/loop_closed", on_msg, latched)
+end = time.monotonic() + 20
+while "msg" not in got and time.monotonic() < end:
+    rclpy.spin_once(node, timeout_sec=0.2)
+result = json.loads(got["msg"]) if "msg" in got else {"closed": False}
+Path(sys.argv[1]).write_text(json.dumps(result, indent=2) + "\n")
+print("迴環修正：", result)
+time.sleep(1.0 if "msg" in got else 0.0)   # 讓 live_mapper 開始重建
+PYEOF
+}
+WARMUP_MSG=""
+if [[ "${WARMUP:-0}" == 1 && "$RELOC" == 1 ]]; then
+  echo "暖機開始：$(date +%T)"
+  python sim/collect_driver.py --manifest "$RUN/world.json" --laps 1 --style smooth --speed 0.05 0.32 3.0 --warmup \
+    --summary "$RUN/warmup_drive.json" --cmd-topic "$DRIVE_CMD" --face-start &
+  wait $!
+  ros2 service call /relocalizer/close_loop std_srvs/srv/Trigger | tail -1
+  wait_loop_closed "$RUN/warmup_loop_closure.json"
+  WARMUP_MSG=$(python -c "import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps(d) if 'center' in d else '')" "$RUN/warmup_loop_closure.json")
+  ros2 service call /relocalizer/restart_mapping std_srvs/srv/Trigger | tail -1
+  ros2 service call /live_mapper/clear std_srvs/srv/Trigger | tail -1
+fi
+
 # --- 建圖圈 -----------------------------------------------------------------
 echo "建圖圈開始：$(date +%T)"
 # 迴環修正時，繞完原地轉回出發朝向（實際操作：建圖圈結束時回到出發點、朝出發時的方向）
@@ -132,25 +174,7 @@ EOF
 LOOP="${LOOP:-0}"   # 1：建圖圈結束時迴環修正（需要 RELOC=1；建圖圈回到出發點附近）。驗證前預設關閉
 if [[ "$RELOC" == 1 && "$LOOP" == 1 ]]; then
   ros2 service call /relocalizer/close_loop std_srvs/srv/Trigger | tail -1
-  python - "$RUN" <<'EOF'
-import json, sys, time
-from pathlib import Path
-import rclpy
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from std_msgs.msg import String
-rclpy.init()
-node = rclpy.create_node("loop_wait")
-got = {}
-latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
-node.create_subscription(String, "/reloc/loop_closed", lambda m: got.setdefault("msg", m.data), latched)
-end = time.monotonic() + 20
-while "msg" not in got and time.monotonic() < end:
-    rclpy.spin_once(node, timeout_sec=0.2)
-result = json.loads(got["msg"]) if "msg" in got else {"closed": False}
-(Path(sys.argv[1]) / "loop_closure.json").write_text(json.dumps(result, indent=2) + "\n")
-print("迴環修正：", result)
-time.sleep(1.0 if "msg" in got else 0.0)   # 讓 live_mapper 開始重建
-EOF
+  wait_loop_closed "$RUN/loop_closure.json" "$WARMUP_MSG"
 fi
 if [[ "$RELOC" == 1 ]]; then
   ros2 service call /relocalizer/localize std_srvs/srv/SetBool "{data: true}" | tail -1

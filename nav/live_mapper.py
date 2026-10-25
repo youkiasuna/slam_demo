@@ -40,6 +40,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profi
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image, PointCloud2
 from sensor_msgs_py import point_cloud2
+from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -176,6 +177,7 @@ class LiveMapper(Node):
         self.history = MapHistory(g("snapshot_period_s"))
         self.create_subscription(String, "/reloc/loop_closed", self.on_loop_closed, latched, callback_group=map_group)
         self.create_subscription(Empty, "/vio_guard/reset", self.on_vio_reset, 10, callback_group=map_group)
+        self.create_service(Trigger, "~/clear", self.on_clear, callback_group=map_group)
 
     def on_info(self, msg: CameraInfo) -> None:
         if self.intrinsics is None:
@@ -257,6 +259,18 @@ class LiveMapper(Node):
                                f"未整合就被取代 {st['replaced']}；整合平均 {1e3 * st['integrate_s'] / n:.0f} ms、"
                                f"查 TF 共 {st['tf_wait_s']:.2f} s")
         self.stats = {k: 0 if isinstance(v, int) else 0.0 for k, v in st.items()}
+
+    def on_clear(self, _request, response):
+        """暖機繞完後清空地圖重新建圖（更新紀錄 023）：暖機時 VIO 的 bias 還沒估好，那段的地圖不用。"""
+        self.mapper = OccupancyMapper(self.spec, self.mapper.params)
+        self.record = []
+        self.recording = True
+        self.history.clear()
+        self.latest_depth = None
+        response.success = True
+        response.message = "地圖已清空"
+        self.get_logger().info(response.message)
+        return response
 
     def on_loop_closed(self, msg: String) -> None:
         """依迴環修正量重建地圖。只做一次；之後不再記錄。"""

@@ -465,6 +465,18 @@ def test_recovery_turn_scans_blind_when_vio_never_returns():
     assert recovery_turn(127.0, 100.0, 118.5, 15.0, scan) == 0.4
 
 
+def test_warmup_route_stays_near_start_corner():
+    sys.path.insert(0, str(ROOT / "sim"))
+    from collect_driver import build_smooth_path, warmup_route
+
+    r = 2.8
+    route = warmup_route([[-r, -r], [-r, r], [r, r], [r, -r], [-r, -r]])
+    assert route[0] == route[-1] == [-r, -r]                       # 回到出發點
+    assert np.allclose(route[1], [-r, -r + 1.5]) and np.allclose(route[2], [-r + 1.2, -r])
+    path = np.array(build_smooth_path(route))
+    assert np.all(np.abs(path - [-r, -r]).max(axis=1) <= 1.55)     # 不離開出發角 1.5 m 外
+
+
 def test_occupied_near():
     from nav.relocalizer import occupied_near
 

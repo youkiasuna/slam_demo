@@ -16,6 +16,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+
+import numpy as np
 import time
 from pathlib import Path
 
@@ -80,6 +82,16 @@ ARC_SPEED = 0.15
 PATH_STEP_M = 0.05
 
 
+def warmup_route(loop_route, first: float = 1.5, second: float = 1.2) -> list[list[float]]:
+    """迴環路線出發角附近的小三角形：沿第一段走 first 公尺 → 斜切到第二段（反方向的最後一段）second 公尺處 → 回到出發點。
+    都在走廊或出發角內，轉彎時有平移，讓 VIO 先把加速度計 bias 估出來（更新紀錄 023）。"""
+    start, nxt, last = (np.asarray(p, float) for p in (loop_route[0], loop_route[1], loop_route[-2]))
+    u1 = (nxt - start) / np.linalg.norm(nxt - start)
+    u2 = (last - start) / np.linalg.norm(last - start)
+    a, b = start + first * u1, start + second * u2
+    return [start.tolist(), a.tolist(), b.tolist(), start.tolist()]
+
+
 def build_smooth_path(route, radius: float = ARC_RADIUS_M, step: float = PATH_STEP_M) -> list[tuple[float, float]]:
     """把折線路線的中間轉角換成圓弧，回傳間距約 step 的密集點列。起點與終點不圓角。"""
     def unit(a, b):
@@ -126,7 +138,7 @@ def path_lookahead(path, index: int, position, lookahead: float, window: int = 4
 class CollectDriver(Node):
     def __init__(self, route_world, start_xy_yaw, laps: int, timeout_s: float, summary_path: Path | None,
                  style: str = "stop_turn", speed: tuple[float, float, float] = (MIN_LINEAR, MAX_LINEAR, SPEED_PERIOD_S),
-                 face_start: bool = False, cmd_topic: str = "/cmd_vel"):
+                 face_start: bool = False, cmd_topic: str = "/cmd_vel", search_window: int = 40):
         super().__init__("collect_driver", parameter_overrides=[Parameter("use_sim_time", value=True)])
         corners = route_world[1:] * laps
         self.start_xy_yaw = start_xy_yaw
@@ -135,6 +147,9 @@ class CollectDriver(Node):
         self.style = style
         self.speed = speed
         self.face_start = face_start   # 繞完後原地轉回出發時的朝向（迴環修正需要看到與出發時相同的畫面）
+        # 找路線上最近點時往前看幾個點。路線很短又回到出發點時（暖機）要小：40 點（2 m）會涵蓋回程，
+        # 一出發就以為走到終點（第一版暖機只走了 1.1 m，更新紀錄 023）
+        self.search_window = search_window
         self.path = None
         self.path_index = 0
         self.timeout_s = timeout_s
@@ -232,7 +247,7 @@ class CollectDriver(Node):
                 self.segment = 1
                 self.set_state("follow" if self.style == "smooth" else "turn")
         elif self.state == "follow":
-            self.path_index, (tx, ty) = path_lookahead(self.path, self.path_index, self.pose, LOOKAHEAD_M)
+            self.path_index, (tx, ty) = path_lookahead(self.path, self.path_index, self.pose, LOOKAHEAD_M, self.search_window)
             self.segment = 1 + int(self.path_index / max(1, len(self.path) - 1) * (len(self.route) - 2))
             end = self.path[-1]
             if self.path_index >= len(self.path) - 3 and math.dist(self.pose, end) < ARRIVE_M:
@@ -306,16 +321,22 @@ def main() -> int:
     parser.add_argument("--style", choices=("stop_turn", "smooth"), default="stop_turn")
     parser.add_argument("--face-start", action="store_true", help="繞完後原地轉回出發時的朝向")
     parser.add_argument("--cmd-topic", default="/cmd_vel", help="閉環時設 /cmd_vel_safe，讓指令經過 vio_guard")
+    parser.add_argument("--warmup", action="store_true",
+                        help="暖機路線：從出發角沿第一段走 1.5 m、斜切到第二段 1.2 m 處、回到出發點（讓 VIO 先估出加速度計 bias）")
     parser.add_argument("--speed", type=float, nargs=3, default=(MIN_LINEAR, MAX_LINEAR, SPEED_PERIOD_S),
                         metavar=("LOW", "HIGH", "PERIOD"), help="速度曲線：最低、最高（m/s）與週期（s）")
     args = parser.parse_args()
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     if not manifest.get("loop_route_world"):
         raise SystemExit("場景不是 loop 版面，沒有資料收集路線")
+    route = manifest["loop_route_world"]
+    if args.warmup:
+        route = warmup_route(route)
     rclpy.init()
-    node = CollectDriver(manifest["loop_route_world"], manifest["start_xy_yaw"], args.laps,
+    node = CollectDriver(route, manifest["start_xy_yaw"], args.laps,
                          args.timeout, args.summary, style=args.style,
-                         speed=tuple(args.speed), face_start=args.face_start, cmd_topic=args.cmd_topic)
+                         speed=tuple(args.speed), face_start=args.face_start, cmd_topic=args.cmd_topic,
+                         search_window=12 if args.warmup else 40)
     try:
         while rclpy.ok() and not node.done:
             rclpy.spin_once(node, timeout_sec=0.1)

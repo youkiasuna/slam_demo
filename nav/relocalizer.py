@@ -364,6 +364,7 @@ class Relocalizer(Node):
         self.create_subscription(Image, g("image_topic"), self.on_image, qos_profile_sensor_data)
         self.create_subscription(Image, g("depth_topic"), self.on_depth, qos_profile_sensor_data)
         self.create_service(SetBool, "~/localize", self.on_localize)
+        self.create_service(Trigger, "~/restart_mapping", self.on_restart_mapping)
         self.map = None
         self.create_subscription(OccupancyGrid, "/map", self.on_map, latched)
 
@@ -375,6 +376,22 @@ class Relocalizer(Node):
         self.loop_mode, self.loop_votes = True, []
         response.success = True
         response.message = f"開始迴環修正（關鍵幀 {len(self.keyframes)} 個，建圖圈 {self.traveled:.1f} m）"
+        self.get_logger().info(response.message)
+        return response
+
+    def on_restart_mapping(self, _request, response):
+        """暖機繞完、迴環修正後重新開始建圖：只留起點關鍵幀，走過的距離歸零（更新紀錄 023）。"""
+        n = len(self.keyframes)
+        self.keyframes = [kf for kf in self.keyframes if kf.origin]
+        for kf in self.keyframes:
+            kf.traveled = 0.0
+        self.traveled = 0.0
+        self.last_kf_pose = None
+        self.last_vio_xy = None
+        self.loop_mode, self.loop_votes = False, []
+        self.cumulative[:] = 0.0
+        response.success = True
+        response.message = f"重新開始建圖：關鍵幀 {n} → {len(self.keyframes)} 個"
         self.get_logger().info(response.message)
         return response
 
