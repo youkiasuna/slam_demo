@@ -525,6 +525,113 @@ def test_starts_new_vio():
     assert starts_new_vio(None, 5.0, 4.0)
 
 
+def test_ratio_matcher_matches_exact_hamming():
+    from nav.hamming import RatioMatcher, gpu_available
+
+    rng = np.random.default_rng(0)
+    dbs = [rng.integers(0, 256, (n, 32), dtype=np.uint8) for n in (500, 1000, 1, 300)]
+    q = rng.integers(0, 256, (400, 32), dtype=np.uint8)
+    flips = np.packbits(rng.random((200, 256)) < 0.03, axis=1)
+    q[:200] = dbs[1][:200] ^ flips                         # 前 200 個是第 2 張關鍵幀的描述子翻掉約 8 個位元
+    q[200:260] = dbs[3][:60] ^ flips[:60]
+
+    def exact(db):                                          # 逐位元算 Hamming 距離的參考答案
+        if len(db) < 2:
+            return set()
+        d = np.unpackbits(q[:, None, :] ^ db[None, :, :], axis=2).sum(axis=2)
+        two = np.sort(d, axis=1)[:, :2]
+        ok = two[:, 0] < 0.75 * two[:, 1]
+        return {(int(i), int(np.argmin(d[i]))) for i in np.flatnonzero(ok)}
+
+    want = [exact(db) for db in dbs]
+    assert len(want[1]) >= 190 and len(want[3]) >= 55 and want[2] == set()
+    for gpu in ([False, True] if gpu_available() else [False]):   # GPU 版在 pixi 的 depth 環境才測得到
+        got = RatioMatcher(use_gpu=gpu, chunk=3).match(q, dbs)
+        assert [set(map(tuple, g.tolist())) for g in got] == want
+
+
+def test_keyframe_matches_same_as_knnmatch():
+    """relocalizer 改用 RatioMatcher 後，每張關鍵幀的匹配與原本逐張 knnMatch + 比例測試相同（沒有深度的點不用）。"""
+    from types import SimpleNamespace
+
+    import cv2
+    from nav.hamming import RatioMatcher
+    from nav.relocalizer import Keyframe, Relocalizer
+
+    rng = np.random.default_rng(3)
+    kfs = []
+    for n in (300, 600, 1):
+        pts = rng.uniform(-2, 2, (n, 3))
+        pts[rng.random(n) < 0.2] = np.nan                  # 深度無效
+        kfs.append(Keyframe(np.eye(4), rng.uniform(0, 640, (n, 2)), rng.integers(0, 256, (n, 32), dtype=np.uint8), pts))
+    desc = rng.integers(0, 256, (500, 32), dtype=np.uint8)
+    desc[:250] = kfs[1].descriptors[:250] ^ np.packbits(rng.random((250, 256)) < 0.03, axis=1)
+    desc[250:330] = kfs[0].descriptors[:80]
+    kps = [cv2.KeyPoint(float(x), float(y), 31) for x, y in rng.uniform(0, 640, (500, 2))]
+
+    got = Relocalizer.keyframe_matches(SimpleNamespace(ratio_matcher=RatioMatcher(use_gpu=False)), kps, desc, kfs)
+    bf = cv2.BFMatcher(cv2.NORM_HAMMING)
+    for kf, (obj, img, n) in zip(kfs, got):
+        good = [p[0] for p in bf.knnMatch(desc, kf.descriptors, k=2) if len(p) == 2 and p[0].distance < 0.75 * p[1].distance]
+        keep = [m for m in good if np.all(np.isfinite(kf.points_map[m.trainIdx]))]
+        assert n == len(good)
+        np.testing.assert_array_equal(obj, np.array([kf.points_map[m.trainIdx] for m in keep]).reshape(-1, 3))
+        np.testing.assert_array_equal(img, np.array([kps[m.queryIdx].pt for m in keep]).reshape(-1, 2))
+    assert got[1][2] >= 240 and got[2][2] == 0
+
+
+def test_correction_into_obstacle():
+    """b22_s3：obstacle_03（x −0.85…−0.16、y −0.33…−0.03）。修正把相機從 0.46 m 外推到 0.07 m 要擋；往外推、空地裡的修正不擋。"""
+    from nav.relocalizer import correction_into_obstacle, occupied_dist
+
+    grid = np.zeros((200, 200), np.int8)
+    origin, res = (-5.0, -5.0), 0.05
+    i0, i1 = int((-0.85 + 5) / res), int((-0.16 + 5) / res)
+    j0, j1 = int((-0.33 + 5) / res), int((-0.03 + 5) / res)
+    grid[j0:j1 + 1, i0:i1 + 1] = 100
+    assert occupied_dist(grid, origin, res, (-0.21, -0.79), 1.0) == pytest.approx(0.46, abs=0.04)
+    assert occupied_dist(grid, origin, res, (3.0, 3.0), 1.0) == 1.0
+    assert correction_into_obstacle(grid, origin, res, (-0.21, -0.79), (-0.25, -0.40), 0.15)
+    assert not correction_into_obstacle(grid, origin, res, (-0.16, -0.26), (-0.34, -0.95), 0.15)   # 往外推
+    assert not correction_into_obstacle(grid, origin, res, (-0.30, -1.50), (-0.30, -1.20), 0.15)   # 都在空地
+
+
+def test_mv_uncertain():
+    from nav.relocalizer import mv_uncertain
+
+    cfg = {"mv_max_sigma_m": 0.10, "mv_max_sigma_deg": 2.0, "mv_narrow_max_sigma_m": 0.02}
+    assert mv_uncertain(0.054, 0.97, True, cfg)            # b22_s57：方向差 0°，錯 0.83 m
+    assert not mv_uncertain(0.008, 0.05, True, cfg)        # b22_s21：方向差 0°，誤差 0.16 m
+    assert not mv_uncertain(0.054, 0.97, False, cfg)       # 方向差夠時照舊
+    assert mv_uncertain(0.03, 2.5, False, cfg)
+
+
+def test_heading_prior_tracks_rotation_until_old_vio_ends():
+    """b22_s33：判定失效前 1 s 地圖朝向 30°，之後舊 VIO 又轉了 −12.6° 才停（真實停在 17.4°）。"""
+    from nav.relocalizer import HeadingPrior, wrap
+
+    d = np.radians
+    h = HeadingPrior()
+    h.update(d(100.0))
+    h.reset((d(30.0), d(100.0)), chained=False, waiting=False)
+    h.update(d(87.4))                                       # 舊 VIO 收到結束訊號前後的最後幾筆
+    h.new_session(d(-90.0), gap_s=3.7)
+    h.update(d(-90.0))
+    assert np.degrees(h.predict(d(-90.0))) == pytest.approx(17.4)
+    assert np.degrees(wrap(h.predict(d(85.0)))) == pytest.approx(-167.6)   # 新 VIO 轉了 175°
+    h.update(d(-100.2))                                     # 連續重啟：這段 VIO 共轉了 −10.2°
+    h.reset(None, chained=True, waiting=False)
+    h.new_session(d(180.0), gap_s=6.4)
+    assert np.degrees(h.predict(d(180.0))) == pytest.approx(7.2)
+    h.reset(None, chained=True, waiting=True)               # 上次重啟後新的 VIO 一直沒出來（可能盲掃過）
+    h.new_session(d(0.0), gap_s=5.0)
+    assert h.predict(d(0.0)) is None
+    h2 = HeadingPrior()
+    h2.update(0.0)
+    h2.reset((0.0, 0.0), chained=False, waiting=False)
+    h2.new_session(0.0, gap_s=20.0)                         # 空檔太久（vio_guard 15 s 後會盲掃）
+    assert h2.predict(0.0) is None
+
 
 def test_occupied_near():
     from nav.relocalizer import occupied_near

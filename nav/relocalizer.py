@@ -52,8 +52,9 @@ from std_srvs.srv import SetBool, Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from nav.hamming import RatioMatcher  # noqa: E402
 from nav.live_mapper import transform_to_matrix  # noqa: E402
-from nav.slam_tf_bridge import matrix_to_quat, partial_loop_correction, rot_z, se3, yaw_of  # noqa: E402
+from nav.slam_tf_bridge import matrix_to_quat, partial_loop_correction, quat_to_matrix, rot_z, se3, yaw_of  # noqa: E402
 
 
 @dataclass
@@ -155,6 +156,52 @@ def cam_heading(t: np.ndarray) -> float:
 
 def angle_diff_deg(a: float, b: float) -> float:
     return abs(math.degrees(math.atan2(math.sin(a - b), math.cos(a - b))))
+
+
+def wrap(a: float) -> float:
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+class HeadingPrior:
+    """VIO 重啟後相機在地圖上的朝向（推算）＝ 失效前可信時刻的朝向 + 舊 VIO 到最後一筆位姿又轉的角度 + 新 VIO 轉的角度。
+    恢復期間車子只會原地轉，VIO 量得到轉了多少（陀螺儀主導，誤差 < 0.2°）；舊的 OpenVINS 一直量到被結束為止。
+    b22_s33：轉角處失效，判定前 1 s 到車子停下又轉了 13°，只用判定前 1 s 的朝向會差 14°，對的錨點全被拒絕（更新紀錄 025）。
+    角度都是相機光軸在水平面的朝向（cam_heading）。"""
+
+    def __init__(self, max_gap_s: float = 12.0):
+        self.max_gap_s = max_gap_s   # 新 VIO 太久沒出來時 vio_guard 會盲掃（重啟後 15 s），期間轉了多少不知道
+        self.ref = None              # 這段 VIO 第一筆位姿時相機在地圖的朝向
+        self.first_yaw = None        # 這段 VIO 第一筆位姿的朝向（odom）
+        self.last_yaw = None         # 最新一筆（失效後到新的 VIO 出來前是舊 VIO 的最後幾筆）
+        self.pending = None          # (舊 VIO 的參考朝向（odom）, 同一時刻的地圖朝向)，新的 VIO 開始時結算
+
+    def update(self, yaw: float) -> None:
+        self.last_yaw = yaw
+
+    def reset(self, trusted: tuple[float, float] | None, chained: bool, waiting: bool) -> None:
+        """VIO 判定失效。trusted：(失效前可信時刻的地圖朝向, 同一時刻的 odom 朝向)，連續重啟的第一次才用；
+        chained：恢復中又失效；waiting：上次重啟後新的 VIO 一直沒有位姿（期間可能盲掃過）。"""
+        if not chained:
+            self.pending = None if trusted is None else (trusted[1], trusted[0])
+        elif waiting or self.ref is None or self.first_yaw is None:
+            self.pending = None
+        else:
+            self.pending = (self.first_yaw, self.ref)
+        self.ref = None
+
+    def new_session(self, first_yaw: float | None, gap_s: float) -> None:
+        """新的 VIO 的第一筆位姿（在 update 之前呼叫，last_yaw 還是舊 VIO 的最後一筆）。"""
+        self.ref = None
+        if self.pending is not None and None not in (self.last_yaw, first_yaw) and gap_s <= self.max_gap_s:
+            ref_yaw, heading = self.pending
+            self.ref = heading + wrap(self.last_yaw - ref_yaw)
+        self.pending = None
+        self.first_yaw = first_yaw
+
+    def predict(self, yaw_now: float) -> float | None:
+        if self.ref is None or self.first_yaw is None:
+            return None
+        return self.ref + (yaw_now - self.first_yaw)
 
 
 def starts_new_vio(prev_t: float | None, t: float, reset_t: float, min_gap_s: float = 1.0) -> bool:
@@ -277,6 +324,31 @@ def occupied_near(grid: np.ndarray, origin_xy, resolution: float, xy, radius: fl
     return bool(np.any((win == 100) & inside[:win.shape[0], :win.shape[1]]))
 
 
+def occupied_dist(grid: np.ndarray, origin_xy, resolution: float, xy, max_r: float) -> float:
+    """xy 到地圖上最近 occupied 格（中心）的距離；max_r 內沒有就回傳 max_r。"""
+    r = int(math.ceil(max_r / resolution))
+    i, j = int((xy[0] - origin_xy[0]) / resolution), int((xy[1] - origin_xy[1]) / resolution)
+    j0, i0 = max(0, j - r), max(0, i - r)
+    vv, uu = np.nonzero(grid[j0:max(0, j + r + 1), i0:max(0, i + r + 1)] == 100)
+    if len(uu) == 0:
+        return max_r
+    d = np.hypot(origin_xy[0] + (uu + i0 + 0.5) * resolution - xy[0], origin_xy[1] + (vv + j0 + 0.5) * resolution - xy[1])
+    return float(min(d.min(), max_r))
+
+
+def correction_into_obstacle(grid: np.ndarray, origin_xy, resolution: float, pre_xy, post_xy, radius: float) -> bool:
+    """修正把相機推到地圖障礙物旁（radius 內）而且比修正前更近：車子不可能在那裡，修正是錯的。
+    修正前就在障礙物旁（例如錨點有誤差）、修正往外推的不擋。"""
+    d_post = occupied_dist(grid, origin_xy, resolution, post_xy, 2 * radius)
+    return d_post < radius and d_post < occupied_dist(grid, origin_xy, resolution, pre_xy, 2 * radius) - 0.02
+
+
+def mv_uncertain(sig_m: float, sig_deg: float, narrow: bool, cfg: dict) -> bool:
+    """多視角解的不確定度太大。方向差不足（narrow，靠朝向先驗放寬）時位置的要求更嚴：b22_s57 兩個視角、方向差 0°、
+    標準差 0.054 m 的錨點錯 0.83 m；放寬後接受的其他錨點標準差 0.003–0.008 m、誤差 0.06–0.16 m（更新紀錄 025）。"""
+    return sig_m > (cfg["mv_narrow_max_sigma_m"] if narrow else cfg["mv_max_sigma_m"]) or sig_deg > cfg["mv_max_sigma_deg"]
+
+
 def needs_keyframe(t_map_cam: np.ndarray, last: np.ndarray | None, dist_m: float, angle_deg: float) -> bool:
     if last is None:
         return True
@@ -297,6 +369,7 @@ class Relocalizer(Node):
         p("keyframe_dist_m", 0.3)
         p("keyframe_angle_deg", 15.0)
         p("localize_period_s", 1.0)
+        p("gpu_match", True)   # ORB 暴力比對在 GPU 上算（需要 pixi 的 depth 環境；沒有 GPU 時自動用 CPU，結果相同）
         p("min_inliers", 30)
         p("max_correction_m", 1.5)
         p("max_correction_deg", 20.0)
@@ -317,7 +390,9 @@ class Relocalizer(Node):
         p("mv_max_rms_px", 2.0)
         p("mv_max_sigma_m", 0.10)       # 多視角解的位置標準差上限
         p("mv_max_sigma_deg", 2.0)
+        p("mv_narrow_max_sigma_m", 0.02)   # 方向差不足、靠朝向先驗放寬時的位置標準差上限（見 mv_uncertain）
         p("anchor_free_radius_m", 0.12)   # 錨定後相機位置這個半徑內不能有地圖上的 occupied 格（車子不可能在障礙物裡）
+        p("corr_free_radius_m", 0.15)     # 一般重新定位的修正同理（見 correction_into_obstacle）
         p("loop_early_frac", 0.3)      # 迴環修正只比對建圖圈前段（走過距離的前 30%）的關鍵幀
         p("loop_max_m", 2.0)           # 整圈漂移超過這個值視為誤匹配
         p("rollback_s", 5.0)           # VIO 失效時丟掉這麼多秒內建立的關鍵幀（與 live_mapper 相同）
@@ -333,7 +408,7 @@ class Relocalizer(Node):
                                       "min_inliers", "max_correction_m", "max_correction_deg", "smoothing",
                                       "consistency_m", "consistency_deg", "budget_base_m", "budget_per_m", "fresh_budget_per_m", "fresh_window_m",
                                       "keyframe_warmup_s", "anchor_votes", "anchor_window_s", "view_min_inliers", "mv_min_inliers",
-                                      "mv_min_spread_deg", "mv_max_rms_px", "mv_max_sigma_m", "mv_max_sigma_deg", "anchor_free_radius_m",
+                                      "mv_min_spread_deg", "mv_max_rms_px", "mv_max_sigma_m", "mv_max_sigma_deg", "mv_narrow_max_sigma_m", "anchor_free_radius_m", "corr_free_radius_m",
                                       "loop_early_frac", "loop_max_m", "nav_kf_window_s", "nav_kf_max_shift_m",
                                       "nav_kf_max_deg", "nav_kf_dist_m", "nav_kf_max")}
         self.nav_kf_until = -1.0
@@ -355,9 +430,9 @@ class Relocalizer(Node):
         self.fallback_pose = None
         self.global_since = None
         self.origin_done = False
-        self.heading_ref = None      # 這段 VIO 開始時相機在地圖上的朝向（推算）
-        self.session_start_yaw = None
-        self.session_last_yaw = None
+        self.heading = HeadingPrior()
+        self.yaw_hist: deque[tuple[float, float]] = deque()   # 這段 VIO 最近 15 s 的相機朝向（odom），朝向先驗用
+        self.r_base_cam = None
         # 新的 VIO 從哪個時間戳開始有位姿。全域重新定位只能用這之後的影像：舊的 OpenVINS 收到結束訊號後還會再發幾筆位姿，
         # TF 也還留著舊的 odom，之前的影像查到的是舊 VIO（或內插到舊 VIO）的位姿（b21_s3：把舊 VIO 的偏航當成新 VIO 的起點，
         # 朝向先驗錯 134°，對的錨點全被拒絕，更新紀錄 024）
@@ -367,7 +442,8 @@ class Relocalizer(Node):
         self.rollback_s = g("rollback_s")
         self.camera_frame = g("camera_frame")
         self.orb = cv2.ORB_create(nfeatures=1000, fastThreshold=12)
-        self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
+        self.ratio_matcher = RatioMatcher(use_gpu=g("gpu_match"))
+        self.get_logger().info(f"ORB 暴力比對：{'GPU' if self.ratio_matcher.gpu else 'CPU'}")
         self.keyframes: list[Keyframe] = []
         self.localizing = False
         self.intr = None
@@ -430,23 +506,37 @@ class Relocalizer(Node):
 
     def on_odom(self, msg: Odometry) -> None:
         t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if self.r_base_cam is None:
+            try:
+                self.r_base_cam = transform_to_matrix(
+                    self.tf_buffer.lookup_transform(msg.child_frame_id, self.camera_frame, Time()))[:3, :3]
+            except TransformException:
+                pass
+        yaw = None
+        if self.r_base_cam is not None:
+            r = quat_to_matrix(msg.pose.pose.orientation) @ self.r_base_cam
+            yaw = math.atan2(r[1, 2], r[0, 2])   # 同 cam_heading
         if math.isinf(self.vio_since) and starts_new_vio(self.last_odom_t, t, self.reset_t):
             self.vio_since = t
+            self.heading.new_session(yaw, t - self.last_odom_t if self.last_odom_t is not None else math.inf)
+            self.yaw_hist.clear()
         self.last_odom_t = t
+        if yaw is not None:
+            self.heading.update(yaw)
+            self.yaw_hist.append((t, yaw))
+            while self.yaw_hist and t - self.yaw_hist[0][0] > 15.0:
+                self.yaw_hist.popleft()
 
     def on_reset(self, _msg: Empty) -> None:
         now_s = self.get_clock().now().nanoseconds * 1e-9
-        self.reset_t, self.vio_since = now_s, math.inf
-        # 朝向先驗：恢復期間車子只會原地轉（掃描），新的 VIO 量得到轉了多少（誤差 < 0.2°），
-        # 所以「失效前的朝向 + 新 VIO 轉的角度」就是現在在地圖上的朝向（更新紀錄 024）
+        # 朝向先驗（HeadingPrior）：失效前 1 s 的地圖朝向，與同一時刻舊 VIO 的朝向對應，之後轉的角度由 odom 累加
+        trusted = None
         if not self.global_mode:
-            prev = trusted_pose(self.pose_hist, now_s - 1.0)
-            self.heading_ref = cam_heading(prev) if prev is not None else None
-        elif self.heading_ref is not None and self.session_start_yaw is not None and self.session_last_yaw is not None:
-            # 連續重啟：上一段 VIO 期間轉的角度要累加進來
-            self.heading_ref += math.atan2(math.sin(self.session_last_yaw - self.session_start_yaw),
-                                           math.cos(self.session_last_yaw - self.session_start_yaw))
-        self.session_start_yaw = self.session_last_yaw = None
+            entry = next(((t, pose) for t, pose in reversed(self.pose_hist) if t <= now_s - 1.0), None)
+            ref = trusted_pose(self.yaw_hist, entry[0]) if entry is not None else None
+            trusted = (cam_heading(entry[1]), ref) if ref is not None else None
+        self.heading.reset(trusted, chained=self.global_mode, waiting=math.isinf(self.vio_since))
+        self.reset_t, self.vio_since = now_s, math.inf
         if not self.global_mode:   # 連續重啟（120 s 沒錨定）時從第一次失效起算
             self.global_since = now_s
         self.global_mode = True
@@ -505,35 +595,20 @@ class Relocalizer(Node):
         t_odom_cam = self.odom_camera(stamp)
         if t_odom_cam is None:
             return "等待 VIO 位姿"   # 新的 VIO 還沒初始化
-        yaw_now = cam_heading(t_odom_cam)
-        if self.session_start_yaw is None:
-            self.session_start_yaw = yaw_now
-        self.session_last_yaw = yaw_now
+        predicted = self.heading.predict(cam_heading(t_odom_cam))
         kps, desc = self.orb.detectAndCompute(gray, None)
         if desc is None:
             return "沒有特徵點"
-        scored = []
         # 導航關鍵幀的位姿帶有導航時的定位誤差，一開始不用來求絕對錨點；60 s 還錨定不了就加進來：房間內部只有它們
         # 對得上（b17cs15_s57：強制失效後掃描一整圈仍「PnP 內點太少」，連續 11 次重啟，更新紀錄 024）
         now = stamp.sec + stamp.nanosec * 1e-9
         use_nav = self.global_since is not None and now - self.global_since > 60.0
-        for kf in self.keyframes:
-            if kf.nav and not use_nav:
-                continue
-            good = [p[0] for p in self.matcher.knnMatch(desc, kf.descriptors, k=2)
-                    if len(p) == 2 and p[0].distance < 0.75 * p[1].distance]
-            scored.append((len(good), kf, good))
-        scored.sort(key=lambda x: -x[0])
-        obj, img = [], []
-        for _, kf, good in scored[:4]:
-            for m in good:
-                p3 = kf.points_map[m.trainIdx]
-                if np.all(np.isfinite(p3)):
-                    obj.append(p3)
-                    img.append(kps[m.queryIdx].pt)
+        cands = [kf for kf in self.keyframes if not (kf.nav and not use_nav)]
+        scored = sorted(self.keyframe_matches(kps, desc, cands), key=lambda x: -x[2])
+        obj = np.concatenate([o for o, _, _ in scored[:4]]) if scored else np.zeros((0, 3))
+        img = np.concatenate([i for _, i, _ in scored[:4]]) if scored else np.zeros((0, 2))
         if len(obj) < self.cfg["min_inliers"]:
             return "匹配太少"
-        obj, img = np.array(obj, np.float64), np.array(img, np.float64)
         ok, rvec, tvec, inliers = cv2.solvePnPRansac(obj, img, self.intr, None, reprojectionError=3.0,
                                                      iterationsCount=300, confidence=0.99, flags=cv2.SOLVEPNP_EPNP)
         if not ok or inliers is None or len(inliers) < self.cfg["view_min_inliers"]:
@@ -555,7 +630,7 @@ class Relocalizer(Node):
                                f"{np.degrees(yaw_of(anchor4[:3, :3])):.1f}°)；累積 {len(self.views)} 個視角、{total} 點、方向差 {spread:.0f}°")
         # 方向差的要求是為了讓朝向可觀；有朝向先驗、30 s 還沒錨定時（例如車子貼著障礙物、vio_guard 不掃描）放寬，
         # 改由朝向先驗把關（容許 10°）。否則不能轉的時候永遠湊不到 45°（b20_s3：離障礙物 0.26 m，連續重啟，更新紀錄 024）
-        has_prior = self.heading_ref is not None and self.session_start_yaw is not None
+        has_prior = predicted is not None
         relaxed = has_prior and self.global_since is not None and now - self.global_since > 30.0
         if total < self.cfg["mv_min_inliers"] or (spread < self.cfg["mv_min_spread_deg"] and not relaxed):
             return "收集視角"
@@ -575,10 +650,9 @@ class Relocalizer(Node):
         sig_m, sig_deg = max(sigma[0], sigma[1]), math.degrees(sigma[2])
         verdict = (f"多視角錨點 ({est[0, 3]:.2f}, {est[1, 3]:.2f}, {np.degrees(yaw_of(est[:3, :3])):.1f}°)："
                    f"內點 {n_inl}/{total}、RMS {rms:.2f} px、標準差 {sig_m:.3f} m / {sig_deg:.2f}°")
-        uncertain = sig_m > self.cfg["mv_max_sigma_m"] or sig_deg > self.cfg["mv_max_sigma_deg"]
+        uncertain = mv_uncertain(sig_m, sig_deg, narrow, self.cfg)
         # 朝向先驗（見 on_reset）：b18c_s33 兩組視角都解出同一個錨點、位置對但朝向錯 94°，兩組確認擋不住
         if has_prior:
-            predicted = self.heading_ref + (yaw_now - self.session_start_yaw)
             off = angle_diff_deg(cam_heading(full @ t_odom_cam), predicted)
             if off > (10.0 if narrow else 30.0):
                 self.get_logger().info(f"{verdict}，朝向和失效前推算的 {math.degrees(predicted):.0f}° 差 {off:.0f}°，不接受")
@@ -726,22 +800,27 @@ class Relocalizer(Node):
             self.keyframes[-1].nav = True
             self.get_logger().info(f"補存導航關鍵幀（第 {n_nav + 1} 個）於 ({here[0]:.2f}, {here[1]:.2f})")
 
+    def keyframe_matches(self, kps, desc, keyframes: list[Keyframe]) -> list[tuple[np.ndarray, np.ndarray, int]]:
+        """當下畫面對每張關鍵幀做 2-NN 比例測試（有 GPU 就一次在 GPU 上比完，見 nav/hamming.py）。
+        回傳每張的 (有深度的地圖點, 對應像素, 通過比例測試的匹配數)。"""
+        kp_xy = np.array([k.pt for k in kps], np.float64).reshape(-1, 2)
+        out = []
+        for kf, m in zip(keyframes, self.ratio_matcher.match(desc, [kf.descriptors for kf in keyframes])):
+            p3 = kf.points_map[m[:, 1]].astype(np.float64)
+            ok = np.all(np.isfinite(p3), axis=1)
+            out.append((p3[ok], kp_xy[m[ok, 0]], len(m)))
+        return out
+
     def pnp(self, gray, keyframes: list[Keyframe]) -> tuple[np.ndarray, int] | None:
         """當下影像對指定關鍵幀做 PnP，回傳 (T_map_cam, 內點數)。"""
         kps, desc = self.orb.detectAndCompute(gray, None)
         if desc is None:
             return None
-        obj, img = [], []
-        for kf in keyframes:
-            for pair in self.matcher.knnMatch(desc, kf.descriptors, k=2):
-                if len(pair) == 2 and pair[0].distance < 0.75 * pair[1].distance:
-                    p3 = kf.points_map[pair[0].trainIdx]
-                    if np.all(np.isfinite(p3)):
-                        obj.append(p3)
-                        img.append(kps[pair[0].queryIdx].pt)
+        matches = self.keyframe_matches(kps, desc, keyframes)
+        obj = np.concatenate([o for o, _, _ in matches]) if matches else np.zeros((0, 3))
+        img = np.concatenate([i for _, i, _ in matches]) if matches else np.zeros((0, 2))
         if len(obj) < self.cfg["min_inliers"]:
             return None
-        obj, img = np.array(obj, np.float64), np.array(img, np.float64)
         ok, rvec, tvec, inliers = cv2.solvePnPRansac(obj, img, self.intr, None, reprojectionError=3.0,
                                                      iterationsCount=300, confidence=0.99, flags=cv2.SOLVEPNP_EPNP)
         if not ok or inliers is None or len(inliers) < self.cfg["min_inliers"]:
@@ -844,14 +923,9 @@ class Relocalizer(Node):
         if len(obj) < self.cfg["min_inliers"]:
             # 漂移大到投影偏出搜尋半徑時（正是最需要修正的時候）引導匹配找不到：改用全域暴力匹配
             # （b4_gt2：錨定後 VIO 漂了約 0.9 m，57 s 內沒有接受任何修正）
-            obj, img = [], []
-            for kf in cands:
-                for pair in self.matcher.knnMatch(desc, kf.descriptors, k=2):
-                    if len(pair) == 2 and pair[0].distance < 0.75 * pair[1].distance:
-                        p3 = kf.points_map[pair[0].trainIdx]
-                        if np.all(np.isfinite(p3)):
-                            obj.append(p3)
-                            img.append(kps[pair[0].queryIdx].pt)
+            matches = self.keyframe_matches(kps, desc, cands)
+            obj = [p for o, _, _ in matches for p in o]
+            img = [q for _, i, _ in matches for q in i]
         if len(obj) < self.cfg["min_inliers"]:
             self.stats["rejected"] += 1
             return "匹配太少"
@@ -876,6 +950,16 @@ class Relocalizer(Node):
         # 以車子目前位置為中心的修正：平移 shift_xy、旋轉 yaw
         shift_xy = corr[:2, 3] + corr[:2, :2] @ here[:2] - here[:2]
         yaw = yaw_of(corr[:3, :3])
+        # b22_s3：車子正對 0.6 m 外的障礙物時連續兩次一致但錯誤的修正（修正前誤差只有 0.16 m），把車子在地圖上的位置推到
+        # 障礙物邊上 0.09 m，之後路線、原地轉、倒車都被當成碰撞，卡到逾時（更新紀錄 025）
+        # tf_bridge 只套用 smoothing 比例：套用後與完整修正的位置都要檢查（b22_s3 的完整修正把相機推過障礙物到另一側，
+        # 只看終點檢查不出來，套用一半的位置正好在障礙物裡）
+        if self.map is not None and any(
+                correction_into_obstacle(self.map[0], self.map[1], self.map[2], here[:2], here[:2] + f * shift_xy,
+                                         self.cfg["corr_free_radius_m"]) for f in (self.cfg["smoothing"], 1.0)):
+            self.stats["rejected"] += 1
+            self.get_logger().warn(f"修正後在地圖障礙物旁，忽略（{shift:.2f} m、{dyaw:.1f}°、內點 {len(idx)}）")
+            return "修正後在障礙物旁"
         if self.pending is None or not consistent(self.pending, (shift_xy, yaw),
                                                   self.cfg["consistency_m"], self.cfg["consistency_deg"]):
             self.pending = (shift_xy, yaw)

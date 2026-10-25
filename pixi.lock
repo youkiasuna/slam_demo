@@ -661,6 +661,7 @@ environments:
       - conda: https://prefix.dev/robostack-jazzy/linux-64/ros-jazzy-rosbag2-0.26.11-hb0f4dca_25.conda
       - conda: https://prefix.dev/robostack-jazzy/linux-64/ros-jazzy-rosbag2-storage-mcap-0.26.11-hb0f4dca_25.conda
       - conda: https://prefix.dev/robostack-jazzy/linux-64/ros-jazzy-rviz2-14.1.24-hb0f4dca_25.conda
+      - conda: https://prefix.dev/robostack-jazzy/linux-64/ros-jazzy-topic-tools-1.3.4-hb0f4dca_25.conda
       - conda: https://prefix.dev/robostack-jazzy/linux-64/ros2-action-msgs-2.0.4-np2py312h1bab3cf_25.conda
       - conda: https://prefix.dev/robostack-jazzy/linux-64/ros2-action-tutorials-cpp-0.33.11-np2py312h1bab3cf_25.conda
       - conda: https://prefix.dev/robostack-jazzy/linux-64/ros2-action-tutorials-interfaces-0.33.11-np2py312h1bab3cf_25.conda
@@ -1052,6 +1053,8 @@ environments:
       - conda: https://prefix.dev/robostack-jazzy/linux-64/ros2-tlsf-0.9.1-np2py312h1bab3cf_25.conda
       - conda: https://prefix.dev/robostack-jazzy/linux-64/ros2-tlsf-cpp-0.17.1-np2py312h1bab3cf_25.conda
       - conda: https://prefix.dev/robostack-jazzy/linux-64/ros2-topic-monitor-0.33.11-np2py312h1bab3cf_25.conda
+      - conda: https://prefix.dev/robostack-jazzy/linux-64/ros2-topic-tools-1.3.4-np2py312h1bab3cf_25.conda
+      - conda: https://prefix.dev/robostack-jazzy/linux-64/ros2-topic-tools-interfaces-1.3.4-np2py312h1bab3cf_25.conda
       - conda: https://prefix.dev/robostack-jazzy/linux-64/ros2-tracetools-8.2.6-np2py312h1bab3cf_25.conda
       - conda: https://prefix.dev/robostack-jazzy/linux-64/ros2-trajectory-msgs-5.3.8-np2py312h1bab3cf_25.conda
       - conda: https://prefix.dev/robostack-jazzy/linux-64/ros2-turtlesim-1.8.4-np2py312h8bbec66_25.conda
@@ -1504,6 +1507,7 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/xyzservices-2026.9.1-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/zipp-4.1.2-pyh5ded981_0.conda
       - conda: https://prefix.dev/robostack-jazzy/linux-64/ros-jazzy-geometry-msgs-5.3.8-hb0f4dca_25.conda
+      - conda: https://prefix.dev/robostack-jazzy/linux-64/ros-jazzy-nav-msgs-5.3.8-hb0f4dca_25.conda
       - conda: https://prefix.dev/robostack-jazzy/linux-64/ros-jazzy-rclpy-7.1.12-hb0f4dca_25.conda
       - conda: https://prefix.dev/robostack-jazzy/linux-64/ros-jazzy-sensor-msgs-5.3.8-hb0f4dca_25.conda
       - conda: https://prefix.dev/robostack-jazzy/linux-64/ros-jazzy-sensor-msgs-py-5.3.8-hb0f4dca_25.conda
@@ -1560,6 +1564,7 @@ environments:
       - conda: https://prefix.dev/robostack-jazzy/linux-64/ros2-iceoryx-posh-2.95.8-py312h24bf083_25.conda
       - conda: https://prefix.dev/robostack-jazzy/linux-64/ros2-libyaml-vendor-1.6.4-np2py312h1bab3cf_25.conda
       - conda: https://prefix.dev/robostack-jazzy/linux-64/ros2-lifecycle-msgs-2.0.4-np2py312h1bab3cf_25.conda
+      - conda: https://prefix.dev/robostack-jazzy/linux-64/ros2-nav-msgs-5.3.8-np2py312h1bab3cf_25.conda
       - conda: https://prefix.dev/robostack-jazzy/linux-64/ros2-python-cmake-module-0.11.1-np2py312h1bab3cf_25.conda
       - conda: https://prefix.dev/robostack-jazzy/linux-64/ros2-rcl-9.2.11-np2py312h1bab3cf_25.conda
       - conda: https://prefix.dev/robostack-jazzy/linux-64/ros2-rcl-action-9.2.11-np2py312h1bab3cf_25.conda
@@ -13906,6 +13911,14 @@ packages:
   run_exports: {}
   size: 2015
   timestamp: 1791440166524
+- conda: https://prefix.dev/robostack-jazzy/linux-64/ros-jazzy-nav-msgs-5.3.8-hb0f4dca_25.conda
+  sha256: 0289f0130c5c9642e722c867719ba458fd9bdd1c2631a78bba9ce011c022a9bf
+  md5: 5c934c888938029ac9df1d7bc3c8eb4a
+  depends:
+  - ros2-nav-msgs ==5.3.8
+  run_exports: {}
+  size: 2014
+  timestamp: 1791434459935
 - conda: https://prefix.dev/robostack-jazzy/linux-64/ros-jazzy-nav2-bringup-1.3.13-hb0f4dca_25.conda
   sha256: afb6cc46539a9a8bf67c2896e49195b3e43f9a5652e128112f3c8ff0f69be93c
   md5: ff9dbb8f2239f100c7b571a71831408b
@@ -14018,6 +14031,14 @@ packages:
   run_exports: {}
   size: 2033
   timestamp: 1791436888304
+- conda: https://prefix.dev/robostack-jazzy/linux-64/ros-jazzy-topic-tools-1.3.4-hb0f4dca_25.conda
+  sha256: df1a064b9179edcc0c3fc6aa38167d6e7cbe1368c7de58ac7055d620d9b9b616
+  md5: 37ceb1573b7e5695cb7bdd0c3a3f4802
+  depends:
+  - ros2-topic-tools ==1.3.4
+  run_exports: {}
+  size: 2022
+  timestamp: 1791436888207
 - conda: https://prefix.dev/robostack-jazzy/linux-64/ros2-action-msgs-2.0.4-np2py312h1bab3cf_25.conda
   sha256: 8ca78dd5ec6bb7e6986c1d3259aea9b914ca4c7a6876ead8cd37998796e2d5bd
   md5: 5a21fc1c2c8695fd34dfa4831babb9af
@@ -23267,6 +23288,48 @@ packages:
   run_exports: {}
   size: 50780
   timestamp: 1791433465508
+- conda: https://prefix.dev/robostack-jazzy/linux-64/ros2-topic-tools-1.3.4-np2py312h1bab3cf_25.conda
+  sha256: e5cddc2d01723f237b1a8793502ca381e50e2f5322177c87155b797aafd5636a
+  md5: eebc5cd87448bbfbab8d5688ec165dce
+  depends:
+  - python
+  - ros2-distro-mutex 0.19.* jazzy_*
+  - ros2-rclcpp
+  - ros2-rclcpp-components
+  - ros2-rclpy
+  - ros2-ros-workspace
+  - ros2-ros2cli
+  - ros2-rosidl-runtime-py
+  - ros2-topic-tools-interfaces
+  - libstdcxx >=15
+  - libgcc >=15
+  - __glibc >=2.28,<3.0.a0
+  - numpy >=1.25,<3
+  - ros2-distro-mutex >=0.19.0,<0.20.0a0
+  - python_abi 3.12.* *_cp312
+  license: Apache-2.0
+  run_exports: {}
+  size: 303177
+  timestamp: 1791435450015
+- conda: https://prefix.dev/robostack-jazzy/linux-64/ros2-topic-tools-interfaces-1.3.4-np2py312h1bab3cf_25.conda
+  sha256: 93832924c9c22fa713e62477951a5a53f80d9bbbe1977704e69879d21952eb5d
+  md5: f36d387cc8d0fbbb2dbb13b06cee6e43
+  depends:
+  - python
+  - ros2-builtin-interfaces
+  - ros2-distro-mutex 0.19.* jazzy_*
+  - ros2-ros-workspace
+  - ros2-rosidl-default-runtime
+  - libgcc >=15
+  - libstdcxx >=15
+  - __glibc >=2.28,<3.0.a0
+  - numpy >=1.25,<3
+  - ros2-distro-mutex >=0.19.0,<0.20.0a0
+  - python_abi 3.12.* *_cp312
+  license: Apache-2.0
+  run_exports: {}
+  size: 327047
+  timestamp: 1791432306607
 - conda: https://prefix.dev/robostack-jazzy/linux-64/ros2-tracetools-8.2.6-np2py312h1bab3cf_25.conda
   sha256: 76c53fecda75ac11e58fe0a10604b76f8b2425da50cceb2e38a1a7a0f1879eb0
   md5: 3e0b617335978a381cf9ae0177d90c99

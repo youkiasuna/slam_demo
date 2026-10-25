@@ -36,6 +36,7 @@ libboost-devel = "*"
 ceres-solver = "*"
 evo = "*"
 pyflakes = ">=4.0.3,<5"
+ros-jazzy-topic-tools = ">=1.3.4,<2"   # /clock 降頻轉發（C++ throttle，更新紀錄 025）
 
 [activation.env]
 # 舊專案用過 42、52、53，這裡避開
@@ -114,3 +115,4 @@ ros-jazzy-sensor-msgs-py = "*"
 ros-jazzy-tf2-ros-py = "*"
 ros-jazzy-geometry-msgs = "*"
 ros-jazzy-std-srvs = "*"
+ros-jazzy-nav-msgs = ">=5.3.8,<6"   # relocalizer 改在這個環境跑（GPU 特徵比對，更新紀錄 025）

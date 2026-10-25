@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 階段 4 閉環測試：Gazebo → OpenVINS（即時）→ TF 橋接 → 即時建圖 → 建圖圈 → Nav2 導航到多個目標 → 評估。
 # 在 pixi 環境內執行：pixi run nav-sim
-# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）TEST_MAP_FAULT_S（同上，建圖圈開始後幾秒）ALLOW_UNKNOWN（1 規劃可穿過未知區）WARMUP（1：建圖圈前先暖機）INFLATION（膨脹半徑 m）COST_SCALING（膨脹成本衰減）CONTROLLER（rpp 或 mppi）STATIC_LAYER（0：全域 costmap 不用靜態地圖）RUN_NAME FORCE_GPU
+# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）TEST_MAP_FAULT_S（同上，建圖圈開始後幾秒）ALLOW_UNKNOWN（1 規劃可穿過未知區）WARMUP（1：建圖圈前先暖機）INFLATION（膨脹半徑 m）COST_SCALING（膨脹成本衰減）RELOC_GPU（1：重新定位的特徵比對用 GPU）CLOCK_HZ（/clock 降頻，0 不降）CONTROLLER（rpp 或 mppi）STATIC_LAYER（0：全域 costmap 不用靜態地圖）RUN_NAME FORCE_GPU
 #
 # 真值的用途只有兩個：建圖圈用它開車（代替實際上人工遙控繞場）、事後評估。
 # SLAM、建圖、Nav2 都只看相機與 IMU。
@@ -49,7 +49,17 @@ else
   python sim/generate_world.py --seed "$SEED" --output "$RUN/world" --no-depth
 fi
 start gazebo.log gz sim -r -s --headless-rendering "$RUN/world.sdf" -v 2
-start bridge.log ros2 run ros_gz_bridge parameter_bridge --ros-args -p config_file:="$ROOT/sim/config/bridge.yaml"
+# /clock 降頻（CLOCK_HZ，預設 100；0 = 不降頻）：Gazebo 每個物理步（2.5 ms）發一次 /clock，每個 use_sim_time 的
+# Python 節點都要逐則處理，一個約 20% CPU（7 個約 1.4 核）。改由 C++ 的 topic_tools throttle 轉發（更新紀錄 025）
+CLOCK_HZ="${CLOCK_HZ:-100}"
+BRIDGE_CFG="$ROOT/sim/config/bridge.yaml"
+if [[ "$CLOCK_HZ" != 0 ]]; then
+  sed 's|^- ros_topic_name: /clock$|- ros_topic_name: /clock_raw|' "$BRIDGE_CFG" > "$RUN/bridge.yaml"
+  grep -q "ros_topic_name: /clock_raw" "$RUN/bridge.yaml" || { echo "bridge.yaml 找不到 /clock" >&2; exit 1; }
+  BRIDGE_CFG="$RUN/bridge.yaml"
+  start clock.log ros2 run topic_tools throttle messages /clock_raw "$CLOCK_HZ" /clock
+fi
+start bridge.log ros2 run ros_gz_bridge parameter_bridge --ros-args -p config_file:="$BRIDGE_CFG"
 start rsp.log ros2 run robot_state_publisher robot_state_publisher --ros-args \
   -p use_sim_time:=true -p robot_description:="$(< "$RUN/world.urdf")"
 python tools/check_topics.py --timeout 90 | tee "$RUN/topic_check.json"
@@ -78,14 +88,22 @@ if [[ "$DEPTH_TOPIC" == "/camera/depth_est" ]]; then
 fi
 start mapper.log python nav/live_mapper.py --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC"
 RELOC="${RELOC:-1}"   # 1：建圖圈存關鍵幀、導航時對建圖圈重新定位
-if [[ "$RELOC" == 1 ]]; then
-  start reloc.log python nav/relocalizer.py --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC"
+# 1：relocalizer 在 pixi 的 depth 環境跑（有 PyTorch），ORB 暴力比對用 GPU。CPU 版在 VIO 恢復期間每次全域比對
+# 685 ms、佔 4–6 核，GPU 版 22 ms（更新紀錄 025）
+RELOC_GPU="${RELOC_GPU:-1}"
+if [[ "$RELOC" == 1 && "$RELOC_GPU" == 1 ]]; then
+  PIXI="$(command -v pixi || echo "$HOME/.pixi/bin/pixi")"
+  start reloc.log env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+    "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python nav/relocalizer.py \
+    --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC"
+elif [[ "$RELOC" == 1 ]]; then
+  start reloc.log python nav/relocalizer.py --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC" -p gpu_match:=false
 fi
 start pose_logger.log python tools/pose_logger.py --topic /slam/odom --type odometry \
   --out "$RUN/slam_base.tum" --stats "$RUN/pose_logger.json"
 start record.log ros2 bag record --use-sim-time -s mcap --storage-preset-profile zstd_fast -o "$RUN/bag" \
   /clock /sim/truth_odom /slam/odom /cmd_vel /cmd_vel_nav /collision_monitor_state /map /tf_static /reloc/correction /reloc/anchor /vio_guard/state /camera/depth_est/status \
-  /local_costmap/costmap /global_costmap/costmap /plan   # 卡住時要看 costmap 與路線（更新紀錄 021）
+  /local_costmap/costmap /global_costmap/costmap /plan /imu/data   # 卡住時要看 costmap 與路線（021）；IMU 比例（026）
 
 GUARD="${GUARD:-1}"   # 1：VIO 健康監測與失效恢復（建圖圈：駕駛 → vio_guard；導航：collision monitor → vio_guard → /cmd_vel）
 DRIVE_CMD=/cmd_vel
