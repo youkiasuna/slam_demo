@@ -69,9 +69,13 @@ python tools/make_openvins_config.py --manifest "$RUN/world.json" --out "$RUN/op
 # 用迴圈包住 OpenVINS：vio_guard 判定失效時會結束它，這裡自動重啟（車子靜止時由 ZUPT 初始化）
 # OpenVINS 每秒寫 IMU bias；vio_guard 重啟 OpenVINS 後的靜止初始化沿用（patches/open_vins_bias_prior.patch）
 export OV_BIAS_FILE="$RUN/openvins/bias.txt"
+# 不發布 OpenVINS 自己的 TF（global → imu、imu → cam0）：IMU 頻率各約 160 Hz，佔 /tf 的 88%，有 TF 監聽器的節點
+# （relocalizer、live_mapper 是 Python）都要逐則處理，卻沒有節點用到（TF 樹由 slam_tf_bridge 發布）；重啟後還沒收到 /clock 時
+# 時間戳是 0，每次重啟都讓 Nav2 各節點印 TF_OLD_DATA 警告（更新紀錄 030）
 start openvins.log bash -c 'while true; do
   ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
     -p use_sim_time:=true -p verbosity:=WARNING -p use_stereo:=false -p max_cameras:=1 \
+    -p publish_global_to_imu_tf:=false -p publish_calibration_tf:=false \
     -p config_path:="$0"
   echo "OpenVINS 結束，1 秒後重啟"; sleep 1
 done' "$RUN/openvins/estimator_config.yaml"
@@ -82,7 +86,7 @@ start tf_bridge.log python nav/slam_tf_bridge.py --ros-args -p use_sim_time:=tru
 if [[ "$DEPTH_TOPIC" == "/camera/depth_est" ]]; then
   # 純相機：即時單目深度（DA3 + VIO 尺度校正，GPU），取代 Gazebo 真值深度
   PIXI="$(command -v pixi || echo "$HOME/.pixi/bin/pixi")"
-  start depth_node.log env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+  start depth_node.log env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE \
     "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python depth/live_depth_node.py \
     --ros-args -p use_sim_time:=true
 fi
@@ -92,8 +96,10 @@ RELOC="${RELOC:-1}"   # 1：建圖圈存關鍵幀、導航時對建圖圈重新�
 # 685 ms、佔 4–6 核，GPU 版 22 ms（更新紀錄 025）
 RELOC_GPU="${RELOC_GPU:-1}"
 if [[ "$RELOC" == 1 && "$RELOC_GPU" == 1 ]]; then
+  # OMP_WAIT_POLICY=PASSIVE：depth 環境的 OpenCV 用 OpenMP，工作執行緒做完每個平行區段後預設會空轉等待，
+  # relocalizer 每秒 5 次 cvtColor + 1 次 ORB 就讓它佔掉約 50–67% CPU（更新紀錄 030）
   PIXI="$(command -v pixi || echo "$HOME/.pixi/bin/pixi")"
-  start reloc.log env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+  start reloc.log env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE \
     "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python nav/relocalizer.py \
     --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC"
 elif [[ "$RELOC" == 1 ]]; then
