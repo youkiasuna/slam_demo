@@ -64,6 +64,8 @@ class OccupancyMapper:
     def __post_init__(self) -> None:
         self.logodds = np.zeros((self.spec.size_xy[1], self.spec.size_xy[0]), dtype=np.float32)
         self.frames = 0
+        self.locked = None        # lock_known 之後：鎖住的格子（bool 遮罩）與它們的值
+        self.locked_vals = None
 
     def _rays(self, depth: np.ndarray, fx: float, fy: float, cx: float, cy: float) -> np.ndarray:
         """取樣像素 → 相機光學座標下的 3D 點 (N, 3)，只留有效深度。"""
@@ -117,6 +119,7 @@ class OccupancyMapper:
         free = np.setdiff1d(free, hits, assume_unique=True)
         self._update(free, p.miss_logodds)
         self._update(hits, p.hit_logodds)
+        self.restore_locked()
         self.frames += 1
 
     def _valid_linear(self, cells: np.ndarray) -> np.ndarray:
@@ -136,6 +139,18 @@ class OccupancyMapper:
         x, y = self.spec.cell_centers()
         mask = (x - xy[0]) ** 2 + (y - xy[1]) ** 2 <= radius ** 2
         self.logodds[mask] = np.minimum(self.logodds[mask], self.params.free_threshold - 0.1)
+        self.restore_locked()
+
+    def lock_known(self) -> int:
+        """鎖住目前已判定 free / occupied 的格子，之後的整合只改其他（unknown 或還沒確定的）格子。回傳鎖住的格數。"""
+        p = self.params
+        self.locked = (self.logodds <= p.free_threshold) | (self.logodds >= p.occupied_threshold)
+        self.locked_vals = self.logodds[self.locked].copy()
+        return int(self.locked.sum())
+
+    def restore_locked(self) -> None:
+        if self.locked is not None:
+            self.logodds[self.locked] = self.locked_vals
 
     def grid(self) -> np.ndarray:
         out = np.full(self.logodds.shape, UNKNOWN, dtype=np.int8)

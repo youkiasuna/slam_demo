@@ -1,7 +1,7 @@
 """即時建圖節點：深度影像 + TF（map → camera_optical_frame）→ /map（nav_msgs/OccupancyGrid）。
 
-另外把每張深度影像取樣成點雲 /camera/obstacle_points（相機座標），給 Nav2 的障礙層與 collision monitor
-做即時近距離避障：即時看到的障礙物是相對於車子的，不受全域地圖漂移影響。
+另外把每張深度影像取樣成點雲（相機座標）：/camera/obstacle_points_local 一直發布，給 local costmap 的障礙層與 collision monitor；
+/camera/obstacle_points 只在錨定時發布，給 global costmap（更新紀錄 039）。障礙層與 collision monitor 負責即時近距離避障：即時看到的障礙物是相對於車子的，不受全域地圖漂移影響。
 
 點雲與建圖分開：收到深度立刻發布點雲；地圖整合由計時器只處理最新一張（舊的丟掉）。否則整合跟不上
 深度頻率時，訊息在佇列裡堆積，點雲會晚 1–2 秒，collision monitor 判定來源過期而反覆煞車（更新紀錄 012）。
@@ -16,6 +16,9 @@ numpy 整合每個小運算都要重新搶 GIL，閉環中一張從約 40 ms 變
 建圖圈後凍結（~/freeze，run_nav_sim.sh 的 FREEZE_MAP=1）：導航中定位差 0.3 m 時，同一個障礙物會在錯的位置再畫一次，
 車子路線旁出現假的 occupied 格；這些格子在靜態層裡，Nav2 的清除 costmap 清不掉，還會讓 relocalizer 擋掉修回來的修正
 （b25_s42_2：卡住 2 分鐘、3 個目標中止，更新紀錄 029）。凍結後地圖只剩建圖圈的結果，即時看到的障礙物交給 costmap 的障礙層。
+只鎖已知格子（freeze_mode:=known，FREEZE_MAP=2）：建圖圈判定為 free / occupied 的格子不再改，導航中的深度只補建圖圈還是
+unknown 的格子（房間內部）。不凍結時，定位差 0.3–0.4 m 的深度會把建圖圈畫對的障礙物用 free 射線擦掉（b34_s33：
+障礙物右端 0.25 m 被擦掉，3 s 後車子擦過那個角，間距 0.01 m，更新紀錄 041）。
 VIO 失效回滾：VIO 發散到 vio_guard 判定失效之間有幾秒，這段整合進地圖的深度位姿是錯的。收到 /vio_guard/reset 時
 把地圖還原到 rollback_s 秒之前：每 snapshot_period_s 秒存一份地圖快照，回滾時取截止時間前最後一份，
 再重播快照之後、截止時間之前的紀錄（更新紀錄 017）。
@@ -119,6 +122,7 @@ class MapHistory:
             start = 0
         replay = [r for r in records[start:] if r[4] < cutoff]
         replay_records(mapper, replay, intrinsics, robot_radius)
+        mapper.restore_locked()   # 沒有快照時上面歸零了
         return records[:start] + replay
 
 
@@ -167,6 +171,7 @@ class LiveMapper(Node):
         self.latest_depth = None
         self.anchored = True   # VIO 重啟到重新錨定之間，位姿相對地圖是錯的，暫停整合
         self.frozen = False    # 凍結後不再整合深度、不回滾（點雲照常發布）
+        self.freeze_mode = self.declare_parameter("freeze_mode", "all").value   # all：全部凍結；known：只鎖已知格子
         self.create_subscription(Bool, "/slam/anchored", lambda m: setattr(self, "anchored", m.data), 10)
         sensor_group, map_group = MutuallyExclusiveCallbackGroup(), MutuallyExclusiveCallbackGroup()
         self.create_subscription(Image, g("depth_topic"), self.on_depth, qos_profile_sensor_data,
@@ -286,8 +291,17 @@ class LiveMapper(Node):
         return response
 
     def on_freeze(self, request, response):
-        self.frozen = bool(request.data)
         response.success = True
+        if self.freeze_mode == "known":
+            if request.data:
+                n = self.mapper.lock_known()
+                response.message = f"地圖鎖住已知的 {n} 格，其餘照常更新（已整合 {self.mapper.frames} 張）"
+            else:
+                self.mapper.locked = self.mapper.locked_vals = None
+                response.message = "地圖解除鎖定"
+            self.get_logger().info(response.message)
+            return response
+        self.frozen = bool(request.data)
         response.message = f"地圖{'凍結' if self.frozen else '恢復更新'}（已整合 {self.mapper.frames} 張）"
         self.get_logger().info(response.message)
         return response

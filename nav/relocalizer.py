@@ -512,6 +512,8 @@ class Relocalizer(Node):
         self.localizing = False
         self.intr = None
         self.images: dict[int, np.ndarray] = {}
+        self.depth_stats = Counter()   # 每 20 s 記錄一次深度影像的去向（診斷重新定位實際嘗試頻率）
+        self.depth_stats_t = None
         self.last_kf_pose = None
         self.last_try = -math.inf
         self.stats = {"attempts": 0, "accepted": 0, "rejected": 0, "inconsistent": 0, "over_budget": 0}
@@ -830,6 +832,16 @@ class Relocalizer(Node):
         for old in [k for k in self.images if k < t - 2_000_000_000]:
             del self.images[old]
 
+    def log_depth_stats(self, msg) -> None:
+        now = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        self.depth_stats["深度"] += 1
+        if self.depth_stats_t is None:
+            self.depth_stats_t = now
+        elif now - self.depth_stats_t >= 20.0:
+            self.get_logger().info(f"20 s 深度去向：{dict(self.depth_stats)}，影像暫存 {len(self.images)}")
+            self.depth_stats.clear()
+            self.depth_stats_t = now
+
     def camera_pose(self, msg) -> np.ndarray | None:
         try:
             tf = self.tf_buffer.lookup_transform("map", self.camera_frame, Time.from_msg(msg.header.stamp),
@@ -842,7 +854,9 @@ class Relocalizer(Node):
         if self.intr is None or msg.encoding != "32FC1":
             return
         image = self.images.get(self.stamp_ns(msg))
+        self.log_depth_stats(msg)
         if image is None:
+            self.depth_stats["找不到對應影像"] += 1
             return
         img = np.frombuffer(image.data, np.uint8).reshape(image.height, image.step)[:, : image.width * 3]
         gray = cv2.cvtColor(img.reshape(image.height, image.width, 3), cv2.COLOR_RGB2GRAY)
@@ -862,6 +876,7 @@ class Relocalizer(Node):
             return
         t_map_cam = self.camera_pose(msg)
         if t_map_cam is None:
+            self.depth_stats["查不到 TF"] += 1
             return
         self.pose_hist.append((now, t_map_cam))
         while self.pose_hist and now - self.pose_hist[0][0] > 30.0:
@@ -896,8 +911,10 @@ class Relocalizer(Node):
             return
         if self.nav_kf_from <= now < self.nav_kf_until:
             self.maybe_add_nav_keyframe(gray, depth, t_map_cam, now)
+        self.depth_stats["導航中"] += 1
         if now - self.last_try >= self.cfg["localize_period_s"]:
             self.last_try = now
+            self.depth_stats["嘗試修正"] += 1
             try:
                 self.localize(gray, t_map_cam, msg.header.stamp)
             except Exception as e:   # 一次比對出錯不能讓節點結束（demo_interior13：節點結束後 14 次重啟都無法錨定）
@@ -1076,14 +1093,16 @@ class Relocalizer(Node):
         t_map_cam_reloc = np.linalg.inv(t_cam_map)
         corr = correction_4dof(t_map_cam_reloc, t_map_cam_vio)
         shift = float(np.linalg.norm(corr[:2, 3] + corr[:2, :2] @ here[:2] - here[:2]))
+        # 內點到相機的中位距離：房間內部只看得到建圖圈在外圍拍的關鍵幀，遠處的點給的修正可能較差（b34_s33，診斷用）
+        rng = float(np.median(np.linalg.norm(obj[idx] - t_map_cam_reloc[:3, 3], axis=1)))
         dyaw = abs(math.degrees(yaw_of(corr[:3, :3])))
         if shift > self.cfg["max_correction_m"] or dyaw > self.cfg["max_correction_deg"]:
             self.stats["rejected"] += 1
-            self.get_logger().warn(f"修正量過大，忽略（{shift:.2f} m、{dyaw:.1f}°、內點 {len(idx)}）")
+            self.get_logger().warn(f"修正量過大，忽略（{shift:.2f} m、{dyaw:.1f}°、內點 {len(idx)}、距離 {rng:.1f} m）")
             return "修正量過大"
         if weak_large_correction(shift, len(idx), self.cfg):
             self.stats["rejected"] += 1
-            self.get_logger().warn(f"修正大但內點不夠，忽略（{shift:.2f} m、{dyaw:.1f}°、內點 {len(idx)}）")
+            self.get_logger().warn(f"修正大但內點不夠，忽略（{shift:.2f} m、{dyaw:.1f}°、內點 {len(idx)}、距離 {rng:.1f} m）")
             return "大修正內點不足"
         # 以車子目前位置為中心的修正：平移 shift_xy、旋轉 yaw
         shift_xy = corr[:2, 3] + corr[:2, :2] @ here[:2] - here[:2]
@@ -1125,7 +1144,7 @@ class Relocalizer(Node):
         q = matrix_to_quat(corr[:3, :3])
         msg.pose.orientation.x, msg.pose.orientation.y, msg.pose.orientation.z, msg.pose.orientation.w = q
         self.pub.publish(msg)
-        self.get_logger().info(f"重新定位：修正 {shift:.2f} m、{dyaw:.1f}°（內點 {len(idx)}，"
+        self.get_logger().info(f"重新定位：修正 {shift:.2f} m、{dyaw:.1f}°（內點 {len(idx)}、距離 {rng:.1f} m，"
                                f"累計接受 {self.stats['accepted']}/{self.stats['attempts']}）")
         if shift < self.cfg["nav_kf_max_shift_m"] and dyaw < self.cfg["nav_kf_max_deg"]:
             self.nav_kf_from = -math.inf

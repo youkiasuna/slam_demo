@@ -215,3 +215,21 @@ def test_map_rollback_restores_state_before_cutoff():
         a, b = live.grid(), ref.grid()
         assert (a == b).all(), cutoff    # 錯誤位姿的影格會改變約 1.3% 的格子；回滾後應完全一致
         assert all(sn.stamp < cutoff for sn in hist.snapshots)
+
+
+def test_lock_known_keeps_lap_cells_and_fills_unknown():
+    # 建圖圈看到 x = 2 的牆後鎖住；之後定位偏了 0.5 m（看起來牆在 x = 2.5）：原本的牆不能被 free 射線擦掉，牆後 unknown 的格子照常補上
+    spec = GridSpec(resolution=0.05, origin_xy=(-1.0, -2.0), size_xy=(80, 80))
+    cell = lambda x, y: tuple(spec.world_to_cell(np.array([[x, y]]))[0])
+    t = camera_pose()
+    for locked in (False, True):
+        mapper = OccupancyMapper(spec, DENSE)
+        for _ in range(3):
+            mapper.integrate(render_wall(t), INTR, t)
+        if locked:
+            assert mapper.lock_known() > 0
+        for _ in range(10):
+            mapper.integrate(render_wall(t, wall_x=2.5), INTR, t)
+        grid = mapper.grid()
+        assert grid[cell(2.51, 0.0)] == OCCUPIED
+        assert (grid[cell(2.01, 0.0)] == OCCUPIED) == locked
