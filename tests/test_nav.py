@@ -265,6 +265,9 @@ def test_rollback_keyframes_drops_recent_and_rewinds_distance():
     assert [kf.stamp for kf in kept] == [10.0, 11.0, 12.0, 13.0, 14.0]
     assert traveled == pytest.approx(1.2)
     assert rollback_keyframes(kfs, cutoff=5.0) == ([], 0.0)
+    kfs[0].origin, kfs[0].stamp = True, 16.0                  # 起點關鍵幀在截止之後存的：仍然保留（更新紀錄 037）
+    kept, traveled = rollback_keyframes(kfs, cutoff=5.0)
+    assert [kf.origin for kf in kept] == [True] and traveled == 0.0
 
 
 def test_slow_vio_detector():

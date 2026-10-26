@@ -235,8 +235,10 @@ def starts_new_vio(prev_t: float | None, t: float, reset_t: float, min_gap_s: fl
 
 
 def rollback_keyframes(keyframes: list[Keyframe], cutoff: float) -> tuple[list[Keyframe], float]:
-    """丟掉時間戳 ≥ cutoff 的關鍵幀；回傳保留的關鍵幀與最後一個的走過距離（建圖圈距離退回這裡）。"""
-    kept = [kf for kf in keyframes if kf.stamp < cutoff]
+    """丟掉時間戳 ≥ cutoff 的關鍵幀；回傳保留的關鍵幀與最後一個的走過距離（建圖圈距離退回這裡）。
+    起點關鍵幀一定保留：它是出發前車子還沒動時存的，VIO 還沒開始漂。033 讓起步發散在出發後幾秒就被抓到，
+    b31_s3 起點關鍵幀存下 4.9 s 後就判定失效、被回滾丟掉，之後 120 s 每次都是「沒有關鍵幀」（更新紀錄 037）。"""
+    kept = [kf for kf in keyframes if kf.stamp < cutoff or kf.origin]
     return kept, (kept[-1].traveled if kept else 0.0)
 
 
@@ -596,7 +598,10 @@ class Relocalizer(Node):
             n = len(self.keyframes)
             cutoff = self.get_clock().now().nanoseconds * 1e-9 - self.rollback_s
             self.keyframes, self.traveled = rollback_keyframes(self.keyframes, cutoff)
+            # 截止前沒有位姿（建圖圈剛開始就失效）時用最早的一筆，不要讓接續失效、等滿 120 s（b31_s3，更新紀錄 037）
             self.fallback_pose = trusted_pose(self.pose_hist, cutoff)
+            if self.fallback_pose is None and self.pose_hist:
+                self.fallback_pose = self.pose_hist[0][1]
             self.last_kf_pose = None
             # 重新錨定後的位姿和保留的關鍵幀在同一個 map 座標：距離從最後一個關鍵幀接著算
             self.last_vio_xy = self.keyframes[-1].t_map_cam[:2, 3].copy() if self.keyframes else None
