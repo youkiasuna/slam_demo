@@ -149,6 +149,13 @@ def trusted_pose(history, cutoff: float) -> np.ndarray | None:
     return None
 
 
+def drifted_views(base_xys, xy, max_shift_m: float) -> list[int]:
+    """全域重新定位時車子只停著或原地轉，各視角 VIO 的 base 位置應該相同。和目前差超過 max_shift_m 的視角，
+    表示 VIO 在兩者之間漂了、不在同一個 odom 座標，不能一起解（b25_s57：VIO 原地轉時漂 1.0 m，把漂移前後的視角
+    一起解，內點 63% 通過，錨點差 0.4 m，更新紀錄 028）。回傳要丟掉的視角索引。"""
+    return [i for i, b in enumerate(base_xys) if math.hypot(b[0] - xy[0], b[1] - xy[1]) > max_shift_m]
+
+
 def cam_heading(t: np.ndarray) -> float:
     """相機（光學座標，z 朝前）在水平面上的朝向。"""
     return math.atan2(t[1, 2], t[0, 2])
@@ -384,6 +391,7 @@ class Relocalizer(Node):
         p("keyframe_warmup_s", 10.0)
         p("anchor_votes", 3)
         p("anchor_window_s", 30.0)     # 全域重新定位只看最近這麼多秒的錨點
+        p("view_max_shift_m", 0.15)     # 視角之間 VIO 的 base 位置最多差這麼多（車子沒有平移，見 drifted_views）
         p("view_min_inliers", 20)       # 單一視角 RANSAC 內點至少這麼多才收進多視角估計
         p("mv_min_inliers", 150)        # 多視角估計的對應點總數下限
         p("mv_min_spread_deg", 45.0)    # 參與的視角朝向至少差這麼多（同一個畫面重算不算獨立）
@@ -407,7 +415,7 @@ class Relocalizer(Node):
         self.cfg = {k: g(k) for k in ("keyframe_dist_m", "keyframe_angle_deg", "localize_period_s",
                                       "min_inliers", "max_correction_m", "max_correction_deg", "smoothing",
                                       "consistency_m", "consistency_deg", "budget_base_m", "budget_per_m", "fresh_budget_per_m", "fresh_window_m",
-                                      "keyframe_warmup_s", "anchor_votes", "anchor_window_s", "view_min_inliers", "mv_min_inliers",
+                                      "keyframe_warmup_s", "anchor_votes", "anchor_window_s", "view_max_shift_m", "view_min_inliers", "mv_min_inliers",
                                       "mv_min_spread_deg", "mv_max_rms_px", "mv_max_sigma_m", "mv_max_sigma_deg", "mv_narrow_max_sigma_m", "anchor_free_radius_m", "corr_free_radius_m",
                                       "loop_early_frac", "loop_max_m", "nav_kf_window_s", "nav_kf_max_shift_m",
                                       "nav_kf_max_deg", "nav_kf_dist_m", "nav_kf_max")}
@@ -417,7 +425,7 @@ class Relocalizer(Node):
         self.loop_votes: list[tuple[np.ndarray, float]] = []
         self.global_stats: Counter[str] = Counter()
         self.local_reasons: Counter[str] = Counter()   # 一般重新定位每次的結果
-        self.views: list[tuple] = []   # 全域重新定位的視角：(時間, T_odom_cam, 地圖點, 像素, 單張錨點, 內點數)
+        self.views: list[tuple] = []   # 全域重新定位的視角：(時間, T_odom_cam, 地圖點, 像素, 單張錨點, 內點數, base 在 odom 的 xy)
         self.pending = None            # 上一次通過其他檢查、等待第二次確認的修正 (shift_xy, yaw)
         self.cumulative = np.zeros(3)  # 累計已發布的修正 (x, y, yaw)
         self.fresh = False             # 是否為 VIO 重啟、重新錨定之後
@@ -433,6 +441,7 @@ class Relocalizer(Node):
         self.heading = HeadingPrior()
         self.yaw_hist: deque[tuple[float, float]] = deque()   # 這段 VIO 最近 15 s 的相機朝向（odom），朝向先驗用
         self.r_base_cam = None
+        self.t_base_cam = None   # base → 相機（drifted_views 用相機位姿換算 base 位置）
         # 新的 VIO 從哪個時間戳開始有位姿。全域重新定位只能用這之後的影像：舊的 OpenVINS 收到結束訊號後還會再發幾筆位姿，
         # TF 也還留著舊的 odom，之前的影像查到的是舊 VIO（或內插到舊 VIO）的位姿（b21_s3：把舊 VIO 的偏航當成新 VIO 的起點，
         # 朝向先驗錯 134°，對的錨點全被拒絕，更新紀錄 024）
@@ -508,8 +517,9 @@ class Relocalizer(Node):
         t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         if self.r_base_cam is None:
             try:
-                self.r_base_cam = transform_to_matrix(
-                    self.tf_buffer.lookup_transform(msg.child_frame_id, self.camera_frame, Time()))[:3, :3]
+                self.t_base_cam = transform_to_matrix(
+                    self.tf_buffer.lookup_transform(msg.child_frame_id, self.camera_frame, Time()))
+                self.r_base_cam = self.t_base_cam[:3, :3]
             except TransformException:
                 pass
         yaw = None
@@ -622,7 +632,13 @@ class Relocalizer(Node):
         anchor4 = se3(rot_z(yaw_of(anchor[:3, :3])), (anchor[0, 3], anchor[1, 3], 0.0))
         now = stamp.sec + stamp.nanosec * 1e-9
         self.views = [v for v in self.views if now - v[0] <= self.cfg["anchor_window_s"]]
-        self.views.append((now, t_odom_cam, obj[idx], img[idx], anchor, len(idx)))
+        base_xy = (t_odom_cam @ np.linalg.inv(self.t_base_cam) if self.t_base_cam is not None else t_odom_cam)[:2, 3]
+        drop = drifted_views([v[6] for v in self.views], base_xy, self.cfg["view_max_shift_m"])
+        if drop:
+            self.get_logger().warn(f"車子沒有平移，VIO 的位置卻和 {len(drop)} 個舊視角差超過 {self.cfg['view_max_shift_m']:.2f} m："
+                                   "VIO 在漂，丟掉這些視角")
+            self.views = [v for i, v in enumerate(self.views) if i not in drop]
+        self.views.append((now, t_odom_cam, obj[idx], img[idx], anchor, len(idx), base_xy))
         total = sum(v[5] for v in self.views)
         heads = np.array([math.atan2(v[1][1, 2], v[1][0, 2]) for v in self.views])   # 光軸在 odom 的水平方向
         spread = max((abs(math.degrees(math.atan2(math.sin(a - b), math.cos(a - b)))) for a in heads for b in heads), default=0.0)

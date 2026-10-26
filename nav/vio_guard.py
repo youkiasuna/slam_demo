@@ -13,6 +13,7 @@ live_mapper 與 relocalizer 收到 reset 後丟掉失效前 rollback_s 秒的地
   2. 結束目前的 OpenVINS（閉環腳本用迴圈包住它，會自動重啟；車子靜止時由 ZUPT 初始化）
   3. slam_tf_bridge 收到 reset 後重新計算高度修正、等待重新錨定；relocalizer 進入全域模式求絕對位姿
   4. 收到 /slam/anchored 後恢復輸出、清除 costmap；recover_timeout_s 內沒重新錨定就從 1. 重來
+     恢復期間車子只停著或原地轉，新的 VIO 位置卻漂超過 recover_drift_m 時也從 1. 重來（`RecoveryDrift`，更新紀錄 028）
   恢復期間的指令由這裡發出（不轉發控制器）：新的 VIO 開始輸出後先停 scan_after_s 秒；還沒錨定就原地掃描，
   每次轉約 30° 再停 scan_pause_s 秒，最多一圈，找一個看得到已建關鍵幀的方向（更新紀錄 018：在建圖圈沒看過的
   房間內部或轉角，當下的畫面對不上任何關鍵幀，全域重新定位一直「PnP 內點太少」）。
@@ -232,6 +233,32 @@ class StillDriftLatch:
         return self.on
 
 
+class RecoveryDrift:
+    """恢復期間新 VIO 的 base 位置離它第一筆位姿多遠。恢復時車子只停著或原地轉，base 位置應該不變；
+    新的 VIO 在原地轉時估出位移，relocalizer 會用漂移前後的視角解出錯的錨點，錨定後幾秒又失效
+    （b25_s57：轉了 40 s 漂 1.0 m，錨點差 0.4 m，錨定後 2.9 s 又失效；b25_s77：漂 0.56 m，1.5 s 後又失效，更新紀錄 028）。
+    新的 VIO 從位姿時間戳中斷超過 min_gap_s 後的第一筆算起：舊的 OpenVINS 被結束前最多還會送 3 s，不能當起點。"""
+
+    def __init__(self, min_gap_s: float = 1.0):
+        self.min_gap_s = min_gap_s
+        self.last_stamp: float | None = None
+        self.origin: tuple[float, float] | None = None
+
+    def reset(self) -> None:
+        self.origin = None
+
+    def update(self, stamp: float, xy: tuple[float, float], recovering: bool) -> float:
+        """回傳 base 離新 VIO 第一筆位姿的距離；不在恢復中或新的 VIO 還沒出來時為 0。"""
+        new_session = self.last_stamp is not None and stamp - self.last_stamp > self.min_gap_s
+        self.last_stamp = stamp
+        if not recovering:
+            self.origin = None
+            return 0.0
+        if new_session:
+            self.origin = xy
+        return 0.0 if self.origin is None else math.hypot(xy[0] - self.origin[0], xy[1] - self.origin[1])
+
+
 def kill_matching(match: str, sig: int = signal.SIGTERM) -> list[int]:
     """結束命令列含 run_subscribe_msckf 與 match 的程序。
     不用 pkill -f：本節點的參數也含同一個設定檔路徑，會把自己一起殺掉。"""
@@ -284,6 +311,9 @@ class VioGuard(Node):
         # collision monitor：b16/b17 換場景的接觸樣本大多（215/329、625/670、100/100）發生在恢復期間（更新紀錄 024）
         self.declare_parameter("scan_clearance_m", 0.32)
         self.declare_parameter("escalate_noscan_after", 1)   # 不能掃描的恢復連續幾次沒錨定後改用慢速掃描（chained_scan_decision）
+        # 恢復期間新的 VIO 位置漂超過這個值（車子只停著或原地轉）就再重啟（RecoveryDrift）。
+        # b22、b25 其他的恢復最多漂 0.26 m；錨定錯、錨定後 3 s 內又失效的 2 次是 0.56、1.01 m（更新紀錄 028）
+        self.declare_parameter("recover_drift_m", 0.3)
         # 太靠近障礙物不能掃描時先倒退這麼遠（車尾那一側在失效當下的 local costmap 上要是空的），再看能不能掃描。
         # 只停著不掃描的話，正對近距離障礙物時 OpenVINS 常常初始化不了（b18b_s3：離障礙物 0.23 m，連續 6 次重啟）
         # 預設關閉：b18c_s57 倒退時撞到車後的障礙物（local costmap 不記錄未知區、VIO 發散時朝向也可能不準，判斷不可靠）
@@ -309,6 +339,9 @@ class VioGuard(Node):
         self.chain_scan_allowed = True   # 這串恢復第一次失效時的掃描判斷（連續重啟時沿用）
         self.chain_noscan = 0
         self.escalate_after = int(g("escalate_noscan_after"))
+        self.recover_drift_m = g("recover_drift_m")
+        self.recov_drift = RecoveryDrift()
+        self.drifted = 0.0   # 恢復期間偵測到的新 VIO 漂移（> 0 時下一個 tick 重啟）
         self.create_subscription(OccupancyGrid, "/local_costmap/costmap", lambda m: setattr(self, "local_costmap", m), 1)
         self.vio_back = None   # 恢復期間新的 VIO 第一次輸出的時間
         self.blind_logged = False
@@ -352,6 +385,11 @@ class VioGuard(Node):
             self.vio_back = t
         v = msg.twist.twist.linear
         self.vio_speed = (v.x ** 2 + v.y ** 2) ** 0.5
+        p = msg.pose.pose.position
+        d = self.recov_drift.update(msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9, (p.x, p.y),
+                                    self.state == "recovering")
+        if d > self.recover_drift_m + (self.backup_m if self.backup_window is not None else 0.0):
+            self.drifted = max(self.drifted, d)
         if self.state == "ok":
             q = msg.pose.pose.orientation
             yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y ** 2 + q.z ** 2))
@@ -405,6 +443,9 @@ class VioGuard(Node):
         if self.state == "recovering" and t - self.recover_started > self.recover_timeout:
             self.trigger(f"{self.recover_timeout:.0f} 秒內沒有重新錨定")
             return
+        if self.state == "recovering" and self.drifted > 0.0:
+            self.trigger(f"恢復中車子沒有平移，新的 VIO 位置卻漂了 {self.drifted:.2f} m")
+            return
         if self.state == "recovering":
             cmd = Twist()
             scan_t0 = self.recover_started
@@ -450,6 +491,8 @@ class VioGuard(Node):
         self.vio_back = None
         self.blind_logged = False
         self.drift_latch.on = False
+        self.recov_drift.reset()
+        self.drifted = 0.0
         # 失效當下的 local costmap（之後 VIO 重啟、odom 換了，但車子停著，障礙物相對車子的位置不變）
         cm = self.local_costmap
         self.backup_window = None

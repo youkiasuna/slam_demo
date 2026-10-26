@@ -633,6 +633,30 @@ def test_heading_prior_tracks_rotation_until_old_vio_ends():
     assert h2.predict(0.0) is None
 
 
+def test_recovery_drift():
+    from nav.vio_guard import RecoveryDrift
+
+    r = RecoveryDrift()
+    assert r.update(10.0, (5.0, 5.0), False) == 0.0          # 正常導航中不算
+    r.reset()                                                 # 判定失效
+    assert r.update(10.5, (5.2, 5.0), True) == 0.0           # 舊的 OpenVINS 結束前還在送：不能當起點
+    assert r.update(14.0, (0.0, 0.0), True) == 0.0           # 中斷 3.5 s 後新的 VIO 第一筆
+    assert abs(r.update(14.1, (0.3, 0.4), True) - 0.5) < 1e-9
+    r.reset()                                                 # 連續重啟
+    assert r.update(14.2, (0.3, 0.4), True) == 0.0
+    assert r.update(18.0, (0.0, 0.0), True) == 0.0
+    assert abs(r.update(18.1, (0.0, 0.1), True) - 0.1) < 1e-9
+    assert r.update(18.2, (0.0, 0.2), False) == 0.0          # 錨定，回到正常導航
+
+
+def test_drifted_views():
+    from nav.relocalizer import drifted_views
+
+    assert drifted_views([], (0.0, 0.0), 0.15) == []
+    assert drifted_views([(0.0, 0.0), (0.1, 0.05), (0.3, 0.2)], (0.02, 0.0), 0.15) == [2]
+    assert drifted_views([(0.0, 0.0), (0.05, 0.0)], (0.5, 0.25), 0.15) == [0, 1]
+
+
 def test_chained_scan_decision():
     from nav.vio_guard import chained_scan_decision
 
