@@ -628,10 +628,20 @@ class Relocalizer(Node):
         # 單張錨點一直一致（和真值反推差 0.01–0.04 m），但方向差 34° 不到 45°，30 s 一到就被接續搶先，接續的位置差 1.38 m（更新紀錄 031）。
         # 只算視窗內的視角：之後一直對不上的話，舊視角過期，照樣接續
         t_now = stamp.sec + stamp.nanosec * 1e-9
+        stuck = (not self.localizing and only_origin and self.global_since is not None
+                 and t_now - self.global_since > 30.0)
+        if stuck and self.fallback_pose is not None and self.views:
+            # 接續之前先用這段 VIO 收集到的所有視角試一次多視角解：多視角解原本只在加入新視角時才算，30 s 放寬生效後
+            # 掃描轉到別的方向、一直沒有新視角，就輪不到它（b29_s3：861–870 s 四個視角和真值反推差 0.06 m，方向差 42°，
+            # 900 s 時已超出 30 s 視窗、改用接續，差 0.35 m，更新紀錄 035）。同一段 VIO 的舊視角仍可用：
+            # 漂移的視角已丟掉（028），原地轉時 VIO 也不再漂（034）
+            t_odom_cam = self.odom_camera(stamp)
+            if t_odom_cam is not None:
+                res = self.solve_views(self.views, t_odom_cam, stamp, t_now, self.heading.predict(cam_heading(t_odom_cam)))
+                if res == "發布錨點":
+                    return "發布錨點（接續前用全部視角）"
         enough_views = sum(v[5] for v in self.views if t_now - v[0] <= self.cfg["anchor_window_s"]) >= self.cfg["mv_min_inliers"]
-        stuck = (not self.localizing and only_origin and self.global_since is not None and not enough_views
-                 and stamp.sec + stamp.nanosec * 1e-9 - self.global_since > 30.0)
-        if not self.keyframes or (stuck and self.fallback_pose is not None):
+        if not self.keyframes or (stuck and not enough_views and self.fallback_pose is not None):
             # 建圖圈開頭（關鍵幀暖機中，或只有起點關鍵幀、離起點已遠）就失效：沒有東西可以比對，只能用失效前的位姿接續，否則會一直重啟
             # （b1_cam2：純相機第 15 秒失效，之後 120 s 一次重啟了 13 次）。誤差約為最後 rollback_s 秒內走的距離。
             if self.fallback_pose is None:
@@ -688,6 +698,13 @@ class Relocalizer(Node):
         spread = max((abs(math.degrees(math.atan2(math.sin(a - b), math.cos(a - b)))) for a in heads for b in heads), default=0.0)
         self.get_logger().info(f"全域重新定位：這個視角內點 {len(idx)}、單張錨點 ({anchor4[0, 3]:.2f}, {anchor4[1, 3]:.2f}, "
                                f"{np.degrees(yaw_of(anchor4[:3, :3])):.1f}°)；累積 {len(self.views)} 個視角、{total} 點、方向差 {spread:.0f}°")
+        return self.solve_views(self.views, t_odom_cam, stamp, now, predicted)
+
+    def solve_views(self, views: list, t_odom_cam: np.ndarray, stamp, now: float, predicted: float | None) -> str:
+        """用累積的視角解多視角錨點，通過檢查就發布。回傳這次的結果（記錄用）。"""
+        total = sum(v[5] for v in views)
+        heads = np.array([math.atan2(v[1][1, 2], v[1][0, 2]) for v in views])   # 光軸在 odom 的水平方向
+        spread = max((abs(math.degrees(math.atan2(math.sin(a - b), math.cos(a - b)))) for a in heads for b in heads), default=0.0)
         # 方向差的要求是為了讓朝向可觀；有朝向先驗、30 s 還沒錨定時（例如車子貼著障礙物、vio_guard 不掃描）放寬，
         # 改由朝向先驗把關（容許 10°）。否則不能轉的時候永遠湊不到 45°（b20_s3：離障礙物 0.26 m，連續重啟，更新紀錄 024）
         has_prior = predicted is not None
@@ -695,9 +712,9 @@ class Relocalizer(Node):
         if total < self.cfg["mv_min_inliers"] or (spread < self.cfg["mv_min_spread_deg"] and not relaxed):
             return "收集視角"
         narrow = spread < self.cfg["mv_min_spread_deg"]
-        best = sorted(self.views, key=lambda v: -v[5])[:3]
+        best = sorted(views, key=lambda v: -v[5])[:3]
         try:
-            full, n_inl, rms, sigma = multiview_anchor([(v[1], v[2], v[3]) for v in self.views], self.intr,
+            full, n_inl, rms, sigma = multiview_anchor([(v[1], v[2], v[3]) for v in views], self.intr,
                                                        [v[4] for v in best])
         except Exception as e:   # 求解失敗不能讓節點結束，否則之後再也無法重新錨定
             self.get_logger().warn(f"多視角求解失敗：{e!r}，丟掉累積的視角")
