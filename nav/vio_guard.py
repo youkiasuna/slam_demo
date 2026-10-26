@@ -153,6 +153,37 @@ def detection_active(t: float, started: float, first_vio: float | None, grace_s:
     return others or (first_vio is not None and t - first_vio >= mismatch_grace_s), others
 
 
+class CommandDeadReckoning:
+    """建圖圈起步時的位移檢查：送出的線速度指令沿 VIO 的朝向積分，和 VIO 自己的位移比。
+    起步這段 VIO 的尺度與 bias 還沒收斂，常常先低估或高估速度、累積出 0.5–3 m 的誤差後才穩定（b25–b27 的 22 次裡 10 次 ≥ 0.5 m）。
+    速度視窗的偵測器分不出「剛初始化時短暫低估」和真的發散，累積的位移分得出來：b11–b27 重播 78 次，差距 > 0.5 m 的
+    34 次中 27 次 20 s 時誤差 ≥ 0.5 m、其餘 7 次也有 0.19–0.48 m，誤差 ≥ 0.5 m 的沒有漏掉（更新紀錄 033）。
+    只看朝向用 VIO（陀螺儀主導，起步這段誤差 < 1°），速度用指令：不是輪式里程計，只在起步的短時間內當作粗略的參考。"""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self) -> None:
+        self.p0: tuple[float, float] | None = None
+        self.dx = self.dy = 0.0
+        self.last_t: float | None = None
+        self.v = 0.0
+
+    def on_command(self, v: float) -> None:
+        self.v = v
+
+    def on_pose(self, t: float, xy: tuple[float, float], yaw: float) -> float:
+        """回傳 VIO 的位移和指令積分的位移差多遠（m）。"""
+        if self.p0 is None:
+            self.p0, self.last_t = xy, t
+            return 0.0
+        dt = max(t - self.last_t, 0.0)
+        self.last_t = t
+        self.dx += self.v * dt * math.cos(yaw)
+        self.dy += self.v * dt * math.sin(yaw)
+        return math.hypot(xy[0] - self.p0[0] - self.dx, xy[1] - self.p0[1] - self.dy)
+
+
 def chained_scan_decision(chain_allowed: bool, chain_noscan: int, escalate_after: int) -> tuple[bool, bool, int]:
     """恢復中又失效（120 s 沒錨定、連續重啟）時要不要掃描，回傳 (掃描, 慢速, 連續不能掃描且沒錨定的次數)。
     這時 local costmap 已經換成新 VIO 的 odom 座標，和失效前的位姿對不上，不能重算距離；車子在這串恢復中沒有移動過，
@@ -311,6 +342,7 @@ class VioGuard(Node):
         self.declare_parameter("openvins_match", "")   # pkill -f 用的字串（例如這次的 estimator_config 路徑）
         self.declare_parameter("startup_grace_s", 20.0)
         self.declare_parameter("mismatch_grace_s", 3.0)   # 「VIO 比指令快」在 VIO 第一筆後這麼久就開始偵測（detection_active）
+        self.declare_parameter("startup_gap_m", 0.5)      # 起步時 VIO 位移和指令積分差這麼多就判定失效（CommandDeadReckoning）
         self.declare_parameter("stationary_settle_s", 0.5)   # 指令歸零後多久才算確定靜止（車子減速時間）
         self.declare_parameter("still_drift_mps", 0.03)       # 正常導航中靜止時 VIO 速度超過這個值就啟用靜止提示
         self.declare_parameter("recover_timeout_s", 120.0)   # 恢復期間這麼久沒重新錨定，就再重啟一次 OpenVINS（要夠掃描一圈）
@@ -341,6 +373,9 @@ class VioGuard(Node):
         self.stale_s, self.match, self.grace = g("stale_s"), g("openvins_match"), g("startup_grace_s")
         self.mismatch_grace = g("mismatch_grace_s")
         self.first_vio = None   # 第一筆 VIO 位姿的時間（detection_active）
+        self.startup_gap_m = g("startup_gap_m")
+        self.dead_reckoning = CommandDeadReckoning()
+        self.startup_gap = 0.0   # 起步時偵測到的位移差（> startup_gap_m 時下一個 tick 判定失效）
         self.recover_timeout = g("recover_timeout_s")
         self.scan = (g("scan_after_s"), g("scan_turn_s"), g("scan_pause_s"), int(g("scan_steps")), g("scan_rate"))
         self.blind_scan_after = g("blind_scan_after_s")
@@ -414,6 +449,17 @@ class VioGuard(Node):
         if self.state == "ok":
             self.detector.add_vio(t, (v.x ** 2 + v.y ** 2) ** 0.5)
             self.slow_detector.add_vio(t, (v.x ** 2 + v.y ** 2) ** 0.5)
+        # 起步的位移檢查：只在「速度不符已開、其他偵測還沒開」的這段時間（detection_active）
+        mismatch_on, others_on = detection_active(t, self.started if self.started is not None else t, self.first_vio,
+                                                  self.grace, self.mismatch_grace)
+        if self.state == "ok" and mismatch_on and not others_on:
+            q = msg.pose.pose.orientation
+            yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y ** 2 + q.z ** 2))
+            gap = self.dead_reckoning.on_pose(msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9, (p.x, p.y), yaw)
+            if gap > self.startup_gap_m:
+                self.startup_gap = gap
+        else:
+            self.dead_reckoning.reset()
 
     def send(self, msg: Twist) -> None:
         self.stationary.on_command(self.now(), msg.linear.x, msg.angular.z)
@@ -438,6 +484,7 @@ class VioGuard(Node):
             return   # 恢復期間的指令由 tick 發出（停車或掃描）
         self.detector.add_cmd(self.now(), abs(msg.linear.x))
         self.slow_detector.add_cmd(self.now(), abs(msg.linear.x))
+        self.dead_reckoning.on_command(msg.linear.x)
         self.send(msg)
 
     def on_anchored(self, msg: Bool) -> None:
@@ -489,6 +536,8 @@ class VioGuard(Node):
         if not others_on:
             if mismatch_on and self.detector.faulty():
                 self.trigger("VIO 速度與指令不符（建圖圈起步）")
+            elif mismatch_on and self.startup_gap > 0.0:
+                self.trigger(f"VIO 的位移和指令積分差 {self.startup_gap:.2f} m（建圖圈起步）")
             return
         if (self.test_fault_after >= 0 and self.nav_started is not None
                 and t - self.nav_started >= self.test_fault_after):
@@ -515,6 +564,8 @@ class VioGuard(Node):
         self.drift_latch.on = False
         self.recov_drift.reset()
         self.drifted = 0.0
+        self.startup_gap = 0.0
+        self.dead_reckoning.reset()
         # 失效當下的 local costmap（之後 VIO 重啟、odom 換了，但車子停著，障礙物相對車子的位置不變）
         cm = self.local_costmap
         self.backup_window = None

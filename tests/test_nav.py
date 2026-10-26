@@ -700,6 +700,23 @@ def test_fallback_anchor_follows_rotation_during_scan():
     assert abs(math.degrees(math.remainder(yaw0 - yaw, 2 * math.pi))) > 100   # 差掉掃描轉的 120°
 
 
+def test_command_dead_reckoning():
+    from nav.vio_guard import CommandDeadReckoning
+
+    d = CommandDeadReckoning()
+    d.on_command(0.2)
+    assert d.on_pose(0.0, (1.0, 1.0), math.pi / 2) == 0.0          # 第一筆當起點
+    gap = 0.0
+    for k in range(1, 51):                                          # 朝北 0.2 m/s 走 5 s，VIO 也一樣
+        gap = d.on_pose(0.1 * k, (1.0, 1.0 + 0.02 * k), math.pi / 2)
+    assert gap < 1e-9
+    d.reset(); d.on_command(0.2)
+    d.on_pose(0.0, (0.0, 0.0), 0.0)
+    for k in range(1, 51):                                          # VIO 只估出一半的速度：5 s 後差 0.5 m
+        gap = d.on_pose(0.1 * k, (0.01 * k, 0.0), 0.0)
+    assert abs(gap - 0.5) < 1e-9
+
+
 def test_chained_scan_decision():
     from nav.vio_guard import chained_scan_decision
 
