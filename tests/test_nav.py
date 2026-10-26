@@ -735,6 +735,17 @@ def test_rotating_tracker():
     assert r.rotating(3.0)                     # 線速度一直是 0：不用再等
 
 
+def test_sessions_agree():
+    from nav.relocalizer import sessions_agree
+
+    e = [(1.0, (2.37, 2.31)), (2.0, (2.41, 2.36))]
+    assert not sessions_agree(e, 3, 0.15)                      # 只有兩段
+    e.append((3.0, (2.44, 2.36)))
+    assert sessions_agree(e, 3, 0.15)                          # b32_s3 那三段
+    assert not sessions_agree(e + [(4.0, (2.80, 2.36))], 3, 0.15)
+    assert sessions_agree(e + [(3.0, (2.43, 2.35))], 3, 0.15)  # 同一段取最後一筆
+
+
 def test_chained_scan_decision():
     from nav.vio_guard import chained_scan_decision
 

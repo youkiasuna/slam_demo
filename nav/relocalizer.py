@@ -156,6 +156,16 @@ def drifted_views(base_xys, xy, max_shift_m: float) -> list[int]:
     return [i for i, b in enumerate(base_xys) if math.hypot(b[0] - xy[0], b[1] - xy[1]) > max_shift_m]
 
 
+def sessions_agree(entries: list[tuple[float, tuple[float, float]]], min_sessions: int, max_spread_m: float) -> bool:
+    """entries 為 (VIO 段的識別, base 在 map 的 xy)。每段取最後一筆，至少 min_sessions 段、兩兩距離都 ≤ max_spread_m。"""
+    latest: dict[float, tuple[float, float]] = {}
+    for sid, xy in entries:
+        latest[sid] = xy
+    pts = list(latest.values())
+    return len(pts) >= min_sessions and all(math.hypot(a[0] - b[0], a[1] - b[1]) <= max_spread_m
+                                            for i, a in enumerate(pts) for b in pts[i + 1:])
+
+
 def cam_heading(t: np.ndarray) -> float:
     """相機（光學座標，z 朝前）在水平面上的朝向。"""
     return math.atan2(t[1, 2], t[0, 2])
@@ -430,6 +440,8 @@ class Relocalizer(Node):
         p("anchor_votes", 3)
         p("anchor_window_s", 30.0)     # 全域重新定位只看最近這麼多秒的錨點
         p("view_max_shift_m", 0.15)     # 視角之間 VIO 的 base 位置最多差這麼多（車子沒有平移，見 drifted_views）
+        p("chain_min_sessions", 3)      # 連續重啟時，跨幾段 VIO 的單張錨點一致就接受（見 sessions_agree）
+        p("chain_max_spread_m", 0.15)
         p("view_min_inliers", 20)       # 單一視角 RANSAC 內點至少這麼多才收進多視角估計
         p("mv_min_inliers", 150)        # 多視角估計的對應點總數下限
         p("mv_min_spread_deg", 45.0)    # 參與的視角朝向至少差這麼多（同一個畫面重算不算獨立）
@@ -453,7 +465,7 @@ class Relocalizer(Node):
         self.cfg = {k: g(k) for k in ("keyframe_dist_m", "keyframe_angle_deg", "localize_period_s",
                                       "min_inliers", "max_correction_m", "max_correction_deg", "smoothing",
                                       "consistency_m", "consistency_deg", "budget_base_m", "narrow_budget_base_m", "narrow_window_m", "large_corr_m", "large_corr_min_inliers", "budget_per_m", "fresh_budget_per_m", "fresh_window_m",
-                                      "keyframe_warmup_s", "anchor_votes", "anchor_window_s", "view_max_shift_m", "view_min_inliers", "mv_min_inliers",
+                                      "keyframe_warmup_s", "anchor_votes", "anchor_window_s", "view_max_shift_m", "chain_min_sessions", "chain_max_spread_m", "view_min_inliers", "mv_min_inliers",
                                       "mv_min_spread_deg", "mv_max_rms_px", "mv_max_sigma_m", "mv_max_sigma_deg", "mv_narrow_max_sigma_m", "anchor_free_radius_m", "corr_free_radius_m",
                                       "loop_early_frac", "loop_max_m", "nav_kf_window_s", "nav_kf_max_shift_m",
                                       "nav_kf_max_deg", "nav_kf_dist_m", "nav_kf_max")}
@@ -464,6 +476,7 @@ class Relocalizer(Node):
         self.loop_votes: list[tuple[np.ndarray, float]] = []
         self.global_stats: Counter[str] = Counter()
         self.local_reasons: Counter[str] = Counter()   # 一般重新定位每次的結果
+        self.chain_views: list[tuple] = []   # 這串恢復（含連續重啟）每個視角：(VIO 段的 reset 時間, base 在 map 的 xy)
         self.views: list[tuple] = []   # 全域重新定位的視角：(時間, T_odom_cam, 地圖點, 像素, 單張錨點, 內點數, base 在 odom 的 xy)
         self.pending = None            # 上一次通過其他檢查、等待第二次確認的修正 (shift_xy, yaw)
         self.cumulative = np.zeros(3)  # 累計已發布的修正 (x, y, yaw)
@@ -589,6 +602,7 @@ class Relocalizer(Node):
         self.reset_t, self.vio_since = now_s, math.inf
         if not self.global_mode:   # 連續重啟（120 s 沒錨定）時從第一次失效起算
             self.global_since = now_s
+            self.chain_views = []
         self.global_mode = True
         self.global_stats = Counter()
         self.views = []
@@ -704,7 +718,23 @@ class Relocalizer(Node):
         spread = max((abs(math.degrees(math.atan2(math.sin(a - b), math.cos(a - b)))) for a in heads for b in heads), default=0.0)
         self.get_logger().info(f"全域重新定位：這個視角內點 {len(idx)}、單張錨點 ({anchor4[0, 3]:.2f}, {anchor4[1, 3]:.2f}, "
                                f"{np.degrees(yaw_of(anchor4[:3, :3])):.1f}°)；累積 {len(self.views)} 個視角、{total} 點、方向差 {spread:.0f}°")
-        return self.solve_views(self.views, t_odom_cam, stamp, now, predicted)
+        res = self.solve_views(self.views, t_odom_cam, stamp, now, predicted)
+        if res == "發布錨點":
+            return res
+        # 連續重啟時每段 VIO 常常只對得上一個方向（掃描一圈只有一步看得到關鍵幀）、湊不到多視角，視角又在重啟時清空，
+        # 會無限重啟（b32_s3：建圖圈 9.5 m 處連續 120 s 逾時 8 次，三段的單張錨點 base 都在 (2.37–2.44, 2.31–2.36)）。
+        # 車子這段時間沒有平移，跨段的單張錨點一致就是互相驗證（更新紀錄 038）
+        base_map = (t_map_cam @ np.linalg.inv(self.t_base_cam) if self.t_base_cam is not None else t_map_cam)[:2, 3]
+        self.chain_views.append((self.reset_t, (float(base_map[0]), float(base_map[1]))))
+        if sessions_agree(self.chain_views, self.cfg["chain_min_sessions"], self.cfg["chain_max_spread_m"]):
+            if predicted is not None and angle_diff_deg(cam_heading(t_map_cam), predicted) > 15.0:
+                self.get_logger().info(f"跨段單張錨點一致，但朝向和推算的差 {angle_diff_deg(cam_heading(t_map_cam), predicted):.0f}°，不接受")
+                return res
+            self.get_logger().info(f"{len(set(s for s, _ in self.chain_views))} 段 VIO 的單張錨點都在 "
+                                   f"{self.cfg['chain_max_spread_m']:.2f} m 內，接受最新的（窄視角）")
+            self.publish_anchor(anchor4[:2, 3], yaw_of(anchor4[:3, :3]), stamp, narrow=True)
+            return "發布錨點（跨段單張一致）"
+        return res
 
     def solve_views(self, views: list, t_odom_cam: np.ndarray, stamp, now: float, predicted: float | None) -> str:
         """用累積的視角解多視角錨點，通過檢查就發布。回傳這次的結果（記錄用）。"""
