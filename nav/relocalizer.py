@@ -443,6 +443,7 @@ class Relocalizer(Node):
         p("chain_min_sessions", 3)      # 連續重啟時，跨幾段 VIO 的單張錨點一致就接受（見 sessions_agree）
         p("chain_max_spread_m", 0.15)
         p("chain_view_min_inliers", 15)  # 這串恢復超過 120 s（已經逾時重啟過）後，單一視角的內點門檻
+        p("chain_fallback_s", 360.0)    # 建圖圈的恢復串超過這麼久還錨定不了，就算有其他關鍵幀也接續（更新紀錄 040）
         p("view_min_inliers", 20)       # 單一視角 RANSAC 內點至少這麼多才收進多視角估計
         p("mv_min_inliers", 150)        # 多視角估計的對應點總數下限
         p("mv_min_spread_deg", 45.0)    # 參與的視角朝向至少差這麼多（同一個畫面重算不算獨立）
@@ -466,7 +467,7 @@ class Relocalizer(Node):
         self.cfg = {k: g(k) for k in ("keyframe_dist_m", "keyframe_angle_deg", "localize_period_s",
                                       "min_inliers", "max_correction_m", "max_correction_deg", "smoothing",
                                       "consistency_m", "consistency_deg", "budget_base_m", "narrow_budget_base_m", "narrow_window_m", "large_corr_m", "large_corr_min_inliers", "budget_per_m", "fresh_budget_per_m", "fresh_window_m",
-                                      "keyframe_warmup_s", "anchor_votes", "anchor_window_s", "view_max_shift_m", "chain_min_sessions", "chain_max_spread_m", "chain_view_min_inliers", "view_min_inliers", "mv_min_inliers",
+                                      "keyframe_warmup_s", "anchor_votes", "anchor_window_s", "view_max_shift_m", "chain_min_sessions", "chain_max_spread_m", "chain_view_min_inliers", "chain_fallback_s", "view_min_inliers", "mv_min_inliers",
                                       "mv_min_spread_deg", "mv_max_rms_px", "mv_max_sigma_m", "mv_max_sigma_deg", "mv_narrow_max_sigma_m", "anchor_free_radius_m", "corr_free_radius_m",
                                       "loop_early_frac", "loop_max_m", "nav_kf_window_s", "nav_kf_max_shift_m",
                                       "nav_kf_max_deg", "nav_kf_dist_m", "nav_kf_max")}
@@ -593,6 +594,7 @@ class Relocalizer(Node):
 
     def on_reset(self, _msg: Empty) -> None:
         now_s = self.get_clock().now().nanoseconds * 1e-9
+        chained = self.global_mode
         # 朝向先驗（HeadingPrior）：失效前 1 s 的地圖朝向，與同一時刻舊 VIO 的朝向對應，之後轉的角度由 odom 累加
         trusted = None
         if not self.global_mode:
@@ -613,10 +615,12 @@ class Relocalizer(Node):
             n = len(self.keyframes)
             cutoff = self.get_clock().now().nanoseconds * 1e-9 - self.rollback_s
             self.keyframes, self.traveled = rollback_keyframes(self.keyframes, cutoff)
-            # 截止前沒有位姿（建圖圈剛開始就失效）時用最早的一筆，不要讓接續失效、等滿 120 s（b31_s3，更新紀錄 037）
-            self.fallback_pose = trusted_pose(self.pose_hist, cutoff)
-            if self.fallback_pose is None and self.pose_hist:
-                self.fallback_pose = self.pose_hist[0][1]
+            # 截止前沒有位姿（建圖圈剛開始就失效）時用最早的一筆，不要讓接續失效、等滿 120 s（b31_s3，更新紀錄 037）。
+            # 連續重啟時保留第一次失效算出的：恢復期間 pose_hist 不更新，這時再算會拿到失效前最後一筆、VIO 已經在發散的位姿（更新紀錄 040）
+            if not chained or self.fallback_pose is None:
+                self.fallback_pose = trusted_pose(self.pose_hist, cutoff)
+                if self.fallback_pose is None and self.pose_hist:
+                    self.fallback_pose = self.pose_hist[0][1]
             self.last_kf_pose = None
             # 重新錨定後的位姿和保留的關鍵幀在同一個 map 座標：距離從最後一個關鍵幀接著算
             self.last_vio_xy = self.keyframes[-1].t_map_cam[:2, 3].copy() if self.keyframes else None
@@ -649,8 +653,11 @@ class Relocalizer(Node):
         # 單張錨點一直一致（和真值反推差 0.01–0.04 m），但方向差 34° 不到 45°，30 s 一到就被接續搶先，接續的位置差 1.38 m（更新紀錄 031）。
         # 只算視窗內的視角：之後一直對不上的話，舊視角過期，照樣接續
         t_now = stamp.sec + stamp.nanosec * 1e-9
-        stuck = (not self.localizing and only_origin and self.global_since is not None
-                 and t_now - self.global_since > 30.0)
+        # 有其他關鍵幀但這串恢復已經很久（chain_fallback_s，約三次逾時重啟，038 跨段一致也來不及）還錨定不了時也接續：
+        # b32_s3、b34_s3 建圖圈中途失效，看得到的關鍵幀太少，一直重啟到整次逾時（更新紀錄 040）。接續的誤差約為截止後走的距離，
+        # 之後由對舊關鍵幀的局部修正慢慢拉回，比整次失敗好
+        stuck = (not self.localizing and self.global_since is not None
+                 and t_now - self.global_since > (30.0 if only_origin else self.cfg["chain_fallback_s"]))
         if stuck and self.fallback_pose is not None and self.views:
             # 接續之前先用這段 VIO 收集到的所有視角試一次多視角解：多視角解原本只在加入新視角時才算，30 s 放寬生效後
             # 掃描轉到別的方向、一直沒有新視角，就輪不到它（b29_s3：861–870 s 四個視角和真值反推差 0.06 m，方向差 42°，
