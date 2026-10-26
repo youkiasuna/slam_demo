@@ -141,6 +141,18 @@ def recovery_turn(t: float, recover_started: float, vio_back: float | None, blin
     return 0.0
 
 
+def detection_active(t: float, started: float, first_vio: float | None, grace_s: float,
+                     mismatch_grace_s: float) -> tuple[bool, bool]:
+    """回傳 (速度不符偵測開啟, 其他偵測開啟)。原本全部偵測都在節點啟動後 grace_s 秒才開，但 017 起建圖圈也要監測，
+    VIO 約在第 3 秒才有輸出、第 6 秒起步，寬限期涵蓋建圖圈前 20 s：b26_s3 的 VIO 在建圖圈第 7–21 s 發散、整圈漂 2.5 m
+    （超過迴環修正上限被忽略），完全沒被偵測到（更新紀錄 031）。
+    「VIO 比指令快」從 VIO 第一筆後 mismatch_grace_s 秒就開：b11–b26 重播 67 次，舊寬限期內會觸發的 13 次，觸發時誤差都 ≥ 0.39 m
+    （12 次之後還在變大）。「VIO 比指令慢」（尺度塌縮）仍等 grace_s：剛初始化的 VIO 起步低速時常低估 3 s 再自己修正，
+    舊寬限期內會觸發的 22 次有 13 次觸發時誤差 ≤ 0.2 m，速度差也和真的發散（b26_s3）一樣，分不開；輸出中斷也照舊。"""
+    others = t - started >= grace_s
+    return others or (first_vio is not None and t - first_vio >= mismatch_grace_s), others
+
+
 def chained_scan_decision(chain_allowed: bool, chain_noscan: int, escalate_after: int) -> tuple[bool, bool, int]:
     """恢復中又失效（120 s 沒錨定、連續重啟）時要不要掃描，回傳 (掃描, 慢速, 連續不能掃描且沒錨定的次數)。
     這時 local costmap 已經換成新 VIO 的 odom 座標，和失效前的位姿對不上，不能重算距離；車子在這串恢復中沒有移動過，
@@ -298,6 +310,7 @@ class VioGuard(Node):
         self.declare_parameter("stale_s", 1.0)
         self.declare_parameter("openvins_match", "")   # pkill -f 用的字串（例如這次的 estimator_config 路徑）
         self.declare_parameter("startup_grace_s", 20.0)
+        self.declare_parameter("mismatch_grace_s", 3.0)   # 「VIO 比指令快」在 VIO 第一筆後這麼久就開始偵測（detection_active）
         self.declare_parameter("stationary_settle_s", 0.5)   # 指令歸零後多久才算確定靜止（車子減速時間）
         self.declare_parameter("still_drift_mps", 0.03)       # 正常導航中靜止時 VIO 速度超過這個值就啟用靜止提示
         self.declare_parameter("recover_timeout_s", 120.0)   # 恢復期間這麼久沒重新錨定，就再重啟一次 OpenVINS（要夠掃描一圈）
@@ -326,6 +339,8 @@ class VioGuard(Node):
         self.detector = SpeedMismatchDetector(g("window_s"), g("margin_mps"))
         self.slow_detector = SlowVioDetector()
         self.stale_s, self.match, self.grace = g("stale_s"), g("openvins_match"), g("startup_grace_s")
+        self.mismatch_grace = g("mismatch_grace_s")
+        self.first_vio = None   # 第一筆 VIO 位姿的時間（detection_active）
         self.recover_timeout = g("recover_timeout_s")
         self.scan = (g("scan_after_s"), g("scan_turn_s"), g("scan_pause_s"), int(g("scan_steps")), g("scan_rate"))
         self.blind_scan_after = g("blind_scan_after_s")
@@ -380,6 +395,8 @@ class VioGuard(Node):
     def on_odom(self, msg: Odometry) -> None:
         t = self.now()
         self.last_vio = t
+        if self.first_vio is None:
+            self.first_vio = t
         # 剛判定失效時舊的 OpenVINS 可能還送出最後幾筆，2 秒後的才算新的 VIO
         if self.state == "recovering" and self.vio_back is None and t - self.recover_started > 2.0:
             self.vio_back = t
@@ -466,7 +483,12 @@ class VioGuard(Node):
                 self.get_logger().warn(f"重啟 {self.blind_scan_after:.0f} 秒後還沒有 VIO 位姿：直接原地掃描找有紋理的方向")
             self.send(cmd)
             return
-        if self.state != "ok" or t - self.started < self.grace:
+        if self.state != "ok":
+            return
+        mismatch_on, others_on = detection_active(t, self.started, self.first_vio, self.grace, self.mismatch_grace)
+        if not others_on:
+            if mismatch_on and self.detector.faulty():
+                self.trigger("VIO 速度與指令不符（建圖圈起步）")
             return
         if (self.test_fault_after >= 0 and self.nav_started is not None
                 and t - self.nav_started >= self.test_fault_after):

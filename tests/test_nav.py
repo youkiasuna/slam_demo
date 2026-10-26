@@ -671,6 +671,35 @@ def test_drifted_views():
     assert drifted_views([(0.0, 0.0), (0.05, 0.0)], (0.5, 0.25), 0.15) == [0, 1]
 
 
+def test_detection_active():
+    from nav.vio_guard import detection_active
+
+    assert detection_active(5.0, 0.0, None, 20.0, 3.0) == (False, False)      # VIO 還沒輸出
+    assert detection_active(5.0, 0.0, 3.0, 20.0, 3.0) == (False, False)       # VIO 第一筆後 2 s
+    assert detection_active(7.0, 0.0, 3.0, 20.0, 3.0) == (True, False)        # 速度不符先開
+    assert detection_active(21.0, 0.0, None, 20.0, 3.0) == (True, True)       # 寬限期過後全開
+
+
+def test_fallback_anchor_follows_rotation_during_scan():
+    from nav.relocalizer import cam_heading, fallback_anchor
+    from nav.slam_tf_bridge import rot_z, se3
+
+    r_bc = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])   # 光學座標：z 朝 base 前方
+    t_base_cam = se3(r_bc, (0.18, 0.0, 0.16))
+    base = lambda x, y, yaw: se3(rot_z(yaw), (x, y, 0.065))
+    fallback = base(1.0, 2.0, math.radians(90)) @ t_base_cam          # 截止時：map (1, 2)、朝北
+    now_odom = base(0.3, -0.2, math.radians(30)) @ t_base_cam         # 新 odom 裡現在的位姿：原地掃描轉了 120°
+    predicted = math.radians(90 + 120)                                # 朝向先驗：截止時的朝向 + 轉過的角度
+    xy, yaw = fallback_anchor(fallback, now_odom, t_base_cam, predicted)
+    anchor = se3(rot_z(yaw), (xy[0], xy[1], 0.0))
+    base_now = anchor @ now_odom @ np.linalg.inv(t_base_cam)
+    assert np.allclose(base_now[:2, 3], (1.0, 2.0), atol=1e-9)        # base 還在截止時的位置
+    assert abs(math.remainder(cam_heading(anchor @ now_odom) - predicted, 2 * math.pi)) < 1e-9
+    # 沒有朝向先驗：照舊假設相機沒動
+    xy0, yaw0 = fallback_anchor(fallback, now_odom, t_base_cam, None)
+    assert abs(math.degrees(math.remainder(yaw0 - yaw, 2 * math.pi))) > 100   # 差掉掃描轉的 120°
+
+
 def test_chained_scan_decision():
     from nav.vio_guard import chained_scan_decision
 
@@ -691,6 +720,10 @@ def test_occupied_near():
     grid[5, 5] = -1                                      # unknown 不算
     assert not occupied_near(grid, (0.0, 0.0), 0.05, (0.25, 0.25), 0.12)
     assert not occupied_near(grid, (0.0, 0.0), 0.05, (-5.0, -5.0), 0.12)  # 地圖外
+    assert not occupied_near(grid, (0.0, 0.0), 0.05, (-0.3, 1.0), 0.12)   # 略出地圖（b26_s3 曾丟出 ValueError）
+    grid[20, 0] = 100
+    assert occupied_near(grid, (0.0, 0.0), 0.05, (-0.1, 1.0), 0.12)       # 地圖外 2 格，半徑內有 occupied
+    assert not occupied_near(grid, (0.0, 0.0), 0.05, (2.3, 1.0), 0.12)    # 右側略出地圖
 
 
 def test_nav_nodes_have_no_undefined_names():

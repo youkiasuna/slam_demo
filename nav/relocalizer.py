@@ -161,6 +161,23 @@ def cam_heading(t: np.ndarray) -> float:
     return math.atan2(t[1, 2], t[0, 2])
 
 
+def fallback_anchor(fallback_pose: np.ndarray, t_odom_cam: np.ndarray, t_base_cam: np.ndarray | None,
+                    predicted: float | None) -> tuple[np.ndarray, float]:
+    """用失效前的位姿接續時的 map → odom 錨點（xy, yaw）。fallback_pose 是回滾截止時相機在 map 的位姿，t_odom_cam 是現在相機在新 odom 的位姿。
+    恢復期間 vio_guard 會原地掃描，車子現在的朝向和截止時不同：有朝向先驗（HeadingPrior：截止前的地圖朝向加上舊、新 VIO 的旋轉，
+    陀螺儀推算、準）時用它當相機現在的朝向，位置用截止時 base 的位置（原地轉 base 不動）。
+    原本假設相機沒動，b26_s33 掃描轉了 120°，接續的錨點朝向錯 119°，後半圈的關鍵幀與地圖都建在轉歪的座標裡，
+    迴環修正比對到的也是它們，0/4（更新紀錄 031）。沒有朝向先驗時照舊。"""
+    if predicted is None or t_base_cam is None:
+        est = fallback_pose @ np.linalg.inv(t_odom_cam)
+        return est[:2, 3], yaw_of(est[:3, :3])
+    base_cut = fallback_pose @ np.linalg.inv(t_base_cam)
+    t_odom_base = t_odom_cam @ np.linalg.inv(t_base_cam)
+    yaw = predicted - cam_heading(t_odom_cam)          # 錨點的航向 = 相機在 map 的朝向 − 在 odom 的朝向
+    r = rot_z(yaw)[:2, :2]
+    return base_cut[:2, 3] - r @ t_odom_base[:2, 3], math.atan2(math.sin(yaw), math.cos(yaw))
+
+
 def angle_diff_deg(a: float, b: float) -> float:
     return abs(math.degrees(math.atan2(math.sin(a - b), math.cos(a - b))))
 
@@ -336,12 +353,14 @@ def occupied_near(grid: np.ndarray, origin_xy, resolution: float, xy, radius: fl
     """地圖（OccupancyGrid 的 data，H×W，100 = occupied）在 xy 半徑 radius 內有沒有 occupied 格。"""
     r = int(math.ceil(radius / resolution))
     i, j = int((xy[0] - origin_xy[0]) / resolution), int((xy[1] - origin_xy[1]) / resolution)
-    win = grid[max(0, j - r):j + r + 1, max(0, i - r):i + r + 1]
-    if win.size == 0:
+    # 視窗先夾在地圖範圍內：負的上界不能直接當切片（Python 會從尾端算），b26_s3 在地圖外 0.4 m 時因此出錯
+    j0, j1 = max(0, j - r), min(grid.shape[0], max(0, j + r + 1))
+    i0, i1 = max(0, i - r), min(grid.shape[1], max(0, i + r + 1))
+    if j0 >= j1 or i0 >= i1:
         return False
-    v, u = np.mgrid[max(0, j - r):j + r + 1, max(0, i - r):i + r + 1]
+    v, u = np.mgrid[j0:j1, i0:i1]
     inside = (u - i) ** 2 + (v - j) ** 2 <= r * r
-    return bool(np.any((win == 100) & inside[:win.shape[0], :win.shape[1]]))
+    return bool(np.any((grid[j0:j1, i0:i1] == 100) & inside))
 
 
 def occupied_dist(grid: np.ndarray, origin_xy, resolution: float, xy, max_r: float) -> float:
@@ -605,7 +624,12 @@ class Relocalizer(Node):
         # 只有起點關鍵幀（其他都被回滾了）時，30 s 還對不上就接續。有其他關鍵幀時不要接續：接續的位姿是回滾前的，
         # 車子之後又開了幾秒，位置與朝向都會錯（b18_s3：重新定位需要 31 s，30 s 時先用了接續的位姿，整張地圖偏掉，更新紀錄 024）
         only_origin = all(kf.origin for kf in self.keyframes)
-        stuck = (not self.localizing and only_origin and self.global_since is not None
+        # 已經收集到足夠的視角時不接續：30 s 起方向差的要求會放寬（有朝向先驗時），先讓多視角解決定。b27_s77：對著起點關鍵幀的
+        # 單張錨點一直一致（和真值反推差 0.01–0.04 m），但方向差 34° 不到 45°，30 s 一到就被接續搶先，接續的位置差 1.38 m（更新紀錄 031）。
+        # 只算視窗內的視角：之後一直對不上的話，舊視角過期，照樣接續
+        t_now = stamp.sec + stamp.nanosec * 1e-9
+        enough_views = sum(v[5] for v in self.views if t_now - v[0] <= self.cfg["anchor_window_s"]) >= self.cfg["mv_min_inliers"]
+        stuck = (not self.localizing and only_origin and self.global_since is not None and not enough_views
                  and stamp.sec + stamp.nanosec * 1e-9 - self.global_since > 30.0)
         if not self.keyframes or (stuck and self.fallback_pose is not None):
             # 建圖圈開頭（關鍵幀暖機中，或只有起點關鍵幀、離起點已遠）就失效：沒有東西可以比對，只能用失效前的位姿接續，否則會一直重啟
@@ -615,10 +639,12 @@ class Relocalizer(Node):
             t_odom_cam = self.odom_camera(stamp)
             if t_odom_cam is None:
                 return "等待 VIO 位姿"
-            est = self.fallback_pose @ np.linalg.inv(t_odom_cam)
-            self.get_logger().warn("沒有關鍵幀可比對：用 VIO 開始發散前的位姿接續")
+            predicted = self.heading.predict(cam_heading(t_odom_cam))
+            xy, yaw = fallback_anchor(self.fallback_pose, t_odom_cam, self.t_base_cam, predicted)
+            self.get_logger().warn("沒有關鍵幀可比對：用 VIO 開始發散前的位姿接續"
+                                   + ("（朝向用朝向先驗）" if predicted is not None else "（沒有朝向先驗，假設沒轉）"))
             self.fallback_pose = None
-            self.publish_anchor(est[:2, 3], yaw_of(est[:3, :3]), stamp)
+            self.publish_anchor(xy, yaw, stamp)
             return "沒有關鍵幀，用失效前的位姿"
         t_odom_cam = self.odom_camera(stamp)
         if t_odom_cam is None:
