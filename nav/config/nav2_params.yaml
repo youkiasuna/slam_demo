@@ -139,7 +139,7 @@ local_costmap:
         enabled: true
         observation_sources: depth_points
         depth_points:
-          topic: /camera/obstacle_points
+          topic: /camera/obstacle_points_local   # 恢復期間也有（更新紀錄 039）
           data_type: "PointCloud2"
           marking: true
           clearing: true
@@ -303,7 +303,7 @@ collision_monitor:
     observation_sources: ["depth_points"]
     depth_points:
       type: pointcloud
-      topic: /camera/obstacle_points
+      topic: /camera/obstacle_points_local   # 恢復期間也有（更新紀錄 039）
       min_height: 0.08
       max_height: 1.0
       enabled: true

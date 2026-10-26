@@ -466,8 +466,13 @@ class VioGuard(Node):
         v = msg.twist.twist.linear
         self.vio_speed = (v.x ** 2 + v.y ** 2) ** 0.5
         p = msg.pose.pose.position
+        new_session = self.state == "recovering" and self.recov_drift.origin is None
         d = self.recov_drift.update(msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9, (p.x, p.y),
                                     self.state == "recovering")
+        if new_session and self.recov_drift.origin is not None and len(self.clear_clients) > 1 and self.clear_clients[1].service_is_ready():
+            # 新的 VIO 第一筆位姿：odom 換了，local costmap 裡舊 odom 的標記錯位，在這裡清；之後恢復掃描看到的會留下來，
+            # 錨定時不再清 local costmap（b27_s57 清掉 2 s 後就擦到看不到的內部障礙物，更新紀錄 039）
+            self.clear_clients[1].call_async(ClearEntireCostmap.Request())
         if d > self.recover_drift_m + (self.backup_m if self.backup_window is not None else 0.0):
             self.drifted = max(self.drifted, d)
         if self.state == "ok":
@@ -523,10 +528,10 @@ class VioGuard(Node):
             self.state = "ok"
             self.detector.reset()
             self.slow_detector.reset()
-            for c in self.clear_clients:
-                if c.service_is_ready():
-                    c.call_async(ClearEntireCostmap.Request())
-            self.get_logger().info("已重新錨定，清除 costmap，恢復導航")
+            # 只清 global costmap（map 座標，錨定前的標記錯位）；local costmap 在 odom 座標，恢復掃描的觀測仍然對（更新紀錄 039）
+            if self.clear_clients[0].service_is_ready():
+                self.clear_clients[0].call_async(ClearEntireCostmap.Request())
+            self.get_logger().info("已重新錨定，清除 global costmap，恢復導航")
 
     def tick(self) -> None:
         t = self.now()

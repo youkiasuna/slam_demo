@@ -159,6 +159,9 @@ class LiveMapper(Node):
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
         self.map_pub = self.create_publisher(OccupancyGrid, "/map", latched)
         self.cloud_pub = self.create_publisher(PointCloud2, "/camera/obstacle_points", qos_profile_sensor_data)
+        # local costmap（odom）與 collision monitor（base）用的點雲：不受 map 錨定影響，恢復期間也發布，
+        # 恢復掃描轉一圈看到的障礙物才會留在 local costmap（更新紀錄 039）
+        self.cloud_local_pub = self.create_publisher(PointCloud2, "/camera/obstacle_points_local", qos_profile_sensor_data)
         self.cloud_stride, self.cloud_max_range = g("cloud_stride"), g("cloud_max_range")
         self.create_subscription(CameraInfo, g("camera_info_topic"), self.on_info, 10)
         self.latest_depth = None
@@ -198,14 +201,16 @@ class LiveMapper(Node):
         pts = np.stack([(u[ok] - cx) / fx * z[ok], (v[ok] - cy) / fy * z[ok], z[ok]], axis=1).astype(np.float32)
         header = msg.header
         header.frame_id = self.camera_frame
-        self.cloud_pub.publish(point_cloud2.create_cloud_xyz32(header, pts))
+        cloud = point_cloud2.create_cloud_xyz32(header, pts)
+        self.cloud_local_pub.publish(cloud)
+        if self.anchored:   # 未錨定時位姿相對地圖是錯的，global costmap 會標出錯位的障礙物
+            self.cloud_pub.publish(cloud)
 
     def on_depth(self, msg: Image) -> None:
         if self.intrinsics is None or msg.encoding != "32FC1":
             return
         depth = np.frombuffer(msg.data, dtype=np.float32).reshape(msg.height, msg.step // 4)[:, : msg.width]
-        if self.anchored:   # 未錨定時位姿相對地圖是錯的，點雲會在 costmap 標出錯位的障礙物
-            self.publish_cloud(depth, msg)
+        self.publish_cloud(depth, msg)
         self.stats["depth_in"] += 1
         if self.latest_depth is not None:
             self.stats["replaced"] += 1   # 上一張還沒整合（或還在等 TF）就被新的取代
