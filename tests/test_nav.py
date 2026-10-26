@@ -209,6 +209,20 @@ def test_correction_budget_fresh_window():
     assert correction_budget(cfg, 10.0, True) == pytest.approx(1.1)
     # 超過視窗後恢復一般成長率
     assert correction_budget(cfg, 30.0, True) - correction_budget(cfg, 20.0, True) == pytest.approx(0.3)
+    # 窄視角錨點之後：起始上限 0.6 m（更新紀錄 029）
+    cfg["narrow_budget_base_m"], cfg["narrow_window_m"] = 0.6, 2.0
+    assert correction_budget(cfg, 0.0, True, narrow=True) == pytest.approx(0.6)
+    assert correction_budget(cfg, 1.0, True, narrow=True) - correction_budget(cfg, 1.0, True) == pytest.approx(0.3)
+    assert correction_budget(cfg, 4.5, True, narrow=True) == pytest.approx(correction_budget(cfg, 4.5, True))   # 前 2 m 之後不放寬
+
+
+def test_weak_large_correction():
+    from nav.relocalizer import weak_large_correction
+
+    cfg = {"large_corr_m": 0.5, "large_corr_min_inliers": 100}
+    assert weak_large_correction(0.92, 97, cfg)          # b22_s3 那次
+    assert not weak_large_correction(0.92, 150, cfg)
+    assert not weak_large_correction(0.35, 70, cfg)      # 0.3–0.5 m 內點少的好壞各半，不擋
 
 
 def test_planar_odom_tf_chain():

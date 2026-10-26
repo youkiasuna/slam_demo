@@ -241,12 +241,25 @@ def consistent(a, b, max_m: float, max_deg: float) -> bool:
             and abs(math.degrees(math.atan2(math.sin(a[1] - b[1]), math.cos(a[1] - b[1])))) <= max_deg)
 
 
-def correction_budget(cfg: dict, traveled: float, fresh: bool) -> float:
-    """累計修正量上限（公尺）。fresh：VIO 重啟後，前 fresh_window_m 公尺用較大的漂移率。"""
-    budget = cfg["budget_base_m"] + cfg["budget_per_m"] * traveled
+def correction_budget(cfg: dict, traveled: float, fresh: bool, narrow: bool = False) -> float:
+    """累計修正量上限（公尺）。fresh：VIO 重啟後，前 fresh_window_m 公尺用較大的漂移率。
+    narrow：錨點是方向差不足時靠朝向先驗接受的，沿視線方向可能差 0.5 m（標準差只算像素雜訊，算不到地圖點的誤差），
+    起始上限改用 narrow_budget_base_m，讓之後的一般重新定位修得回來（b25_s3：錨點差 0.53 m，修正 0.59 m 後被 0.35 m 的上限擋住，
+    之後一直差 0.3–0.4 m、在窄處卡住，更新紀錄 029）。只用在錨定後的前 narrow_window_m 公尺：錨點錯的話，一般重新定位
+    在錨定後幾秒就會量到（b25_s3 是 2 s）；之後還放寬只會多放行錯的修正（b26_s11：好的窄視角錨點之後開了 4 m，
+    建圖圈漂 1.66 m 的地圖上接受了一串錯的修正，其中最後兩個（0.28、0.16 m）超過一般上限、是放寬才通過的，誤差 0.96 → 1.18 m，
+    車子擦到障礙物）。"""
+    wide = narrow and traveled < cfg["narrow_window_m"]
+    budget = (cfg["narrow_budget_base_m"] if wide else cfg["budget_base_m"]) + cfg["budget_per_m"] * traveled
     if fresh:
         budget += (cfg["fresh_budget_per_m"] - cfg["budget_per_m"]) * min(traveled, cfg["fresh_window_m"])
     return budget
+
+
+def weak_large_correction(shift_m: float, inliers: int, cfg: dict) -> bool:
+    """大的一般修正要有足夠的內點。b11–b25 接受的 1704 個修正，依「相對地圖」的誤差（真值加上建圖圈同一位置的地圖偏差）：
+    ≥ 0.5 m 而內點 < 100 的 13 個有 12 個讓誤差變大（中位數 +0.52 m）；內點 ≥ 100 的 15 個有 10 個變小（更新紀錄 029）。"""
+    return shift_m >= cfg["large_corr_m"] and inliers < cfg["large_corr_min_inliers"]
 
 
 def project(t_map_cam_inv: np.ndarray, pts_map: np.ndarray, intr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -384,6 +397,10 @@ class Relocalizer(Node):
         p("consistency_m", 0.15)
         p("consistency_deg", 3.0)
         p("budget_base_m", 0.3)
+        p("narrow_budget_base_m", 0.6)   # 窄視角錨點之後的起始上限（見 correction_budget）
+        p("narrow_window_m", 2.0)        # 放寬只用在錨定後的前這麼多公尺
+        p("large_corr_m", 0.5)           # 這麼大的一般修正要有 large_corr_min_inliers 個內點（見 weak_large_correction）
+        p("large_corr_min_inliers", 100)
         p("budget_per_m", 0.03)
         # VIO 重啟後（靜止中初始化，尺度與 bias 還沒收斂）漂移較快：重新錨定後的前 fresh_window_m 公尺放寬上限
         p("fresh_budget_per_m", 0.08)
@@ -414,7 +431,7 @@ class Relocalizer(Node):
         g = lambda name: self.get_parameter(name).value
         self.cfg = {k: g(k) for k in ("keyframe_dist_m", "keyframe_angle_deg", "localize_period_s",
                                       "min_inliers", "max_correction_m", "max_correction_deg", "smoothing",
-                                      "consistency_m", "consistency_deg", "budget_base_m", "budget_per_m", "fresh_budget_per_m", "fresh_window_m",
+                                      "consistency_m", "consistency_deg", "budget_base_m", "narrow_budget_base_m", "narrow_window_m", "large_corr_m", "large_corr_min_inliers", "budget_per_m", "fresh_budget_per_m", "fresh_window_m",
                                       "keyframe_warmup_s", "anchor_votes", "anchor_window_s", "view_max_shift_m", "view_min_inliers", "mv_min_inliers",
                                       "mv_min_spread_deg", "mv_max_rms_px", "mv_max_sigma_m", "mv_max_sigma_deg", "mv_narrow_max_sigma_m", "anchor_free_radius_m", "corr_free_radius_m",
                                       "loop_early_frac", "loop_max_m", "nav_kf_window_s", "nav_kf_max_shift_m",
@@ -429,6 +446,7 @@ class Relocalizer(Node):
         self.pending = None            # 上一次通過其他檢查、等待第二次確認的修正 (shift_xy, yaw)
         self.cumulative = np.zeros(3)  # 累計已發布的修正 (x, y, yaw)
         self.fresh = False             # 是否為 VIO 重啟、重新錨定之後
+        self.anchor_narrow = False     # 目前的錨點是不是窄視角（方向差不足）接受的
         self.traveled = 0.0            # 建圖圈（含之後）走過的距離，關鍵幀與迴環修正的比例用；不因重新錨定歸零
         self.since_anchor = 0.0        # 上次錨定後走過的距離，累計修正上限用
         self.last_vio_xy = None
@@ -679,10 +697,10 @@ class Relocalizer(Node):
             self.get_logger().info(f"{verdict}，{why}，繼續收集")
             return "多視角不一致"
         self.get_logger().info(verdict + "，接受")
-        self.publish_anchor(est[:2, 3], yaw_of(est[:3, :3]), stamp)
+        self.publish_anchor(est[:2, 3], yaw_of(est[:3, :3]), stamp, narrow=narrow)
         return "發布錨點"
 
-    def publish_anchor(self, xy, yaw: float, stamp) -> None:
+    def publish_anchor(self, xy, yaw: float, stamp, narrow: bool = False) -> None:
         msg = PoseStamped()
         msg.header.stamp, msg.header.frame_id = stamp, "map"
         msg.pose.position.x, msg.pose.position.y = float(xy[0]), float(xy[1])
@@ -694,6 +712,7 @@ class Relocalizer(Node):
         self.cumulative[:] = 0.0
         self.since_anchor = 0.0
         self.fresh = True
+        self.anchor_narrow = narrow
         if self.localizing:
             self.last_vio_xy = None   # 建圖圈中由 on_reset 設成最後一個關鍵幀的位置
         self.get_logger().info(f"發布新錨點 ({xy[0]:.2f}, {xy[1]:.2f}, {np.degrees(yaw):.1f}°)，回到一般模式")
@@ -909,6 +928,7 @@ class Relocalizer(Node):
                                                       "yaw": yaw, "traveled": float(self.traveled)})))
         self.loop_mode, self.loop_votes = False, []
         self.cumulative[:] = 0.0
+        self.anchor_narrow = False
         self.get_logger().info(f"迴環修正完成：整圈漂移 {np.linalg.norm(shift_xy):.2f} m、{math.degrees(yaw):.1f}°，"
                                f"已修正 {len(self.keyframes)} 個關鍵幀")
 
@@ -963,6 +983,10 @@ class Relocalizer(Node):
             self.stats["rejected"] += 1
             self.get_logger().warn(f"修正量過大，忽略（{shift:.2f} m、{dyaw:.1f}°、內點 {len(idx)}）")
             return "修正量過大"
+        if weak_large_correction(shift, len(idx), self.cfg):
+            self.stats["rejected"] += 1
+            self.get_logger().warn(f"修正大但內點不夠，忽略（{shift:.2f} m、{dyaw:.1f}°、內點 {len(idx)}）")
+            return "大修正內點不足"
         # 以車子目前位置為中心的修正：平移 shift_xy、旋轉 yaw
         shift_xy = corr[:2, 3] + corr[:2, :2] @ here[:2] - here[:2]
         yaw = yaw_of(corr[:3, :3])
@@ -974,7 +998,8 @@ class Relocalizer(Node):
                 correction_into_obstacle(self.map[0], self.map[1], self.map[2], here[:2], here[:2] + f * shift_xy,
                                          self.cfg["corr_free_radius_m"]) for f in (self.cfg["smoothing"], 1.0)):
             self.stats["rejected"] += 1
-            self.get_logger().warn(f"修正後在地圖障礙物旁，忽略（{shift:.2f} m、{dyaw:.1f}°、內點 {len(idx)}）")
+            self.get_logger().warn(f"修正後在地圖障礙物旁，忽略（{shift:.2f} m、{dyaw:.1f}°、內點 {len(idx)}；"
+                                   f"位移 ({shift_xy[0]:+.2f}, {shift_xy[1]:+.2f})、修正前 ({here[0]:+.2f}, {here[1]:+.2f})）")
             return "修正後在障礙物旁"
         if self.pending is None or not consistent(self.pending, (shift_xy, yaw),
                                                   self.cfg["consistency_m"], self.cfg["consistency_deg"]):
@@ -984,11 +1009,12 @@ class Relocalizer(Node):
         shift_xy = (shift_xy + self.pending[0]) / 2
         yaw = (yaw + self.pending[1]) / 2
         self.pending = None
-        budget = correction_budget(self.cfg, self.since_anchor, self.fresh)
+        budget = correction_budget(self.cfg, self.since_anchor, self.fresh, self.anchor_narrow)
         applied = self.cumulative[:2] + self.cfg["smoothing"] * shift_xy
         if np.linalg.norm(applied) > budget:
             self.stats["over_budget"] += 1
-            self.get_logger().warn(f"累計修正 {np.linalg.norm(applied):.2f} m 超過上限 {budget:.2f} m，忽略")
+            self.get_logger().warn(f"累計修正 {np.linalg.norm(applied):.2f} m 超過上限 {budget:.2f} m，忽略"
+                                   f"（位移 ({shift_xy[0]:+.2f}, {shift_xy[1]:+.2f})、修正前 ({here[0]:+.2f}, {here[1]:+.2f})）")
             return "累計超過上限"
         self.cumulative[:2] = applied
         self.cumulative[2] += self.cfg["smoothing"] * yaw

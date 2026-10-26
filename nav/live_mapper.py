@@ -13,6 +13,9 @@ numpy 整合每個小運算都要重新搶 GIL，閉環中一張從約 40 ms 變
 迴環修正：建圖圈期間每張整合過的深度另存一份降取樣（每 4 像素取 1，float16）與位姿；收到 /reloc/loop_closed
 後依走過的距離比例修正位姿，從頭重建地圖（與 relocalizer 修正關鍵幀用同一個公式）。
 
+建圖圈後凍結（~/freeze，run_nav_sim.sh 的 FREEZE_MAP=1）：導航中定位差 0.3 m 時，同一個障礙物會在錯的位置再畫一次，
+車子路線旁出現假的 occupied 格；這些格子在靜態層裡，Nav2 的清除 costmap 清不掉，還會讓 relocalizer 擋掉修回來的修正
+（b25_s42_2：卡住 2 分鐘、3 個目標中止，更新紀錄 029）。凍結後地圖只剩建圖圈的結果，即時看到的障礙物交給 costmap 的障礙層。
 VIO 失效回滾：VIO 發散到 vio_guard 判定失效之間有幾秒，這段整合進地圖的深度位姿是錯的。收到 /vio_guard/reset 時
 把地圖還原到 rollback_s 秒之前：每 snapshot_period_s 秒存一份地圖快照，回滾時取截止時間前最後一份，
 再重播快照之後、截止時間之前的紀錄（更新紀錄 017）。
@@ -40,7 +43,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profi
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image, PointCloud2
 from sensor_msgs_py import point_cloud2
-from std_srvs.srv import Trigger
+from std_srvs.srv import SetBool, Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -160,6 +163,7 @@ class LiveMapper(Node):
         self.create_subscription(CameraInfo, g("camera_info_topic"), self.on_info, 10)
         self.latest_depth = None
         self.anchored = True   # VIO 重啟到重新錨定之間，位姿相對地圖是錯的，暫停整合
+        self.frozen = False    # 凍結後不再整合深度、不回滾（點雲照常發布）
         self.create_subscription(Bool, "/slam/anchored", lambda m: setattr(self, "anchored", m.data), 10)
         sensor_group, map_group = MutuallyExclusiveCallbackGroup(), MutuallyExclusiveCallbackGroup()
         self.create_subscription(Image, g("depth_topic"), self.on_depth, qos_profile_sensor_data,
@@ -178,6 +182,7 @@ class LiveMapper(Node):
         self.create_subscription(String, "/reloc/loop_closed", self.on_loop_closed, latched, callback_group=map_group)
         self.create_subscription(Empty, "/vio_guard/reset", self.on_vio_reset, 10, callback_group=map_group)
         self.create_service(Trigger, "~/clear", self.on_clear, callback_group=map_group)
+        self.create_service(SetBool, "~/freeze", self.on_freeze, callback_group=map_group)
 
     def on_info(self, msg: CameraInfo) -> None:
         if self.intrinsics is None:
@@ -208,6 +213,9 @@ class LiveMapper(Node):
 
     def integrate_latest(self) -> None:
         item = self.latest_depth
+        if self.frozen:
+            self.latest_depth = None
+            return
         if item is None or not self.anchored:
             return
         depth, stamp_msg = item
@@ -242,7 +250,7 @@ class LiveMapper(Node):
     def on_vio_reset(self, _msg: Empty) -> None:
         """VIO 失效：地圖回滾到 rollback_s 秒之前（失效前幾秒的位姿已經在發散）。"""
         self.latest_depth = None
-        if self.intrinsics is None or self.mapper.frames == 0:
+        if self.intrinsics is None or self.mapper.frames == 0 or self.frozen:
             return
         cutoff = self.get_clock().now().nanoseconds * 1e-9 - self.rollback_s
         t0 = time.monotonic()
@@ -269,6 +277,13 @@ class LiveMapper(Node):
         self.latest_depth = None
         response.success = True
         response.message = "地圖已清空"
+        self.get_logger().info(response.message)
+        return response
+
+    def on_freeze(self, request, response):
+        self.frozen = bool(request.data)
+        response.success = True
+        response.message = f"地圖{'凍結' if self.frozen else '恢復更新'}（已整合 {self.mapper.frames} 張）"
         self.get_logger().info(response.message)
         return response
 
