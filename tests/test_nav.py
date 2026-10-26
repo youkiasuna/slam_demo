@@ -792,3 +792,26 @@ def test_nav_nodes_have_no_undefined_names():
     for f in sorted((ROOT / "nav").glob("*.py")):
         check(f.read_text(encoding="utf-8"), str(f), rep)
     assert rep.bad == []
+
+
+def test_wedge_escape_only_backs_along_own_track():
+    from nav.vio_guard import WedgeEscape
+    w = WedgeEscape(stuck_s=10.0, dist=0.15)
+    # 朝 +y 開了 0.3 m 後停住（b35_s57：車角卡在障礙物角旁）
+    for k in range(31):
+        w.on_pose(k * 0.1, 0.0, -0.3 + 0.01 * k, math.pi / 2)
+    t = 3.0
+    for k in range(1, 120):
+        w.on_pose(t + k * 0.1, 0.0, 0.0, math.pi / 2)
+    assert not w.should_escape(t + 5.0, True)        # 還沒滿 10 s
+    assert w.should_escape(t + 11.0, True)
+    assert not w.should_escape(t + 11.0, False)      # 沒有執行中的目標
+    w.escaped(t + 11.0)
+    assert not w.should_escape(t + 12.0, True)       # 剛退過
+    # 原地轉到朝 +x 後卡住：剛走過的路在車子左側，不是正後方，不退
+    w2 = WedgeEscape(stuck_s=10.0, dist=0.15)
+    for k in range(31):
+        w2.on_pose(k * 0.1, 0.0, -0.3 + 0.01 * k, math.pi / 2)
+    for k in range(1, 150):
+        w2.on_pose(3.0 + k * 0.1, 0.0, 0.0, 0.0)
+    assert not w2.should_escape(18.0, True)

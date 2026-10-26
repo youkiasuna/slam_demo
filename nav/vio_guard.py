@@ -51,6 +51,7 @@ from nav_msgs.msg import OccupancyGrid, Odometry
 from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
+from action_msgs.msg import GoalStatus, GoalStatusArray
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, Empty, String
 
@@ -243,6 +244,57 @@ def rear_clear(points, xy, yaw: float, dist: float, body_back: float = 0.21, hal
     return not bool(inside.any())
 
 
+class WedgeEscape:
+    """導航目標執行中、車子 stuck_s 秒沒有移動（位置 < move_m、朝向 < turn_deg）時，沿剛開過來的路倒退 dist 公尺。
+
+    車角卡在障礙物的 inscribed 區裡時，Nav2 的動作全部被碰撞檢查擋下：RPP 前進「collision ahead」，原地轉與倒退
+    「Collision Ahead - Exiting」（b25–b35 的 BT 倒退 122 次有 106 次這樣中止；b35_s57 車角離障礙物角 0.06 m，卡 2 分鐘、3 個目標中止）。
+    只在車子是從正後方開過來時才退：最近 trail_s 秒內這段 VIO 的位置裡，要有一點在車子座標 x ≤ −dist、|y| ≤ lateral_m
+    （車子剛剛走過、確定是空的）。恢復期間的倒退（backup_m）預設關閉，因為那時 VIO 在發散、車後的判斷不可靠（b18c_s57）；
+    這裡 VIO 正常，位置軌跡可信。VIO 重啟（odom 換了）時軌跡清空（更新紀錄 043）。"""
+
+    def __init__(self, stuck_s: float = 10.0, move_m: float = 0.03, turn_deg: float = 5.0, dist: float = 0.15,
+                 lateral_m: float = 0.08, min_interval_s: float = 20.0, trail_s: float = 60.0):
+        self.stuck_s, self.move_m, self.turn = stuck_s, move_m, math.radians(turn_deg)
+        self.dist, self.lateral_m, self.min_interval, self.trail_s = dist, lateral_m, min_interval_s, trail_s
+        self.trail: deque[tuple[float, float, float]] = deque()
+        self.ref = None   # (t, x, y, yaw)：上次移動的位姿
+        self.pose = None
+        self.last_escape = -math.inf
+
+    def reset(self) -> None:
+        self.trail.clear()
+        self.ref = self.pose = None
+
+    def on_pose(self, t: float, x: float, y: float, yaw: float) -> None:
+        self.pose = (x, y, yaw)
+        self.trail.append((t, x, y))
+        while self.trail and t - self.trail[0][0] > self.trail_s:
+            self.trail.popleft()
+        if (self.ref is None or math.hypot(x - self.ref[1], y - self.ref[2]) > self.move_m
+                or abs(math.atan2(math.sin(yaw - self.ref[3]), math.cos(yaw - self.ref[3]))) > self.turn):
+            self.ref = (t, x, y, yaw)
+
+    def came_from_behind(self) -> bool:
+        if self.pose is None:
+            return False
+        x0, y0, yaw = self.pose
+        c, s = math.cos(yaw), math.sin(yaw)
+        for _, x, y in self.trail:
+            dx, dy = x - x0, y - y0
+            if dx * c + dy * s <= -self.dist and abs(-dx * s + dy * c) <= self.lateral_m:
+                return True
+        return False
+
+    def should_escape(self, t: float, goal_active: bool) -> bool:
+        return (goal_active and self.ref is not None and t - self.ref[0] >= self.stuck_s
+                and t - self.last_escape >= self.min_interval and self.came_from_behind())
+
+    def escaped(self, t: float) -> None:
+        self.last_escape = t
+        self.ref = None
+
+
 class StationaryTracker:
     """依實際送出的速度指令判斷車子是否確定靜止：指令歸零後已持續 settle_s 秒（等車子減速停下）。
     還沒送過任何非 0 指令時視為靜止（車子沒被命令動過）。"""
@@ -388,6 +440,9 @@ class VioGuard(Node):
         # 只停著不掃描的話，正對近距離障礙物時 OpenVINS 常常初始化不了（b18b_s3：離障礙物 0.23 m，連續 6 次重啟）
         # 預設關閉：b18c_s57 倒退時撞到車後的障礙物（local costmap 不記錄未知區、VIO 發散時朝向也可能不準，判斷不可靠）
         self.declare_parameter("backup_m", 0.0)
+        # 導航中卡在障礙物旁（目標執行中、這麼久沒移動）就沿剛開過來的路倒退 wedge_backup_m（WedgeEscape）；0 關閉
+        self.declare_parameter("wedge_stuck_s", 10.0)
+        self.declare_parameter("wedge_backup_m", 0.15)
         # 測試用：導航開始後幾秒強制觸發一次失效。允許整數或浮點數（命令列傳 40 會被當成整數）
         self.declare_parameter("test_fault_after_nav_s", -1.0, ParameterDescriptor(dynamic_typing=True))
         # 測試用：節點啟動（建圖圈開始）後幾秒強制觸發一次失效，測建圖圈中的恢復
@@ -407,6 +462,12 @@ class VioGuard(Node):
         self.scan_clearance = g("scan_clearance_m")
         self.backup_m = g("backup_m")
         self.backup_window = None   # (開始, 結束) 時間；None 表示不倒退
+        self.wedge = WedgeEscape(stuck_s=g("wedge_stuck_s"), dist=g("wedge_backup_m"))
+        self.wedge_on = g("wedge_stuck_s") > 0 and g("wedge_backup_m") > 0
+        self.escape_until = None   # 正在倒退脫困時：結束時間
+        self.escapes = 0
+        self.goal_active = False
+        self.create_subscription(GoalStatusArray, "/navigate_to_pose/_action/status", self.on_goal_status, 10)
         self.last_pose_xyyaw = None
         self.local_costmap = None
         self.scan_allowed = True
@@ -482,6 +543,8 @@ class VioGuard(Node):
         if self.state == "ok":
             self.detector.add_vio(t, (v.x ** 2 + v.y ** 2) ** 0.5)
             self.slow_detector.add_vio(t, (v.x ** 2 + v.y ** 2) ** 0.5)
+            if self.last_pose_xyyaw is not None:
+                self.wedge.on_pose(t, *self.last_pose_xyyaw)
         # 起步的位移檢查：只在「速度不符已開、其他偵測還沒開」的這段時間（detection_active）
         mismatch_on, others_on = detection_active(t, self.started if self.started is not None else t, self.first_vio,
                                                   self.grace, self.mismatch_grace)
@@ -515,9 +578,12 @@ class VioGuard(Node):
             if self.rotating_hint:
                 self.rot_pub.publish(Bool(data=self.rotating.rotating(self.now())))
 
+    def on_goal_status(self, msg: GoalStatusArray) -> None:
+        self.goal_active = any(s.status == GoalStatus.STATUS_EXECUTING for s in msg.status_list)
+
     def on_cmd(self, msg: Twist) -> None:
-        if self.state != "ok":
-            return   # 恢復期間的指令由 tick 發出（停車或掃描）
+        if self.state != "ok" or self.escape_until is not None:
+            return   # 恢復期間的指令由 tick 發出（停車或掃描）；倒退脫困時也不轉發 Nav2 的指令
         self.detector.add_cmd(self.now(), abs(msg.linear.x))
         self.slow_detector.add_cmd(self.now(), abs(msg.linear.x))
         self.dead_reckoning.on_command(msg.linear.x)
@@ -589,6 +655,28 @@ class VioGuard(Node):
             self.trigger("VIO 輸出中斷" if stale else "VIO 速度與指令不符")
         elif self.slow_detector.faulty():
             self.trigger("VIO 估的車速遠低於指令（尺度塌縮）")
+        elif self.escape_until is not None:
+            if t < self.escape_until:
+                cmd = Twist()
+                cmd.linear.x = -0.05
+                self.detector.add_cmd(t, 0.05)
+                self.slow_detector.add_cmd(t, 0.05)
+                self.send(cmd)
+            else:
+                self.escape_until = None
+                self.wedge.escaped(t)
+                self.send(Twist())
+        elif self.wedge_on and self.wedge.should_escape(t, self.goal_active):
+            cm, (x, y, yaw) = self.local_costmap, self.wedge.pose
+            pts = (lethal_points(cm.data, cm.info.width, cm.info.height, cm.info.resolution,
+                                 (cm.info.origin.position.x, cm.info.origin.position.y)) if cm is not None else [])
+            if rear_clear(pts, (x, y), yaw, self.wedge.dist):
+                self.escapes += 1
+                self.escape_until = t + self.wedge.dist / 0.05
+                self.get_logger().warn(f"導航中 {self.wedge.stuck_s:.0f} 秒沒有移動：沿剛開過來的路倒退 {self.wedge.dist:.2f} m 脫困"
+                                       f"（第 {self.escapes} 次）")
+            else:
+                self.wedge.escaped(t)   # 車後有障礙物：這次不退，min_interval 後再看
 
     def trigger(self, reason: str) -> None:
         self.faults += 1
@@ -598,6 +686,8 @@ class VioGuard(Node):
         self.vio_back = None
         self.blind_logged = False
         self.drift_latch.on = False
+        self.escape_until = None
+        self.wedge.reset()
         self.recov_drift.reset()
         self.drifted = 0.0
         self.startup_gap = 0.0
@@ -669,7 +759,7 @@ def main() -> int:
     except KeyboardInterrupt:
         pass
     finally:
-        node.get_logger().info(f"失效次數 {node.faults}，正常導航中啟用靜止提示 {node.drift_hints} 次")
+        node.get_logger().info(f"失效次數 {node.faults}，正常導航中啟用靜止提示 {node.drift_hints} 次，倒退脫困 {node.escapes} 次")
         node.destroy_node()
         rclpy.try_shutdown()
     return 0
