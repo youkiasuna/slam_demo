@@ -45,7 +45,10 @@ class Excitation(Node):
     def __init__(self) -> None:
         super().__init__("excitation")
         self.declare_parameter("amplitude", 0.5)
-        self.declare_parameter("period_s", 3.0)
+        # 2 s（原本 3 s）：單目 VIO 的尺度要靠加減速才可觀。重啟後的 VIO 段，10 s 內前進速度變化量 ∫|dv| < 1 m/s 的視窗尺度誤差
+        # 中位 0.096，≥ 1 m/s 的 0.026；0.05–0.15 m/s、週期 3 s 的激勵每 10 s 只有約 0.67 m/s，週期 2 s 約 1.0 m/s，
+        # 加速度峰值 0.16 m/s²，在車子的 0.6 m/s² 內（更新紀錄 042）
+        self.declare_parameter("period_s", 2.0)
         self.declare_parameter("min_linear", 0.03)
         self.declare_parameter("min_output", 0.10)   # 乘激勵前的下限：輸出在 0.05–0.15 m/s 之間變化
         self.declare_parameter("max_angular", 0.8)   # 套下限時角速度最多放大到這裡（控制器的 wz_max / 原地旋轉速度）
