@@ -1,0 +1,100 @@
+--- a/ov_msckf/src/core/VioManager.cpp
++++ b/ov_msckf/src/core/VioManager.cpp
+@@ -557,6 +557,13 @@
+   updaterSLAM->delayed_init(state, feats_slam_DELAYED);
+   rT6 = boost::posix_time::microsec_clock::local_time();
+ 
++  // slam_demo: while the platform rotates in place, the IMU (on the rotation axis) has zero velocity. A freshly restarted
++  // VIO otherwise drifts 0.3-1 m during the recovery scan (rotation gives almost no parallax), see update 034.
++  if (updaterZUPT != nullptr && rotating_hint_active()) {
++    updaterZUPT->velocity_only_update(state, 0.03);
++    propagator->invalidate_cache();
++  }
++
+   //===================================================================================
+   // Update our visualization feature set, and clean up the old features
+   //===================================================================================
+--- a/ov_msckf/src/core/VioManager.h
++++ b/ov_msckf/src/core/VioManager.h
+@@ -105,6 +105,16 @@
+     double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+     stationary_hint_until = hint ? now + valid_s : -1.0;
+   }
++  /// slam_demo: platform known to be rotating in place (v = 0, w != 0); same expiry logic as the stationary hint
++  void set_rotating_hint(bool hint, double valid_s = 0.3) {
++    double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++    rotating_hint_until = hint ? now + valid_s : -1.0;
++  }
++  bool rotating_hint_active() const {
++    double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++    return now < rotating_hint_until.load();
++  }
++
+   bool stationary_hint_active() const {
+     double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+     return now < stationary_hint_until.load();
+@@ -221,6 +231,9 @@
+   /// slam_demo: see set_stationary_hint()
+   std::atomic<double> stationary_hint_until{-1.0};
+ 
++  /// slam_demo: see set_rotating_hint()
++  std::atomic<double> rotating_hint_until{-1.0};
++
+   /// This is the queue of measurement times that have come in since we starting doing initialization
+   /// After we initialize, we will want to prop & update to the latest timestamp quickly
+   std::vector<double> camera_queue_init;
+--- a/ov_msckf/src/ros/ROS2Visualizer.cpp
++++ b/ov_msckf/src/ros/ROS2Visualizer.cpp
+@@ -177,6 +177,9 @@
+   // slam_demo: "platform is stationary" hint (relative topic -> /<ns>/stationary_hint)
+   sub_stationary = _node->create_subscription<std_msgs::msg::Bool>(
+       "stationary_hint", 10, [this](const std_msgs::msg::Bool::SharedPtr msg) { _app->set_stationary_hint(msg->data); });
++  // slam_demo: "platform is rotating in place" hint -> velocity-only update
++  sub_rotating = _node->create_subscription<std_msgs::msg::Bool>(
++      "rotating_hint", 10, [this](const std_msgs::msg::Bool::SharedPtr msg) { _app->set_rotating_hint(msg->data); });
+ 
+   // Logic for sync stereo subscriber
+   // https://answers.ros.org/question/96346/subscribe-to-two-image_raws-with-one-function/?answer=96491#post-id-96491
+--- a/ov_msckf/src/ros/ROS2Visualizer.h
++++ b/ov_msckf/src/ros/ROS2Visualizer.h
+@@ -159,6 +159,7 @@
+   // Our subscribers and camera synchronizers
+   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sub_imu;
+   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr sub_stationary;
++  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr sub_rotating;
+   std::vector<rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr> subs_cam;
+   typedef message_filters::sync_policies::ApproximateTime<sensor_msgs::msg::Image, sensor_msgs::msg::Image> sync_pol;
+   std::vector<std::shared_ptr<message_filters::Synchronizer<sync_pol>>> sync_cam;
+--- a/ov_msckf/src/update/UpdaterZeroVelocity.cpp
++++ b/ov_msckf/src/update/UpdaterZeroVelocity.cpp
+@@ -62,6 +62,16 @@
+   }
+ }
+ 
++void UpdaterZeroVelocity::velocity_only_update(std::shared_ptr<State> state, double sigma) {
++  // slam_demo: see header. Measurement: v_IinG = 0, H = d(v)/d(v) = I, residual = 0 - v.
++  std::vector<std::shared_ptr<Type>> Hx_order;
++  Hx_order.push_back(state->_imu->v());
++  Eigen::MatrixXd H = Eigen::MatrixXd::Identity(3, 3);
++  Eigen::VectorXd res = -state->_imu->vel();
++  Eigen::MatrixXd R = sigma * sigma * Eigen::MatrixXd::Identity(3, 3);
++  StateHelper::EKFUpdate(state, Hx_order, H, res, R);
++}
++
+ bool UpdaterZeroVelocity::try_update(std::shared_ptr<State> state, double timestamp) {
+ 
+   // Return if we don't have any imu data yet
+--- a/ov_msckf/src/update/UpdaterZeroVelocity.h
++++ b/ov_msckf/src/update/UpdaterZeroVelocity.h
+@@ -119,6 +119,11 @@
+   /// the measured disparity exceed zupt_max_disparity.
+   void set_stationary_hint(bool hint) { _stationary_hint = hint; }
+ 
++  /// slam_demo: the platform is known to be rotating in place (motors commanded v = 0, w != 0) and the IMU sits on the
++  /// rotation axis, so the IMU velocity is zero while the angular rate is not. Constrain only v_IinG = 0 (a ZUPT would also
++  /// force w = 0). sigma is the velocity noise in m/s.
++  void velocity_only_update(std::shared_ptr<State> state, double sigma);
++
+ protected:
+   /// slam_demo: see set_stationary_hint()
+   bool _stationary_hint = false;

@@ -717,6 +717,21 @@ def test_command_dead_reckoning():
     assert abs(gap - 0.5) < 1e-9
 
 
+def test_rotating_tracker():
+    from nav.vio_guard import RotatingTracker
+
+    r = RotatingTracker(settle_s=0.5)
+    r.on_command(0.0, 0.2, 0.3)
+    assert not r.rotating(0.1)                 # 還在前進
+    r.on_command(1.0, 0.0, 0.4)
+    assert not r.rotating(1.2)                 # 線速度剛歸零，車子還在減速
+    assert r.rotating(1.6)
+    r.on_command(2.0, 0.0, 0.0)
+    assert not r.rotating(2.1)                 # 停止轉動
+    r.on_command(3.0, 0.0, -0.4)
+    assert r.rotating(3.0)                     # 線速度一直是 0：不用再等
+
+
 def test_chained_scan_decision():
     from nav.vio_guard import chained_scan_decision
 

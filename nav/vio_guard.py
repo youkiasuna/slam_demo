@@ -28,6 +28,10 @@ live_mapper 與 relocalizer 收到 reset 後丟掉失效前 rollback_s 秒的地
 就啟用提示直到下一次送出非 0 指令（`StillDriftLatch`）。車子動過之後才用（開頭靜止時不用）。demo_interior10 車子被 collision monitor 擋住停下後，
 VIO 估計的速度在 6 秒內從 0.07 線性增加到 0.24 m/s（真值 0），被判定失效；VIO 沒在漂時不介入，不影響起步。
 
+原地轉提示（更新紀錄 034）：送出的線速度已歸零 stationary_settle_s 秒、角速度不為 0（恢復掃描、Nav2 的原地轉）時，
+以 20 Hz 發布 /ov_msckf/rotating_hint = true，OpenVINS（patches/open_vins_rotation_hint.patch）據此只約束 IMU 線速度為 0
+（IMU 在旋轉中心）。原地轉幾乎沒有視差，剛重啟的 VIO 在恢復掃描中常漂 0.3–1 m（更新紀錄 028）。
+
 注意：OpenVINS 原版在「靜止中初始化、之後一直 ZUPT」時不會發布位姿（initialized() 要等第一次 MSCKF 更新），
 恢復時車子是停著的，需要 patches/open_vins_zupt_output.patch。
 """
@@ -260,6 +264,26 @@ class StationaryTracker:
         return self.zero_since is None or t - self.zero_since >= self.settle_s
 
 
+class RotatingTracker:
+    """依送出的指令判斷車子是否在原地轉：線速度指令歸零已持續 settle_s 秒（等車子停止前進），角速度指令 > min_rate。"""
+
+    def __init__(self, settle_s: float = 0.5, min_rate: float = 0.05, eps: float = 1e-3):
+        self.settle_s, self.min_rate, self.eps = settle_s, min_rate, eps
+        self.linear_zero_since: float | None = None
+        self.angular = 0.0
+
+    def on_command(self, t: float, linear: float, angular: float) -> None:
+        if abs(linear) > self.eps:
+            self.linear_zero_since = None
+        elif self.linear_zero_since is None:
+            self.linear_zero_since = t
+        self.angular = angular
+
+    def rotating(self, t: float) -> bool:
+        return (abs(self.angular) > self.min_rate and self.linear_zero_since is not None
+                and t - self.linear_zero_since >= self.settle_s)
+
+
 class StillDriftLatch:
     """正常導航中：車子確定靜止、VIO 卻估出速度 > speed 時鎖定為 True，直到車子再動。
     鎖定後 ZUPT 會把 VIO 速度拉回 0，所以不能每次都重新比較速度。"""
@@ -344,6 +368,7 @@ class VioGuard(Node):
         self.declare_parameter("mismatch_grace_s", 3.0)   # 「VIO 比指令快」在 VIO 第一筆後這麼久就開始偵測（detection_active）
         self.declare_parameter("startup_gap_m", 0.5)      # 起步時 VIO 位移和指令積分差這麼多就判定失效（CommandDeadReckoning）
         self.declare_parameter("stationary_settle_s", 0.5)   # 指令歸零後多久才算確定靜止（車子減速時間）
+        self.declare_parameter("rotating_hint", True)         # 原地轉時發布 /ov_msckf/rotating_hint（RotatingTracker）
         self.declare_parameter("still_drift_mps", 0.03)       # 正常導航中靜止時 VIO 速度超過這個值就啟用靜止提示
         self.declare_parameter("recover_timeout_s", 120.0)   # 恢復期間這麼久沒重新錨定，就再重啟一次 OpenVINS（要夠掃描一圈）
         self.declare_parameter("scan_after_s", 8.0)
@@ -405,6 +430,9 @@ class VioGuard(Node):
         self.faults = 0
         self.pub = self.create_publisher(Twist, "/cmd_vel", 10)
         self.stationary = StationaryTracker(g("stationary_settle_s"))
+        self.rotating = RotatingTracker(g("stationary_settle_s"))
+        self.rotating_hint = bool(g("rotating_hint"))
+        self.rot_pub = self.create_publisher(Bool, "/ov_msckf/rotating_hint", 10)
         self.drift_latch = StillDriftLatch(g("still_drift_mps"))
         self.vio_speed = 0.0
         self.drift_hints = 0
@@ -463,6 +491,7 @@ class VioGuard(Node):
 
     def send(self, msg: Twist) -> None:
         self.stationary.on_command(self.now(), msg.linear.x, msg.angular.z)
+        self.rotating.on_command(self.now(), msg.linear.x, msg.angular.z)
         if self.stationary.moving:
             self.hint_pub.publish(Bool(data=False))   # 要動了：立刻撤銷，不等下一次計時器
         self.pub.publish(msg)
@@ -478,6 +507,8 @@ class VioGuard(Node):
                 self.drift_hints += 1
                 self.get_logger().warn(f"車子靜止但 VIO 估計速度 {self.vio_speed:.2f} m/s，啟用靜止提示（第 {self.drift_hints} 次）")
             self.hint_pub.publish(Bool(data=still and (self.state == "recovering" or drift)))
+            if self.rotating_hint:
+                self.rot_pub.publish(Bool(data=self.rotating.rotating(self.now())))
 
     def on_cmd(self, msg: Twist) -> None:
         if self.state != "ok":

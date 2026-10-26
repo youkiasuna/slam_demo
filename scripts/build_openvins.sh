@@ -22,6 +22,8 @@ if git diff --quiet; then
   git apply "$ROOT/patches/open_vins_stationary_hint.patch"
   # 重啟時沿用上一段的加速度計 bias（靜止初始化把水平 bias 當成傾角，原地旋轉時速度發散，更新紀錄 021）
   git apply "$ROOT/patches/open_vins_bias_prior.patch"
+  # 外部「原地轉」提示：只約束 IMU 線速度為 0（恢復掃描時剛重啟的 VIO 會漂，更新紀錄 034）
+  git apply "$ROOT/patches/open_vins_rotation_hint.patch"
 fi
 
 cd "$WS"
