@@ -456,6 +456,7 @@ class Relocalizer(Node):
                                       "loop_early_frac", "loop_max_m", "nav_kf_window_s", "nav_kf_max_shift_m",
                                       "nav_kf_max_deg", "nav_kf_dist_m", "nav_kf_max")}
         self.nav_kf_until = -1.0
+        self.nav_kf_from = -math.inf   # 補存導航關鍵幀的時段起點（錨定後要等 tf_bridge 套用新錨點）
         self.global_mode = False
         self.loop_mode = False
         self.loop_votes: list[tuple[np.ndarray, float]] = []
@@ -740,10 +741,14 @@ class Relocalizer(Node):
             self.get_logger().info(f"{verdict}，{why}，繼續收集")
             return "多視角不一致"
         self.get_logger().info(verdict + "，接受")
-        self.publish_anchor(est[:2, 3], yaw_of(est[:3, :3]), stamp, narrow=narrow)
+        self.publish_anchor(est[:2, 3], yaw_of(est[:3, :3]), stamp, narrow=narrow, nav_kf=not narrow)
         return "發布錨點"
 
-    def publish_anchor(self, xy, yaw: float, stamp, narrow: bool = False) -> None:
+    def publish_anchor(self, xy, yaw: float, stamp, narrow: bool = False, nav_kf: bool = False) -> None:
+        """nav_kf：導航中、方向差足夠的多視角錨點，錨定後馬上補存導航關鍵幀。原本要等「小而一致的修正被接受」，
+        錨定後如果一般重新定位一直給不出對的修正（房間內部只看得到建圖圈外圍遠處的關鍵幀），就一個也存不到：
+        b28_s57 錨點差 0.05 m，之後一次修正都沒接受，定位慢慢偏 0.2–0.3 m、在窄縫卡住（更新紀錄 036）。
+        窄視角的錨點可能沿視線方向錯 0.5 m、接續的錨點錯 0.3–1.4 m，都不用。"""
         msg = PoseStamped()
         msg.header.stamp, msg.header.frame_id = stamp, "map"
         msg.pose.position.x, msg.pose.position.y = float(xy[0]), float(xy[1])
@@ -756,6 +761,9 @@ class Relocalizer(Node):
         self.since_anchor = 0.0
         self.fresh = True
         self.anchor_narrow = narrow
+        if nav_kf and self.localizing:
+            t = stamp.sec + stamp.nanosec * 1e-9
+            self.nav_kf_from, self.nav_kf_until = t + 1.0, t + 1.0 + self.cfg["nav_kf_window_s"]
         if self.localizing:
             self.last_vio_xy = None   # 建圖圈中由 on_reset 設成最後一個關鍵幀的位置
         self.get_logger().info(f"發布新錨點 ({xy[0]:.2f}, {xy[1]:.2f}, {np.degrees(yaw):.1f}°)，回到一般模式")
@@ -839,7 +847,7 @@ class Relocalizer(Node):
             if needs_keyframe(t_map_cam, self.last_kf_pose, self.cfg["keyframe_dist_m"], self.cfg["keyframe_angle_deg"]):
                 self.add_keyframe(gray, depth, t_map_cam, now)
             return
-        if now < self.nav_kf_until:
+        if self.nav_kf_from <= now < self.nav_kf_until:
             self.maybe_add_nav_keyframe(gray, depth, t_map_cam, now)
         if now - self.last_try >= self.cfg["localize_period_s"]:
             self.last_try = now
@@ -1073,6 +1081,7 @@ class Relocalizer(Node):
         self.get_logger().info(f"重新定位：修正 {shift:.2f} m、{dyaw:.1f}°（內點 {len(idx)}，"
                                f"累計接受 {self.stats['accepted']}/{self.stats['attempts']}）")
         if shift < self.cfg["nav_kf_max_shift_m"] and dyaw < self.cfg["nav_kf_max_deg"]:
+            self.nav_kf_from = -math.inf
             self.nav_kf_until = stamp.sec + stamp.nanosec * 1e-9 + self.cfg["nav_kf_window_s"]
         return "接受"
 
