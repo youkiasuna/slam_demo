@@ -442,6 +442,7 @@ class Relocalizer(Node):
         p("view_max_shift_m", 0.15)     # 視角之間 VIO 的 base 位置最多差這麼多（車子沒有平移，見 drifted_views）
         p("chain_min_sessions", 3)      # 連續重啟時，跨幾段 VIO 的單張錨點一致就接受（見 sessions_agree）
         p("chain_max_spread_m", 0.15)
+        p("chain_view_min_inliers", 15)  # 這串恢復超過 120 s（已經逾時重啟過）後，單一視角的內點門檻
         p("view_min_inliers", 20)       # 單一視角 RANSAC 內點至少這麼多才收進多視角估計
         p("mv_min_inliers", 150)        # 多視角估計的對應點總數下限
         p("mv_min_spread_deg", 45.0)    # 參與的視角朝向至少差這麼多（同一個畫面重算不算獨立）
@@ -465,7 +466,7 @@ class Relocalizer(Node):
         self.cfg = {k: g(k) for k in ("keyframe_dist_m", "keyframe_angle_deg", "localize_period_s",
                                       "min_inliers", "max_correction_m", "max_correction_deg", "smoothing",
                                       "consistency_m", "consistency_deg", "budget_base_m", "narrow_budget_base_m", "narrow_window_m", "large_corr_m", "large_corr_min_inliers", "budget_per_m", "fresh_budget_per_m", "fresh_window_m",
-                                      "keyframe_warmup_s", "anchor_votes", "anchor_window_s", "view_max_shift_m", "chain_min_sessions", "chain_max_spread_m", "view_min_inliers", "mv_min_inliers",
+                                      "keyframe_warmup_s", "anchor_votes", "anchor_window_s", "view_max_shift_m", "chain_min_sessions", "chain_max_spread_m", "chain_view_min_inliers", "view_min_inliers", "mv_min_inliers",
                                       "mv_min_spread_deg", "mv_max_rms_px", "mv_max_sigma_m", "mv_max_sigma_deg", "mv_narrow_max_sigma_m", "anchor_free_radius_m", "corr_free_radius_m",
                                       "loop_early_frac", "loop_max_m", "nav_kf_window_s", "nav_kf_max_shift_m",
                                       "nav_kf_max_deg", "nav_kf_dist_m", "nav_kf_max")}
@@ -695,7 +696,11 @@ class Relocalizer(Node):
             return "匹配太少"
         ok, rvec, tvec, inliers = cv2.solvePnPRansac(obj, img, self.intr, None, reprojectionError=3.0,
                                                      iterationsCount=300, confidence=0.99, flags=cv2.SOLVEPNP_EPNP)
-        if not ok or inliers is None or len(inliers) < self.cfg["view_min_inliers"]:
+        # 逾時重啟過的恢復，放寬單一視角的內點門檻：b33_s3 建圖圈 9.2 m 處 13 段 VIO 只有 3 段湊到 ≥ 20 內點的視角（22–27），
+        # 其餘都是「PnP 內點太少」，靠 038 等了 27 分鐘。內點少的錯誤錨點由跨段一致（038）與多視角解的檢查擋下（更新紀錄 038）
+        min_inl = (self.cfg["chain_view_min_inliers"] if self.global_since is not None and now - self.global_since > 120.0
+                   else self.cfg["view_min_inliers"])
+        if not ok or inliers is None or len(inliers) < min_inl:
             return "PnP 內點太少"
         idx = inliers[:, 0]
         r, _ = cv2.Rodrigues(rvec)
