@@ -233,3 +233,57 @@ def test_lock_known_keeps_lap_cells_and_fills_unknown():
         grid = mapper.grid()
         assert grid[cell(2.51, 0.0)] == OCCUPIED
         assert (grid[cell(2.01, 0.0)] == OCCUPIED) == locked
+
+
+def _room_field():
+    from mapping.scan_match import LikelihoodField, ScanMatchParams
+    spec = GridSpec()
+    x, y = spec.cell_centers()
+    occ = ((np.abs(np.abs(x) - 3.0) < 0.05) & (np.abs(y) < 3.05)) | ((np.abs(np.abs(y) - 3.0) < 0.05) & (np.abs(x) < 3.05))
+    occ |= (np.abs(x - 1.0) < 0.25) & (np.abs(y + 0.5) < 0.4)
+    p = ScanMatchParams()
+    return LikelihoodField(occ, spec, p.sigma), np.stack([x[occ], y[occ]], 1), p
+
+
+def test_scan_match_recovers_pose_offset():
+    """估計位姿偏 (0.2, −0.15)、3° 時，障礙點對回建圖圈地圖的修正抵消偏差（誤差在半格內）。"""
+    import math
+    from mapping.scan_match import correction_matrix, match, transform
+    field, occ_xy, p = _room_field()
+    c = np.array([0.5, 0.8])
+    seen = occ_xy[(np.linalg.norm(occ_xy - c, axis=1) < 3.5) & (occ_xy[:, 0] > c[0] - 0.5)]
+    seen = seen + np.random.default_rng(0).normal(0.0, 0.01, seen.shape)   # 格子中心上的點在一格內怎麼移分數都一樣
+    err = (0.2, -0.15, math.radians(3.0))
+    est = transform(seen, c, *err)
+    r = match(field, est, c + err[:2], p)
+    assert r.inliers == r.points and r.min_drop > 0.1
+    m = correction_matrix(r, c + err[:2])
+    back = est @ m[:2, :2].T + m[:2, 3]
+    assert np.abs(back - seen).max() < 0.025
+
+
+def test_scan_match_single_wall_is_degenerate():
+    """只看到一面牆：沿牆方向怎麼移分數都一樣，尖度為 0，不能接受。"""
+    from mapping.scan_match import match, transform
+    from nav.live_mapper import scan_ok
+    field, occ_xy, p = _room_field()
+    c = np.array([0.5, 0.8])
+    wall = occ_xy[(occ_xy[:, 0] > 2.9) & (np.abs(occ_xy[:, 1]) < 1.0)]
+    r = match(field, transform(wall, c, 0.1, 0.1, 0.0), c, p)
+    assert r.min_drop < 0.02
+    assert not scan_ok(r, 30, 30, 0.1)
+
+
+def test_mark_free_disk_override_clears_locked_phantom():
+    """鎖住的格子平常不會被車體圓盤改掉；位姿確認過時（override_locked）車子站的地方一定可通行，畫錯的障礙物要清掉。"""
+    m = OccupancyMapper(GridSpec(), MapperParams())
+    x, y = m.spec.cell_centers()
+    near = (x - 0.0) ** 2 + (y - 0.0) ** 2 <= 0.2 ** 2
+    m.logodds[near] = 3.0                      # 畫錯、被鎖住的障礙物
+    m.lock_known()
+    m.mark_free_disk((0.0, 0.0), 0.2)
+    assert (m.grid()[near] == OCCUPIED).all()
+    m.mark_free_disk((0.0, 0.0), 0.2, override_locked=True)
+    assert (m.grid()[near] == FREE).all()
+    m.integrate(np.full((48, 64), np.nan, np.float32), (50.0, 50.0, 32.0, 24.0), np.eye(4))   # 之後的整合不會還原
+    assert (m.grid()[near] == FREE).all()

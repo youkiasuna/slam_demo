@@ -826,3 +826,80 @@ def test_corner_spin_indices_one_per_corner_in_order():
     assert len(idx) == 3 and idx == sorted(idx) and len(set(idx)) == 3
     for i, c in zip(idx, route[1:-1]):
         assert math.dist(path[i], c) < 0.3      # 圓弧中點離角落約 0.25 m（半徑 0.6 m）
+
+
+def test_scan_targets_compared_under_current_map_odom():
+    """兩次掃描比對之間有其他修正（map → odom 變了），換算成「修正後的 map → odom」後仍判定一致，
+    平均修正是相對目前的 map → odom。"""
+    import math
+    from nav.live_mapper import agreed_correction
+    here = np.array([1.0, 0.5])
+    true_mo = se3(rot_z(math.radians(2.0)), (0.10, -0.05, 0.0))
+    mo_a = se3(np.eye(3), (0.0, 0.0, 0.0))
+    mo_b = se3(rot_z(math.radians(1.0)), (0.05, -0.02, 0.0))   # 中間套用了一半的修正
+    shift, yaw = agreed_correction([true_mo, true_mo], mo_b, here, 0.06, 2.0)
+    p = np.array([*here, 0.0, 1.0])
+    expect = (true_mo @ np.linalg.inv(mo_b) @ p)[:2] - here
+    assert np.allclose(shift, expect) and math.isclose(yaw, math.radians(1.0), abs_tol=1e-9)
+    off = se3(np.eye(3), (0.2, 0.0, 0.0)) @ true_mo
+    assert agreed_correction([true_mo, off], mo_a, here, 0.06, 2.0) is None
+
+
+def test_scan_verdict_uses_inlier_ratio():
+    """錨點位置上的深度比對：比例高、修正小 →「符合」（尖度低也可以：看著一面牆）；怎麼移都對不上 →「不符」；點太少 →「無法判斷」。"""
+    from mapping.scan_match import MatchResult
+    from nav.relocalizer import scan_verdict
+    cfg = dict(scan_min_points=40, scan_confirm_ratio=0.7, scan_confirm_m=0.10, scan_confirm_deg=3.0, scan_reject_ratio=0.35)
+    flat = dict(score=0.9, score_zero=0.85, min_drop=0.01)
+    assert scan_verdict(MatchResult(0.05, -0.03, 0.01, inliers=118, points=127, **flat), cfg) == "符合"
+    assert scan_verdict(MatchResult(0.08, -0.43, 0.14, inliers=27, points=202, **flat), cfg) == "不符"
+    assert scan_verdict(MatchResult(0.30, 0.0, 0.0, inliers=100, points=127, **flat), cfg) == "無法判斷"
+    assert scan_verdict(MatchResult(0.0, 0.0, 0.0, inliers=10, points=12, **flat), cfg) == "無法判斷"
+    assert scan_verdict(None, cfg) == "無法判斷"
+
+
+def _explore_room():
+    """6 m 房間（牆已知）、內部已知為 free；右上角 1.5 m 見方是 unknown（建圖圈沒看到），裡面看不到的地方。"""
+    res, origin = 0.05, (-3.5, -3.5)
+    grid = np.full((140, 140), -1, np.int8)
+    grid[10:130, 10:130] = 0
+    grid[10:12, 10:130] = grid[128:130, 10:130] = grid[10:130, 10:12] = grid[10:130, 128:130] = 100
+    grid[90:128, 90:128] = -1
+    return grid, origin, res
+
+
+def test_visible_unknown_stops_at_walls():
+    from nav.explore import visible_unknown
+    grid, origin, res = _explore_room()
+    near = visible_unknown(grid, (80, 80), res, 2.5, 0.6)
+    far = visible_unknown(grid, (20, 20), res, 2.5, 0.6)
+    assert near > 100 and far == 0   # 牆外的 unknown 被牆擋住
+    open_grid = grid.copy(); open_grid[90:128, 90:128] = 0
+    assert visible_unknown(open_grid, (80, 80), res, 2.5, 0.6) == 0
+
+
+def test_choose_viewpoint_goes_near_unknown_with_spin_clearance():
+    import math
+    from nav.explore import choose_viewpoint
+    grid, origin, res = _explore_room()
+    x, y, gain = choose_viewpoint(grid, origin, res, (-2.0, -2.0), [])
+    assert gain > 100
+    # 到 unknown 區（x、y 在 1.0–2.9）的距離：至少 spin_clear_m（原地轉安全），也不會太遠
+    dx, dy = max(1.0 - x, 0.0, x - 2.9), max(1.0 - y, 0.0, y - 2.9)
+    assert 0.3 <= math.hypot(dx, dy) <= 1.5
+    again = choose_viewpoint(grid, origin, res, (x, y), [(x, y)])
+    assert again is None or math.hypot(again[0] - x, again[1] - y) >= 0.6
+
+
+def test_scan_anchor_candidate_puts_base_at_prior_with_predicted_heading():
+    import math
+    from nav.relocalizer import cam_heading, scan_anchor_candidate
+    # 相機在 base 前方 0.1 m，光軸朝 base 的 +x（光學座標 z → base x）
+    r_bc = np.array([[0, 0, 1], [-1, 0, 0], [0, -1, 0]], float)
+    t_base_cam = se3(r_bc, (0.1, 0.0, 0.2))
+    t_odom_base = se3(rot_z(0.4), (0.5, -0.3, 0.0))
+    t_odom_cam = t_odom_base @ t_base_cam
+    cand = scan_anchor_candidate((1.0, 2.0), t_odom_cam, t_base_cam, predicted=1.2)
+    t_map_base = cand @ t_odom_base
+    assert np.allclose(t_map_base[:2, 3], (1.0, 2.0))
+    assert math.isclose(cam_heading(cand @ t_odom_cam), 1.2, abs_tol=1e-9)

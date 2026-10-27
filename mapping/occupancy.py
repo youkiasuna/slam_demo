@@ -134,11 +134,15 @@ class OccupancyMapper:
         flat = self.logodds.reshape(-1)
         flat[linear] = np.clip(flat[linear] + delta, lo, hi)
 
-    def mark_free_disk(self, xy: tuple[float, float], radius: float) -> None:
-        """把車體所在的圓盤標為 free（車子站的地方一定可通行）。"""
+    def mark_free_disk(self, xy: tuple[float, float], radius: float, override_locked: bool = False) -> None:
+        """把車體所在的圓盤標為 free（車子站的地方一定可通行）。
+        override_locked：連鎖住的格子也改（呼叫端確認位姿可信時）。b40_s33 位姿漂了 0.3–0.7 m 時把障礙物畫在車子真正站的地方，
+        探索後被鎖住，之後定位修回 0.01 m，車子所在格仍是 occupied，規劃一直失敗（0/4，更新紀錄 046）。"""
         x, y = self.spec.cell_centers()
         mask = (x - xy[0]) ** 2 + (y - xy[1]) ** 2 <= radius ** 2
         self.logodds[mask] = np.minimum(self.logodds[mask], self.params.free_threshold - 0.1)
+        if override_locked and self.locked is not None:
+            self.locked_vals[mask[self.locked]] = self.logodds[mask & self.locked]
         self.restore_locked()
 
     def lock_known(self) -> int:

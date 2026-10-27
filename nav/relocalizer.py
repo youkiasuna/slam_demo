@@ -30,6 +30,7 @@ VIO 重啟後的全域模式（收到 /vio_guard/reset）：VIO 換了新座標�
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import sys
@@ -52,8 +53,10 @@ from std_srvs.srv import SetBool, Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mapping.occupancy import GridSpec  # noqa: E402
+from mapping.scan_match import LikelihoodField, ScanMatchParams, correction_matrix, match, scan_points  # noqa: E402
 from nav.hamming import RatioMatcher  # noqa: E402
-from nav.live_mapper import transform_to_matrix  # noqa: E402
+from nav.live_mapper import scan_ok, transform_to_matrix  # noqa: E402
 from nav.slam_tf_bridge import matrix_to_quat, partial_loop_correction, quat_to_matrix, rot_z, se3, yaw_of  # noqa: E402
 
 
@@ -400,6 +403,29 @@ def mv_uncertain(sig_m: float, sig_deg: float, narrow: bool, cfg: dict) -> bool:
     return sig_m > (cfg["mv_narrow_max_sigma_m"] if narrow else cfg["mv_max_sigma_m"]) or sig_deg > cfg["mv_max_sigma_deg"]
 
 
+def scan_verdict(r, cfg: dict) -> str:
+    """錨點位置上的深度和地圖比對的結論（更新紀錄 046）。用對得上的點的比例判斷，不看尖度：demo046_gap_s33 的 3 個對的錨點
+    比例 0.86–0.93、尖度 0.00–0.09（看著一面牆，沿牆方向不可觀）；4 個錯的錨點比例 0.07–0.21。
+    「符合」：點夠多、比例高、要修的量小；「不符」：點夠多、在搜尋範圍內怎麼移都對不上；其餘「無法判斷」。"""
+    if r is None or r.points < cfg["scan_min_points"]:
+        return "無法判斷"
+    if r.ratio < cfg["scan_reject_ratio"]:
+        return "不符"
+    if (r.ratio >= cfg["scan_confirm_ratio"] and r.shift <= cfg["scan_confirm_m"]
+            and abs(math.degrees(r.dyaw)) <= cfg["scan_confirm_deg"]):
+        return "符合"
+    return "無法判斷"
+
+
+def scan_anchor_candidate(prior_base_xy, t_odom_cam: np.ndarray, t_base_cam: np.ndarray, predicted: float) -> np.ndarray:
+    """掃描恢復的初始錨點（map → odom，4×4）：base 在失效前的 map 位置，相機朝向用朝向先驗（陀螺儀推算）。"""
+    yaw = predicted - cam_heading(t_odom_cam)
+    r = rot_z(yaw)
+    t_odom_base = t_odom_cam @ np.linalg.inv(t_base_cam)
+    t = np.array([prior_base_xy[0], prior_base_xy[1], 0.0]) - r @ np.array([t_odom_base[0, 3], t_odom_base[1, 3], 0.0])
+    return se3(r, t)
+
+
 def needs_keyframe(t_map_cam: np.ndarray, last: np.ndarray | None, dist_m: float, angle_deg: float) -> bool:
     if last is None:
         return True
@@ -451,6 +477,23 @@ class Relocalizer(Node):
         p("mv_max_sigma_m", 0.10)       # 多視角解的位置標準差上限
         p("mv_max_sigma_deg", 2.0)
         p("mv_narrow_max_sigma_m", 0.02)   # 方向差不足、靠朝向先驗放寬時的位置標準差上限（見 mv_uncertain）
+        # 掃描確認錨點（更新紀錄 046）：0 關、1 只記錄、2 套用。gap_s33 停在 0.70 m 的窄縫裡失效，不能掃描，視角方向差 0°，
+        # 455 s 時就解出和真值差 0.09 m 的錨點，標準差 0.026 m 超過窄視角上限 0.02 m 被擋，同一個答案到 718 s 才接受（中間重啟 2 次）
+        p("scan_anchor", 0)
+        p("scan_min_points", 40)        # 落在地圖看過的格子上的點數
+        p("scan_confirm_ratio", 0.7)    # 對得上的比例至少這麼多、修正量在 scan_confirm_m / deg 以內算「符合」
+        p("scan_confirm_m", 0.10)
+        p("scan_confirm_deg", 3.0)
+        p("scan_reject_ratio", 0.35)    # 搜尋範圍內最好的比例都不到這個值算「不符」
+        p("scan_max_sigma_m", 0.08)     # 深度符合時，多視角解的位置標準差上限放寬到這個值
+        # 掃描恢復（導航中 VIO 失效後）：失效前的位置 + 朝向先驗當初始值，深度和地圖比對求錨點。gap_s33 停在窄縫裡不能掃描，
+        # ORB 視角方向差 0°，恢復花了 455 s；深度只要看得到地圖上的東西就能定位
+        p("scan_recover_shift_m", 0.6)   # 搜尋範圍：失效前幾秒 VIO 已經在發散，車子也還在開
+        p("scan_recover_deg", 10.0)
+        p("scan_recover_min_drop", 0.1)  # 位置只靠深度決定，要夠尖（不是沿牆可滑動）
+        p("scan_recover_n", 3)           # 連續幾次一致才發布
+        p("scan_recover_agree_m", 0.06)
+        p("scan_recover_agree_deg", 2.0)
         p("anchor_free_radius_m", 0.12)   # 錨定後相機位置這個半徑內不能有地圖上的 occupied 格（車子不可能在障礙物裡）
         p("corr_free_radius_m", 0.15)     # 一般重新定位的修正同理（見 correction_into_obstacle）
         p("loop_early_frac", 0.3)      # 迴環修正只比對建圖圈前段（走過距離的前 30%）的關鍵幀
@@ -468,6 +511,9 @@ class Relocalizer(Node):
                                       "min_inliers", "max_correction_m", "max_correction_deg", "smoothing",
                                       "consistency_m", "consistency_deg", "budget_base_m", "narrow_budget_base_m", "narrow_window_m", "large_corr_m", "large_corr_min_inliers", "budget_per_m", "fresh_budget_per_m", "fresh_window_m",
                                       "keyframe_warmup_s", "anchor_votes", "anchor_window_s", "view_max_shift_m", "chain_min_sessions", "chain_max_spread_m", "chain_view_min_inliers", "chain_fallback_s", "view_min_inliers", "mv_min_inliers",
+                                      "scan_anchor", "scan_min_points", "scan_confirm_ratio", "scan_confirm_m", "scan_confirm_deg",
+                                      "scan_reject_ratio", "scan_max_sigma_m", "scan_recover_shift_m", "scan_recover_deg",
+                                      "scan_recover_min_drop", "scan_recover_n", "scan_recover_agree_m", "scan_recover_agree_deg",
                                       "mv_min_spread_deg", "mv_max_rms_px", "mv_max_sigma_m", "mv_max_sigma_deg", "mv_narrow_max_sigma_m", "anchor_free_radius_m", "corr_free_radius_m",
                                       "loop_early_frac", "loop_max_m", "nav_kf_window_s", "nav_kf_max_shift_m",
                                       "nav_kf_max_deg", "nav_kf_dist_m", "nav_kf_max")}
@@ -534,6 +580,11 @@ class Relocalizer(Node):
         self.create_service(Trigger, "~/restart_mapping", self.on_restart_mapping)
         self.map = None
         self.create_subscription(OccupancyGrid, "/map", self.on_map, latched)
+        self.scan_params = ScanMatchParams()
+        self.lap_field = None      # 建圖圈地圖的 likelihood field（進入定位模式時建立）
+        self.global_depth = None   # 全域重新定位用的這張深度
+        self.scan_prior_xy = None  # 掃描恢復的初始位置：導航中失效前 base 在 map 的位置
+        self.scan_anchors: list[np.ndarray] = []
 
     def on_map(self, msg: OccupancyGrid) -> None:
         self.map = (np.array(msg.data, np.int8).reshape(msg.info.height, msg.info.width),
@@ -565,6 +616,12 @@ class Relocalizer(Node):
     def on_localize(self, request, response):
         self.loop_mode = False
         self.localizing = bool(request.data)
+        if self.localizing and self.cfg["scan_anchor"] and self.map is not None:
+            # 這時 /map 是建圖圈（迴環重建後）的結果；之後導航中補畫的格子不用（見 mapping/scan_match.py）
+            grid, origin, res = self.map
+            self.lap_field = LikelihoodField(grid == 100, GridSpec(res, origin, (grid.shape[1], grid.shape[0])),
+                                             self.scan_params.sigma, grid != -1)
+            self.get_logger().info(f"掃描確認錨點：建圖圈 occupied {int((grid == 100).sum())} 格")
         response.success = True
         response.message = f"{'定位' if self.localizing else '建圖'}模式，關鍵幀 {len(self.keyframes)} 個"
         self.get_logger().info(response.message)
@@ -628,6 +685,10 @@ class Relocalizer(Node):
             self.last_vio_xy = self.keyframes[-1].t_map_cam[:2, 3].copy() if self.keyframes else None
             self.get_logger().warn(f"建圖圈中 VIO 失效：丟掉 {n - len(self.keyframes)} 個關鍵幀，"
                                    f"建圖圈距離退回 {self.traveled:.1f} m")
+        self.scan_anchors = []
+        if self.localizing and not chained and self.pose_hist and self.t_base_cam is not None:
+            # 連續重啟時保留第一次失效的：恢復期間車子停著或原地轉，pose_hist 也不再更新
+            self.scan_prior_xy = (self.pose_hist[-1][1] @ np.linalg.inv(self.t_base_cam))[:2, 3].copy()
         if self.localizing:   # 導航中：失效前幾秒補存的導航關鍵幀位姿是錯的
             cutoff = self.get_clock().now().nanoseconds * 1e-9 - self.rollback_s
             n = len(self.keyframes)
@@ -690,6 +751,10 @@ class Relocalizer(Node):
         if t_odom_cam is None:
             return "等待 VIO 位姿"   # 新的 VIO 還沒初始化
         predicted = self.heading.predict(cam_heading(t_odom_cam))
+        if self.localizing and self.cfg["scan_anchor"] and predicted is not None:
+            res = self.scan_recover(t_odom_cam, predicted, stamp)
+            if res is not None:
+                return res
         kps, desc = self.orb.detectAndCompute(gray, None)
         if desc is None:
             return "沒有特徵點"
@@ -778,6 +843,17 @@ class Relocalizer(Node):
         verdict = (f"多視角錨點 ({est[0, 3]:.2f}, {est[1, 3]:.2f}, {np.degrees(yaw_of(est[:3, :3])):.1f}°)："
                    f"內點 {n_inl}/{total}、RMS {rms:.2f} px、標準差 {sig_m:.3f} m / {sig_deg:.2f}°")
         uncertain = mv_uncertain(sig_m, sig_deg, narrow, self.cfg)
+        scan = self.scan_check(t_map_cam_now)
+        if scan is not None:
+            verdict += f"；{scan[1]}"
+            if self.cfg["scan_anchor"] == 2:
+                if scan[0] == "不符":
+                    self.get_logger().info(f"{verdict}，深度和地圖不符，不接受")
+                    return "深度不符"
+                if scan[0] == "符合" and uncertain and not mv_uncertain(sig_m, sig_deg, False, self.cfg) \
+                        and sig_m <= self.cfg["scan_max_sigma_m"]:
+                    uncertain = False
+                    verdict += "（深度符合，放寬標準差上限）"
         # 朝向先驗（見 on_reset）：b18c_s33 兩組視角都解出同一個錨點、位置對但朝向錯 94°，兩組確認擋不住
         if has_prior:
             off = angle_diff_deg(cam_heading(full @ t_odom_cam), predicted)
@@ -792,6 +868,65 @@ class Relocalizer(Node):
         self.get_logger().info(verdict + "，接受")
         self.publish_anchor(est[:2, 3], yaw_of(est[:3, :3]), stamp, narrow=narrow, nav_kf=not narrow)
         return "發布錨點"
+
+    def scan_check(self, t_map_cam: np.ndarray):
+        """用這張深度在候選位姿上和建圖圈地圖比對；回傳 (結論, 記錄用文字) 或 None（沒開或沒有資料）。"""
+        if not self.cfg["scan_anchor"] or self.lap_field is None or self.global_depth is None:
+            return None
+        depth, intr = self.global_depth, (self.intr[0, 0], self.intr[1, 1], self.intr[0, 2], self.intr[1, 2])
+        pts = scan_points(depth, intr, t_map_cam, self.scan_params)
+        pts = self.lap_field.observed(pts)
+        r = match(self.lap_field, pts, t_map_cam[:2, 3], self.scan_params) if len(pts) >= 15 else None
+        v = scan_verdict(r, self.cfg)
+        if r is None:
+            return v, f"深度 {len(pts)} 點，{v}"
+        return v, (f"深度修正 ({r.dx:+.2f}, {r.dy:+.2f}, {math.degrees(r.dyaw):+.1f}°)、內點 {r.inliers}/{r.points}"
+                   f"（{r.ratio:.2f}）、尖度 {r.min_drop:.2f}，{v}")
+
+    def scan_recover(self, t_odom_cam: np.ndarray, predicted: float, stamp) -> str | None:
+        """掃描恢復：初始錨點附近用深度和地圖比對；連續 scan_recover_n 次一致就發布錨點（scan_anchor 2）或只記錄（1）。
+        回傳 "掃描錨點" 表示已發布，None 表示這張繼續做 ORB 全域重新定位。"""
+        if self.lap_field is None or self.scan_prior_xy is None or self.t_base_cam is None or self.global_depth is None:
+            return None
+        cand = scan_anchor_candidate(self.scan_prior_xy, t_odom_cam, self.t_base_cam, predicted)
+        t_map_cam = cand @ t_odom_cam
+        intr = (self.intr[0, 0], self.intr[1, 1], self.intr[0, 2], self.intr[1, 2])
+        pts = self.lap_field.observed(scan_points(self.global_depth, intr, t_map_cam, self.scan_params))
+        if len(pts) < self.cfg["scan_min_points"]:
+            return None
+        params = dataclasses.replace(self.scan_params, max_shift=self.cfg["scan_recover_shift_m"],
+                                     max_deg=self.cfg["scan_recover_deg"])
+        center = (cand @ t_odom_cam @ np.linalg.inv(self.t_base_cam))[:2, 3]
+        r = match(self.lap_field, pts, center, params)
+        if r is None:
+            return None
+        ok = r.ratio >= self.cfg["scan_confirm_ratio"] and r.min_drop >= self.cfg["scan_recover_min_drop"]
+        anchor = correction_matrix(r, center) @ cand
+        ax, ay, ayaw = anchor[0, 3], anchor[1, 3], yaw_of(anchor[:3, :3])
+        self.get_logger().info(f"掃描恢復：錨點 ({ax:.2f}, {ay:.2f}, {math.degrees(ayaw):.1f}°)、深度修正 ({r.dx:+.2f}, {r.dy:+.2f}, "
+                               f"{math.degrees(r.dyaw):+.1f}°)、內點 {r.inliers}/{r.points}（{r.ratio:.2f}）、尖度 {r.min_drop:.2f}"
+                               f"，{'通過' if ok else '不通過'}")
+        if not ok:
+            return None
+        self.scan_anchors = (self.scan_anchors + [anchor])[-self.cfg["scan_recover_n"]:]
+        if len(self.scan_anchors) < self.cfg["scan_recover_n"]:
+            return None
+        xs = np.array([[a[0, 3], a[1, 3]] for a in self.scan_anchors])
+        yaws = np.array([yaw_of(a[:3, :3]) for a in self.scan_anchors])
+        dyaws = np.degrees(np.angle(np.exp(1j * (yaws - yaws[-1]))))
+        if (np.linalg.norm(xs - xs.mean(axis=0), axis=1).max() > self.cfg["scan_recover_agree_m"] / 2
+                or np.abs(dyaws).max() > self.cfg["scan_recover_agree_deg"]):
+            return None
+        yaw = float(yaws[-1] + np.radians(dyaws.mean()))
+        if self.cfg["scan_anchor"] != 2:
+            self.get_logger().info(f"掃描恢復錨點（只記錄）：({xs[:, 0].mean():.2f}, {xs[:, 1].mean():.2f}, {math.degrees(yaw):.1f}°)")
+            self.scan_anchors = []
+            return None
+        self.get_logger().info(f"掃描恢復錨點：連續 {len(xs)} 次一致，發布")
+        # narrow：位置只靠深度，之後的一般修正用較大的上限，錯了修得回來
+        self.publish_anchor(xs.mean(axis=0), yaw, stamp, narrow=True)
+        self.scan_anchors = []
+        return "掃描錨點"
 
     def publish_anchor(self, xy, yaw: float, stamp, narrow: bool = False, nav_kf: bool = False) -> None:
         """nav_kf：導航中、方向差足夠的多視角錨點，錨定後馬上補存導航關鍵幀。原本要等「小而一致的修正被接受」，
@@ -865,6 +1000,7 @@ class Relocalizer(Node):
             # VIO 重啟後：當下的 map 位姿不可信，只做全域重新定位
             if now - self.last_try >= self.cfg["localize_period_s"]:
                 self.last_try = now
+                self.global_depth = np.frombuffer(msg.data, np.float32).reshape(msg.height, msg.step // 4)[:, : msg.width]
                 try:
                     result = self.global_localize(gray, msg.header.stamp)
                 except Exception as e:   # 同上：出錯只記錄，下一張影像再試

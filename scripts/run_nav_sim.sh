@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 階段 4 閉環測試：Gazebo → OpenVINS（即時）→ TF 橋接 → 即時建圖 → 建圖圈 → Nav2 導航到多個目標 → 評估。
 # 在 pixi 環境內執行：pixi run nav-sim
-# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）TEST_MAP_FAULT_S（同上，建圖圈開始後幾秒）ALLOW_UNKNOWN（1 規劃可穿過未知區）WARMUP（1：建圖圈前先暖機）INFLATION（膨脹半徑 m）COST_SCALING（膨脹成本衰減）RELOC_GPU（1：重新定位的特徵比對用 GPU）CLOCK_HZ（/clock 降頻，0 不降）FREEZE_MAP（預設 2：只鎖建圖圈已知的格子；1：建圖圈後全部凍結；0：不凍結）CORNER_SPIN（1：建圖圈在中間三個角原地轉一圈）CONTROLLER（rpp 或 mppi）STATIC_LAYER（0：全域 costmap 不用靜態地圖）RUN_NAME FORCE_GPU
+# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）TEST_MAP_FAULT_S（同上，建圖圈開始後幾秒）ALLOW_UNKNOWN（1 規劃可穿過未知區）WARMUP（1：建圖圈前先暖機）INFLATION（膨脹半徑 m）COST_SCALING（膨脹成本衰減）RELOC_GPU（1：重新定位的特徵比對用 GPU）CLOCK_HZ（/clock 降頻，0 不降）FREEZE_MAP（預設 2：只鎖建圖圈已知的格子；1：建圖圈後全部凍結；0：不凍結）CORNER_SPIN（1：建圖圈在中間三個角原地轉一圈）SCAN_MATCH（1：深度和建圖圈地圖比對、只記錄；2：發布修正、用深度確認錨點）EXPLORE（1：建圖圈後探索房間內部、原地轉補死角）CONTROLLER（rpp 或 mppi）STATIC_LAYER（0：全域 costmap 不用靜態地圖）RUN_NAME FORCE_GPU
 #
 # 真值的用途只有兩個：建圖圈用它開車（代替實際上人工遙控繞場）、事後評估。
 # SLAM、建圖、Nav2 都只看相機與 IMU。
@@ -36,6 +36,16 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 start() { local log="$1"; shift; setsid "$@" >"$RUN/$log" 2>&1 & PIDS+=("$!"); }
+# ros2 service call 偶爾一直等不到服務回應（b39_s77：迴環修正後呼叫 /relocalizer/localize，relocalizer 沒收到請求，
+# 卡 37 分鐘到整次逾時）：每次最多等 30 s，重試 3 次
+srv_call() {
+  local i
+  for i in 1 2 3; do
+    timeout 30 ros2 service call "$@" && return 0
+    echo "服務呼叫 $1 沒有回應（第 $i 次）" >&2
+  done
+  return 1
+}
 
 set +u
 source "$ROOT/third_party/ws/install/setup.bash"
@@ -93,7 +103,8 @@ fi
 # 預設 2（更新紀錄 044）：b35–b37 三批 93/96、0.2 m 內 66/96、接觸 1 筆；0 會讓偏掉的定位擦掉建圖圈畫對的障礙物（041）
 FREEZE_MAP="${FREEZE_MAP:-2}"
 FREEZE_MODE=all; [[ "$FREEZE_MAP" == 2 ]] && FREEZE_MODE=known
-start mapper.log python nav/live_mapper.py --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC" -p freeze_mode:=$FREEZE_MODE
+start mapper.log python nav/live_mapper.py --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC" -p freeze_mode:=$FREEZE_MODE \
+  -p scan_match:="${SCAN_MATCH:-0}"
 RELOC="${RELOC:-1}"   # 1：建圖圈存關鍵幀、導航時對建圖圈重新定位
 # 1：relocalizer 在 pixi 的 depth 環境跑（有 PyTorch），ORB 暴力比對用 GPU。CPU 版在 VIO 恢復期間每次全域比對
 # 685 ms、佔 4–6 核，GPU 版 22 ms（更新紀錄 025）
@@ -104,9 +115,10 @@ if [[ "$RELOC" == 1 && "$RELOC_GPU" == 1 ]]; then
   PIXI="$(command -v pixi || echo "$HOME/.pixi/bin/pixi")"
   start reloc.log env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE \
     "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python nav/relocalizer.py \
-    --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC"
+    --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC" -p scan_anchor:="${SCAN_MATCH:-0}"
 elif [[ "$RELOC" == 1 ]]; then
-  start reloc.log python nav/relocalizer.py --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC" -p gpu_match:=false
+  start reloc.log python nav/relocalizer.py --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC" -p gpu_match:=false \
+    -p scan_anchor:="${SCAN_MATCH:-0}"
 fi
 start pose_logger.log python tools/pose_logger.py --topic /slam/odom --type odometry \
   --out "$RUN/slam_base.tum" --stats "$RUN/pose_logger.json"
@@ -159,11 +171,11 @@ if [[ "${WARMUP:-0}" == 1 && "$RELOC" == 1 ]]; then
   python sim/collect_driver.py --manifest "$RUN/world.json" --laps 1 --style smooth --speed 0.05 0.32 3.0 --warmup \
     --summary "$RUN/warmup_drive.json" --cmd-topic "$DRIVE_CMD" --face-start &
   wait $!
-  ros2 service call /relocalizer/close_loop std_srvs/srv/Trigger | tail -1
+  srv_call /relocalizer/close_loop std_srvs/srv/Trigger | tail -1
   wait_loop_closed "$RUN/warmup_loop_closure.json"
   WARMUP_MSG=$(python -c "import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps(d) if 'center' in d else '')" "$RUN/warmup_loop_closure.json")
-  ros2 service call /relocalizer/restart_mapping std_srvs/srv/Trigger | tail -1
-  ros2 service call /live_mapper/clear std_srvs/srv/Trigger | tail -1
+  srv_call /relocalizer/restart_mapping std_srvs/srv/Trigger | tail -1
+  srv_call /live_mapper/clear std_srvs/srv/Trigger | tail -1
 fi
 
 # --- 建圖圈 -----------------------------------------------------------------
@@ -201,16 +213,16 @@ EOF
 
 LOOP="${LOOP:-0}"   # 1：建圖圈結束時迴環修正（需要 RELOC=1；建圖圈回到出發點附近）。驗證前預設關閉
 if [[ "$RELOC" == 1 && "$LOOP" == 1 ]]; then
-  ros2 service call /relocalizer/close_loop std_srvs/srv/Trigger | tail -1
+  srv_call /relocalizer/close_loop std_srvs/srv/Trigger | tail -1
   wait_loop_closed "$RUN/loop_closure.json" "$WARMUP_MSG"
 fi
 if [[ "$RELOC" == 1 ]]; then
-  ros2 service call /relocalizer/localize std_srvs/srv/SetBool "{data: true}" | tail -1
+  srv_call /relocalizer/localize std_srvs/srv/SetBool "{data: true}" | tail -1
 fi
 if [[ "$FREEZE_MAP" != 0 ]]; then
   # 導航中不再改寫地圖：定位有誤差時會在錯的位置畫出假障礙物（更新紀錄 029）；即時障礙物由 costmap 的障礙層負責。
   # FREEZE_MAP=2 只鎖建圖圈已知的格子，內部 unknown 的格子照常補（更新紀錄 041）
-  ros2 service call /live_mapper/freeze std_srvs/srv/SetBool "{data: true}" | tail -1
+  srv_call /live_mapper/freeze std_srvs/srv/SetBool "{data: true}" | tail -1
 fi
 
 # --- Nav2 導航 --------------------------------------------------------------
@@ -264,6 +276,12 @@ if ! nav2_ready; then
 fi
 set +e
 ros2 topic pub --once /vio_guard/nav_started std_msgs/msg/Empty "{}" > /dev/null 2>&1 || true
+if [[ "${EXPLORE:-0}" == 1 ]]; then
+  # 建圖圈後先探索房間內部（原地轉一圈補死角），再把補起來的格子鎖住、當成掃描比對的參考（更新紀錄 046）
+  timeout 900 python nav/explore.py --out "$RUN/explore.json" 2>&1 | tail -1
+  [[ "$FREEZE_MAP" != 0 ]] && srv_call /live_mapper/freeze std_srvs/srv/SetBool "{data: true}" | tail -1
+  [[ "$RELOC" == 1 ]] && srv_call /relocalizer/localize std_srvs/srv/SetBool "{data: true}" | tail -1
+fi
 python nav/run_goals.py --goals "$GOALS" --out "$RUN/goals_log.json" --timeout 150 &
 wait $!
 nav_rc=$?

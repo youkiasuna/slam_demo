@@ -23,6 +23,11 @@ VIO 失效回滾：VIO 發散到 vio_guard 判定失效之間有幾秒，這段�
 把地圖還原到 rollback_s 秒之前：每 snapshot_period_s 秒存一份地圖快照，回滾時取截止時間前最後一份，
 再重播快照之後、截止時間之前的紀錄（更新紀錄 017）。
 
+掃描比對（scan_match:=1 只記錄、2 套用，更新紀錄 046）：凍結後，每 scan_match_period_s 秒把一張深度的障礙點和建圖圈鎖住的
+occupied 格比對（mapping/scan_match.py）。連續 scan_match_agree_n 次通過檢查、而且算出來的修正一致，才發布 /reloc/correction
+（slam_tf_bridge 和 ORB 的修正一樣只套用 smoothing 比例）。各次比對用的 map → odom 可能不同（中間有其他修正），
+所以每次先換算成「修正後的 map → odom」再比較。
+
 深度來源由參數決定：模擬時可用 Gazebo 真值深度（上限基準），部署時改成單目深度模型的輸出。
 相機位姿從 TF 查，所以位姿來源就是 slam_tf_bridge 發布的 SLAM 位姿。
 """
@@ -31,12 +36,14 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import sys
 import time
 from pathlib import Path
 
 import numpy as np
 import rclpy
+from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import OccupancyGrid
 from std_msgs.msg import Bool, Empty, String
 from rclpy.duration import Duration
@@ -51,7 +58,8 @@ from tf2_ros import Buffer, TransformException, TransformListener
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mapping.occupancy import GridSpec, MapperParams, OccupancyMapper  # noqa: E402
-from nav.slam_tf_bridge import partial_loop_correction, quat_to_matrix, se3  # noqa: E402
+from mapping.scan_match import LikelihoodField, ScanMatchParams, correction_matrix, match, scan_points  # noqa: E402
+from nav.slam_tf_bridge import matrix_to_quat, partial_loop_correction, quat_to_matrix, se3, yaw_of  # noqa: E402
 
 RECORD_STRIDE = 4   # 迴環重建用的深度降取樣倍數
 
@@ -126,6 +134,29 @@ class MapHistory:
         return records[:start] + replay
 
 
+def scan_ok(r, min_points: int, min_inliers: int, min_drop: float) -> bool:
+    """單次掃描比對是否可信：點夠多、對得上的點夠多、最佳解夠尖（不是沿牆可滑動的退化情況）、比不修正好。"""
+    return (r is not None and r.points >= min_points and r.inliers >= min_inliers and r.min_drop >= min_drop
+            and r.score > r.score_zero)
+
+
+def agreed_correction(targets: list[np.ndarray], t_map_odom_now: np.ndarray, here, max_m: float, max_deg: float):
+    """targets：各次比對求得的「修正後 map → odom」。換算成相對目前 map → odom、以 here 為中心的 (位移, 航向)，
+    全部互相差不到 max_m / max_deg 時回傳平均值，否則 None。"""
+    inv = np.linalg.inv(t_map_odom_now)
+    p = np.array([here[0], here[1], 0.0, 1.0])
+    shifts, yaws = [], []
+    for t in targets:
+        c = t @ inv
+        shifts.append((c @ p)[:2] - p[:2])
+        yaws.append(yaw_of(c[:3, :3]))
+    shifts, yaws = np.array(shifts), np.array(yaws)
+    if (np.linalg.norm(shifts - shifts.mean(axis=0), axis=1).max() > max_m / 2
+            or np.degrees(yaws.max() - yaws.min()) > max_deg):
+        return None
+    return shifts.mean(axis=0), float(yaws.mean())
+
+
 def transform_to_matrix(tf) -> np.ndarray:
     t, q = tf.transform.translation, tf.transform.rotation
     return se3(quat_to_matrix(q), (t.x, t.y, t.z))
@@ -179,7 +210,8 @@ class LiveMapper(Node):
         self.create_timer(g("integrate_period"), self.integrate_latest, callback_group=map_group)
         self.create_timer(g("publish_period"), self.publish_map, callback_group=map_group)
         self.skipped = 0
-        self.stats = {"depth_in": 0, "integrated": 0, "tf_skipped": 0, "replaced": 0, "integrate_s": 0.0, "tf_wait_s": 0.0}
+        self.stats = {"depth_in": 0, "integrated": 0, "tf_skipped": 0, "replaced": 0, "unverified": 0,
+                      "integrate_s": 0.0, "tf_wait_s": 0.0}
         self.create_timer(20.0, self.report, callback_group=map_group)
         # 迴環修正與失效回滾用的紀錄：(降取樣深度, T_map_cam, base 的 xy, 走過的距離, 時間戳)
         self.record: list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float]] = []
@@ -191,6 +223,32 @@ class LiveMapper(Node):
         self.create_subscription(Empty, "/vio_guard/reset", self.on_vio_reset, 10, callback_group=map_group)
         self.create_service(Trigger, "~/clear", self.on_clear, callback_group=map_group)
         self.create_service(SetBool, "~/freeze", self.on_freeze, callback_group=map_group)
+        # 掃描比對（更新紀錄 046）
+        self.scan_mode = self.declare_parameter("scan_match", 0).value   # 0 關、1 只記錄、2 發布修正
+        self.scan_period = self.declare_parameter("scan_match_period_s", 0.5).value
+        self.scan_min_points = self.declare_parameter("scan_match_min_points", 30).value
+        self.scan_min_inliers = self.declare_parameter("scan_match_min_inliers", 25).value
+        self.scan_min_drop = self.declare_parameter("scan_match_min_drop", 0.1).value
+        self.scan_agree_n = self.declare_parameter("scan_match_agree_n", 3).value
+        self.scan_agree_s = self.declare_parameter("scan_match_agree_window_s", 3.0).value
+        self.scan_agree_m = self.declare_parameter("scan_match_agree_m", 0.06).value
+        self.scan_agree_deg = self.declare_parameter("scan_match_agree_deg", 2.0).value
+        self.scan_min_apply_m = self.declare_parameter("scan_match_min_apply_m", 0.04).value
+        self.scan_min_apply_deg = self.declare_parameter("scan_match_min_apply_deg", 1.0).value
+        self.scan_params = ScanMatchParams()
+        self.field = None          # 建圖圈 occupied 格的 likelihood field，凍結時建立
+        self.last_scan = -1e9
+        self.scan_targets: list[tuple[float, np.ndarray]] = []
+        self.scan_stats = {"tried": 0, "ok": 0, "published": 0, "ms": 0.0}
+        self.corr_pub = self.create_publisher(PoseStamped, "/reloc/correction", 10)
+        # 位姿確認（scan_match 2：凍結後只在確認過的位姿下寫地圖，見 integrate_latest）
+        self.verify_window_s = self.declare_parameter("verify_window_s", 5.0).value
+        self.verify_scan_m = self.declare_parameter("verify_scan_m", 0.05).value
+        self.verify_scan_deg = self.declare_parameter("verify_scan_deg", 1.5).value
+        self.verify_corr_m = self.declare_parameter("verify_corr_m", 0.10).value
+        self.verified_t = -math.inf
+        self.last_base_xy = None
+        self.create_subscription(PoseStamped, "/reloc/correction", self.on_correction, 10, callback_group=map_group)
 
     def on_info(self, msg: CameraInfo) -> None:
         if self.intrinsics is None:
@@ -223,7 +281,7 @@ class LiveMapper(Node):
 
     def integrate_latest(self) -> None:
         item = self.latest_depth
-        if self.frozen:
+        if self.frozen and self.field is None:
             self.latest_depth = None
             return
         if item is None or not self.anchored:
@@ -245,21 +303,107 @@ class LiveMapper(Node):
         t1 = time.monotonic()
         self.stats["tf_wait_s"] += t1 - t0
         t_map_cam = transform_to_matrix(t_cam)
+        base = transform_to_matrix(t_base)
+        stamp_s = stamp.nanoseconds * 1e-9
+        if self.field is not None and self.scan_mode and stamp_s - self.last_scan >= self.scan_period:
+            self.last_scan = stamp_s
+            self.scan_match(depth, t_map_cam, base, stamp)
+        self.last_base_xy = base[:2, 3].copy()
+        if self.frozen:
+            return
+        # 凍結（鎖住建圖圈的格子）之後，只在位姿最近被確認過時才寫地圖（scan_match 2）：b40_s33 探索時 VIO 漂了 0.3–0.7 m、
+        # 100 多秒沒有接受任何修正，用漂掉的位姿把障礙物畫在車子真正站的地方，之後被鎖住、車子再也規劃不出去（更新紀錄 046）
+        verified = stamp_s - self.verified_t <= self.verify_window_s
+        if self.scan_mode == 2 and self.mapper.locked is not None and not verified:
+            self.stats["unverified"] += 1
+            return
+        t1 = time.monotonic()
         self.mapper.integrate(depth, self.intrinsics, t_map_cam)
         self.stats["integrated"] += 1
         self.stats["integrate_s"] += time.monotonic() - t1
-        base = transform_to_matrix(t_base)
-        self.mapper.mark_free_disk((base[0, 3], base[1, 3]), self.robot_radius)
-        stamp_s = stamp.nanoseconds * 1e-9
+        # 位姿確認過時，車子站的地方一定可通行：連鎖住的格子也清掉（先前畫錯的障礙物）
+        self.mapper.mark_free_disk((base[0, 3], base[1, 3]), self.robot_radius,
+                                   override_locked=self.scan_mode == 2 and verified)
         if self.recording and len(self.record) < self.record_max:
             xy = base[:2, 3].copy()
             dist = self.record[-1][3] + float(np.linalg.norm(xy - self.record[-1][2])) if self.record else 0.0
             self.record.append((record_depth(depth), t_map_cam, xy, dist, stamp_s))
         self.history.maybe_snapshot(self.mapper, stamp_s, len(self.record))
 
+    def scan_match(self, depth: np.ndarray, t_map_cam: np.ndarray, base: np.ndarray, stamp: Time) -> None:
+        """和建圖圈地圖比對一次；連續 scan_agree_n 次一致時發布修正（scan_mode 2）或只記錄（1）。"""
+        t0 = time.monotonic()
+        stamp_s = stamp.nanoseconds * 1e-9
+        pts = scan_points(depth, self.intrinsics, t_map_cam, self.scan_params)
+        here = base[:2, 3]
+        # 點數門檻在 scan_ok 判斷；15 點以上都比對並記錄，離線分析才看得到各種門檻的效果（相機低、地板佔大半，
+        # 2D 去重複後一張常只有 30–70 點：b39_s11 用 60 點門檻時大部分深度根本沒比對）
+        pts = self.field.observed(pts)
+        r = match(self.field, pts, here, self.scan_params) if len(pts) >= 15 else None
+        st = self.scan_stats
+        st["tried"] += 1
+        st["ms"] += 1e3 * (time.monotonic() - t0)
+        ok = scan_ok(r, self.scan_min_points, self.scan_min_inliers, self.scan_min_drop)
+        yaw = yaw_of(base[:3, :3])
+        if r is not None:
+            # 分析用：每次比對都記錄（離線和真值比較，scan_match 1 時用來決定門檻）
+            self.get_logger().info(
+                f"掃描比對 t={stamp_s:.2f} 位置 ({here[0]:+.3f}, {here[1]:+.3f}, {yaw:+.4f}) "
+                f"修正 ({r.dx:+.3f}, {r.dy:+.3f}, {math.degrees(r.dyaw):+.2f}°) 分數 {r.score:.3f}/{r.score_zero:.3f} "
+                f"內點 {r.inliers}/{r.points} 尖度 {r.min_drop:.3f} {'通過' if ok else '不通過'}")
+        if not ok:
+            return
+        st["ok"] += 1
+        if r.shift <= self.verify_scan_m and abs(math.degrees(r.dyaw)) <= self.verify_scan_deg:
+            self.verified_t = stamp_s   # 深度和地圖對得上、幾乎不用修：位姿可信
+        try:
+            t_mo = transform_to_matrix(self.tf_buffer.lookup_transform(self.map_frame, "odom", stamp))
+            t_mo_now = transform_to_matrix(self.tf_buffer.lookup_transform(self.map_frame, "odom", Time()))
+        except TransformException:
+            return
+        self.scan_targets = [(s, t) for s, t in self.scan_targets if stamp_s - s <= self.scan_agree_s]
+        self.scan_targets.append((stamp_s, correction_matrix(r, here) @ t_mo))
+        if len(self.scan_targets) < self.scan_agree_n:
+            return
+        here_now = (t_mo_now @ np.linalg.inv(t_mo) @ np.array([here[0], here[1], 0.0, 1.0]))[:2]
+        agreed = agreed_correction([t for _, t in self.scan_targets[-self.scan_agree_n:]], t_mo_now, here_now,
+                                   self.scan_agree_m, self.scan_agree_deg)
+        if agreed is None:
+            return
+        shift_xy, dyaw = agreed
+        self.scan_targets = []
+        if np.linalg.norm(shift_xy) < self.scan_min_apply_m and abs(math.degrees(dyaw)) < self.scan_min_apply_deg:
+            return
+        c = math.cos(dyaw), math.sin(dyaw)
+        rot = np.array([[c[0], -c[1]], [c[1], c[0]]])
+        tx, ty = here_now + shift_xy - rot @ here_now
+        self.get_logger().info(f"掃描比對修正{'' if self.scan_mode == 2 else '（只記錄）'}：位移 ({shift_xy[0]:+.3f}, "
+                               f"{shift_xy[1]:+.3f})、{math.degrees(dyaw):+.2f}°，位置 ({here_now[0]:+.2f}, {here_now[1]:+.2f})")
+        if self.scan_mode != 2:
+            return
+        msg = PoseStamped()
+        msg.header.stamp, msg.header.frame_id = stamp.to_msg(), self.map_frame
+        msg.pose.position.x, msg.pose.position.y = float(tx), float(ty)
+        q = matrix_to_quat(np.array([[c[0], -c[1], 0.0], [c[1], c[0], 0.0], [0.0, 0.0, 1.0]]))
+        msg.pose.orientation.x, msg.pose.orientation.y, msg.pose.orientation.z, msg.pose.orientation.w = q
+        self.corr_pub.publish(msg)
+        st["published"] += 1
+
+    def on_correction(self, msg: PoseStamped) -> None:
+        """/reloc/correction（ORB 或掃描比對）：在車子位置的修正量很小，表示修正前的位姿就是對的。"""
+        if self.last_base_xy is None:
+            return
+        q, p = msg.pose.orientation, msg.pose.position
+        c = se3(quat_to_matrix(q), (p.x, p.y, 0.0))
+        here = np.array([self.last_base_xy[0], self.last_base_xy[1], 0.0, 1.0])
+        if float(np.linalg.norm((c @ here)[:2] - here[:2])) <= self.verify_corr_m:
+            self.verified_t = Time.from_msg(msg.header.stamp).nanoseconds * 1e-9
+
     def on_vio_reset(self, _msg: Empty) -> None:
         """VIO 失效：地圖回滾到 rollback_s 秒之前（失效前幾秒的位姿已經在發散）。"""
         self.latest_depth = None
+        self.scan_targets = []   # 重啟前的 map → odom 和之後的無關
+        self.verified_t = -math.inf
         if self.intrinsics is None or self.mapper.frames == 0 or self.frozen:
             return
         cutoff = self.get_clock().now().nanoseconds * 1e-9 - self.rollback_s
@@ -274,9 +418,14 @@ class LiveMapper(Node):
         st = self.stats
         n = max(st["integrated"], 1)
         self.get_logger().info(f"20 s 統計：深度 {st['depth_in']}、整合 {st['integrated']}、TF 查不到 {st['tf_skipped']}、"
-                               f"未整合就被取代 {st['replaced']}；整合平均 {1e3 * st['integrate_s'] / n:.0f} ms、"
+                               f"未整合就被取代 {st['replaced']}、位姿未確認不寫 {st['unverified']}；整合平均 {1e3 * st['integrate_s'] / n:.0f} ms、"
                                f"查 TF 共 {st['tf_wait_s']:.2f} s")
         self.stats = {k: 0 if isinstance(v, int) else 0.0 for k, v in st.items()}
+        sc = self.scan_stats
+        if sc["tried"]:
+            self.get_logger().info(f"20 s 掃描比對：{sc['tried']} 次、通過 {sc['ok']}、發布修正 {sc['published']}，"
+                                   f"平均 {sc['ms'] / sc['tried']:.0f} ms")
+            self.scan_stats = {k: 0 if isinstance(v, int) else 0.0 for k, v in sc.items()}
 
     def on_clear(self, _request, response):
         """暖機繞完後清空地圖重新建圖（更新紀錄 023）：暖機時 VIO 的 bias 還沒估好，那段的地圖不用。"""
@@ -292,6 +441,12 @@ class LiveMapper(Node):
 
     def on_freeze(self, request, response):
         response.success = True
+        if request.data and self.scan_mode:
+            # 掃描比對的參考：只用建圖圈的 occupied 格（導航中補畫的格子不算，見檔頭）
+            p = self.mapper.params
+            occ = self.mapper.logodds >= p.occupied_threshold
+            self.field = LikelihoodField(occ, self.spec, self.scan_params.sigma, occ | (self.mapper.logodds <= p.free_threshold))
+            self.get_logger().info(f"掃描比對參考地圖：建圖圈 occupied {int(occ.sum())} 格")
         if self.freeze_mode == "known":
             if request.data:
                 n = self.mapper.lock_known()
