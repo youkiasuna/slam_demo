@@ -75,7 +75,7 @@ pixi run test                     # 單元測試
 | `pixi run matrix` | 階段 2 測試矩陣：多份錄影 × OpenVINS / ORB-SLAM3，彙整到 `outputs/reports/` |
 | `bash scripts/run_openvins.sh <run>` | 對一份錄影跑 OpenVINS 並評估（`OV_SET` 可臨時覆蓋參數） |
 | `bash scripts/run_orbslam3.sh <run>` | 對一份錄影跑 ORB-SLAM3 並評估 |
-| `pixi run nav-sim` | 閉環：建圖圈 → Nav2 導航到 5 個目標 → 評估（`RELOC`、`EXCITE`、`GUARD`、`LOOP`、`DEPTH_TOPIC`；`TEST_FAULT_S` / `TEST_MAP_FAULT_S` 在導航 / 建圖圈中強制觸發一次 VIO 失效；`ALLOW_UNKNOWN=1` 可規劃穿過未知區，搭配 `GOALS=nav/config/goals_interior.json` 走房間內部；`FREEZE_MAP` 預設 2（只鎖建圖圈已知的格子），1 全部凍結、0 不凍結；`CONTROLLER=mppi`、`STATIC_LAYER=0`、`WARMUP=1` 為實驗選項）。手動中止過模擬後先跑 `scripts/clean_sim_leftovers.sh` |
+| `pixi run nav-sim` | 閉環：建圖圈 → Nav2 導航到 5 個目標 → 評估（`RELOC`、`EXCITE`、`GUARD`、`LOOP`、`DEPTH_TOPIC`；`TEST_FAULT_S` / `TEST_MAP_FAULT_S` 在導航 / 建圖圈中強制觸發一次 VIO 失效；`ALLOW_UNKNOWN=1` 可規劃穿過未知區，搭配 `GOALS=nav/config/goals_interior.json` 走房間內部；`FREEZE_MAP` 預設 2（只鎖建圖圈已知的格子），1 全部凍結、0 不凍結；`CORNER_SPIN=1` 建圖圈在角落原地轉一圈；`CONTROLLER=mppi`、`STATIC_LAYER=0`、`WARMUP=1` 為實驗選項）。手動中止過模擬後先跑 `scripts/clean_sim_leftovers.sh` |
 | `pixi run bash scripts/view_sim.sh` | 在主機桌面開 Gazebo 畫面與 RViz，觀看正在跑的閉環模擬 |
 | `bash scripts/nav_benchmark.sh` | 同一設定連續跑 N 次閉環並彙整（`REPEATS`、`LABEL`） |
 | `pixi run bash depth/distill/prepare.sh`、`depth/distill/train.py` | 單目深度蒸餾：老師標註、訓練學生、`eval_student.sh` 在 seed 42 測試；即時節點用 `DEPTH_STUDENT_CKPT` 切換 |

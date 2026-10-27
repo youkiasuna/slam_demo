@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 階段 4 閉環測試：Gazebo → OpenVINS（即時）→ TF 橋接 → 即時建圖 → 建圖圈 → Nav2 導航到多個目標 → 評估。
 # 在 pixi 環境內執行：pixi run nav-sim
-# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）TEST_MAP_FAULT_S（同上，建圖圈開始後幾秒）ALLOW_UNKNOWN（1 規劃可穿過未知區）WARMUP（1：建圖圈前先暖機）INFLATION（膨脹半徑 m）COST_SCALING（膨脹成本衰減）RELOC_GPU（1：重新定位的特徵比對用 GPU）CLOCK_HZ（/clock 降頻，0 不降）FREEZE_MAP（預設 2：只鎖建圖圈已知的格子；1：建圖圈後全部凍結；0：不凍結）CONTROLLER（rpp 或 mppi）STATIC_LAYER（0：全域 costmap 不用靜態地圖）RUN_NAME FORCE_GPU
+# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）TEST_MAP_FAULT_S（同上，建圖圈開始後幾秒）ALLOW_UNKNOWN（1 規劃可穿過未知區）WARMUP（1：建圖圈前先暖機）INFLATION（膨脹半徑 m）COST_SCALING（膨脹成本衰減）RELOC_GPU（1：重新定位的特徵比對用 GPU）CLOCK_HZ（/clock 降頻，0 不降）FREEZE_MAP（預設 2：只鎖建圖圈已知的格子；1：建圖圈後全部凍結；0：不凍結）CORNER_SPIN（1：建圖圈在中間三個角原地轉一圈）CONTROLLER（rpp 或 mppi）STATIC_LAYER（0：全域 costmap 不用靜態地圖）RUN_NAME FORCE_GPU
 #
 # 真值的用途只有兩個：建圖圈用它開車（代替實際上人工遙控繞場）、事後評估。
 # SLAM、建圖、Nav2 都只看相機與 IMU。
@@ -170,6 +170,7 @@ fi
 echo "建圖圈開始：$(date +%T)"
 # 迴環修正時，繞完原地轉回出發朝向（實際操作：建圖圈結束時回到出發點、朝出發時的方向）
 FACE=(); [[ "${LOOP:-0}" == 1 ]] && FACE=(--face-start)
+[[ "${CORNER_SPIN:-0}" == 1 ]] && FACE+=(--corner-spin)   # 補沿牆往回看的關鍵幀（更新紀錄 045）
 # 放背景再 wait：前景指令執行中 bash 不處理 SIGTERM，建圖圈卡住時（b1_cam2：一直重新錨定不了）整個腳本停不下來
 python sim/collect_driver.py --manifest "$RUN/world.json" --laps 1 --style smooth --speed 0.05 0.32 3.0 \
   --summary "$RUN/mapping_drive.json" --cmd-topic "$DRIVE_CMD" "${FACE[@]}" &

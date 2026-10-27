@@ -815,3 +815,14 @@ def test_wedge_escape_only_backs_along_own_track():
     for k in range(1, 150):
         w2.on_pose(3.0 + k * 0.1, 0.0, 0.0, 0.0)
     assert not w2.should_escape(18.0, True)
+
+
+def test_corner_spin_indices_one_per_corner_in_order():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sim"))
+    from collect_driver import build_smooth_path, corner_spin_indices
+    route = [(-2.8, -2.8), (-2.8, 2.8), (2.8, 2.8), (2.8, -2.8), (-2.8, -2.8)]
+    path = build_smooth_path(route)
+    idx = corner_spin_indices(path, route[1:-1])
+    assert len(idx) == 3 and idx == sorted(idx) and len(set(idx)) == 3
+    for i, c in zip(idx, route[1:-1]):
+        assert math.dist(path[i], c) < 0.3      # 圓弧中點離角落約 0.25 m（半徑 0.6 m）

@@ -39,6 +39,9 @@ TURN_DONE_RAD = 0.05
 CORNER_PAUSE_S = 1.0
 STATIC_START_S = 5.0
 STATIC_END_S = 3.0
+# 建圖圈在角落原地轉一圈：關鍵幀只朝建圖圈前進的方向，反向開時比較常沒有一般修正（同向 94%、反向 86% 的時間 5 s 內有修正，
+# 更新紀錄 044）；角落轉一圈補上沿牆往回看的關鍵幀與附近的地圖（更新紀錄 045）
+CORNER_SPIN_RATE = 0.4
 
 
 def wrap(angle: float) -> float:
@@ -125,6 +128,11 @@ def build_smooth_path(route, radius: float = ARC_RADIUS_M, step: float = PATH_ST
     return path
 
 
+def corner_spin_indices(path, corners) -> list[int]:
+    """每個角落在平滑路線上最近的點的索引（由小到大）：車子走到那裡時原地轉一圈。"""
+    return sorted(min(range(len(path)), key=lambda i: math.dist(path[i], c)) for c in corners)
+
+
 def path_lookahead(path, index: int, position, lookahead: float, window: int = 40) -> tuple[int, tuple[float, float]]:
     """在 index 之後的 window 個點內找最近點作為新進度，再往前找距離 ≥ lookahead 的點。"""
     end = min(len(path), index + window)
@@ -138,7 +146,8 @@ def path_lookahead(path, index: int, position, lookahead: float, window: int = 4
 class CollectDriver(Node):
     def __init__(self, route_world, start_xy_yaw, laps: int, timeout_s: float, summary_path: Path | None,
                  style: str = "stop_turn", speed: tuple[float, float, float] = (MIN_LINEAR, MAX_LINEAR, SPEED_PERIOD_S),
-                 face_start: bool = False, cmd_topic: str = "/cmd_vel", search_window: int = 40):
+                 face_start: bool = False, cmd_topic: str = "/cmd_vel", search_window: int = 40,
+                 corner_spin: bool = False):
         super().__init__("collect_driver", parameter_overrides=[Parameter("use_sim_time", value=True)])
         corners = route_world[1:] * laps
         self.start_xy_yaw = start_xy_yaw
@@ -150,6 +159,11 @@ class CollectDriver(Node):
         # 找路線上最近點時往前看幾個點。路線很短又回到出發點時（暖機）要小：40 點（2 m）會涵蓋回程，
         # 一出發就以為走到終點（第一版暖機只走了 1.1 m，更新紀錄 023）
         self.search_window = search_window
+        self.corner_spin = corner_spin
+        self.spin_idx: list[int] = []
+        self.spin_next = 0
+        self.spin_turned = 0.0
+        self.spin_last_yaw = 0.0
         self.path = None
         self.path_index = 0
         self.timeout_s = timeout_s
@@ -193,6 +207,8 @@ class CollectDriver(Node):
             self.route = [world_to_frame(pt, origin) for pt in self.route_world]
             if self.style == "smooth":
                 self.path = build_smooth_path(self.route)
+                if self.corner_spin:
+                    self.spin_idx = corner_spin_indices(self.path, self.route[1:-1])
             self.truth_origin = origin
             self.start_yaw_frame = wrap(syaw - origin[2])
             self.get_logger().info(f"真值座標原點（世界座標）= {origin}")
@@ -255,6 +271,11 @@ class CollectDriver(Node):
                 self.publish()
                 self.set_state("face_start" if self.face_start else "static_end")
                 return
+            if self.spin_next < len(self.spin_idx) and self.path_index >= self.spin_idx[self.spin_next]:
+                self.publish()
+                self.spin_turned, self.spin_last_yaw = 0.0, self.yaw
+                self.set_state("corner_spin")
+                return
             error = wrap(math.atan2(ty - self.pose[1], tx - self.pose[0]) - self.yaw)
             # 前方 1 m 內有轉彎就降到圓弧速度
             ahead = self.path[min(len(self.path) - 1, self.path_index + int(1.0 / PATH_STEP_M))]
@@ -264,6 +285,15 @@ class CollectDriver(Node):
                 linear = min(linear, ARC_SPEED)
             linear = min(linear, max(0.05, 0.6 * math.dist(self.pose, end)))
             self.publish(linear, 2.5 * error)
+        elif self.state == "corner_spin":
+            self.spin_turned += abs(wrap(self.yaw - self.spin_last_yaw))
+            self.spin_last_yaw = self.yaw
+            if self.spin_turned >= 2 * math.pi:
+                self.publish()
+                self.spin_next += 1
+                self.set_state("follow")
+            else:
+                self.publish(0.0, CORNER_SPIN_RATE)
         elif self.state == "turn":
             target = self.route[self.segment]
             heading = math.atan2(target[1] - self.pose[1], target[0] - self.pose[0])
@@ -323,6 +353,7 @@ def main() -> int:
     parser.add_argument("--cmd-topic", default="/cmd_vel", help="閉環時設 /cmd_vel_safe，讓指令經過 vio_guard")
     parser.add_argument("--warmup", action="store_true",
                         help="暖機路線：從出發角沿第一段走 1.5 m、斜切到第二段 1.2 m 處、回到出發點（讓 VIO 先估出加速度計 bias）")
+    parser.add_argument("--corner-spin", action="store_true", help="平滑路線經過中間的角落時原地轉一圈")
     parser.add_argument("--speed", type=float, nargs=3, default=(MIN_LINEAR, MAX_LINEAR, SPEED_PERIOD_S),
                         metavar=("LOW", "HIGH", "PERIOD"), help="速度曲線：最低、最高（m/s）與週期（s）")
     args = parser.parse_args()
@@ -336,7 +367,7 @@ def main() -> int:
     node = CollectDriver(route, manifest["start_xy_yaw"], args.laps,
                          args.timeout, args.summary, style=args.style,
                          speed=tuple(args.speed), face_start=args.face_start, cmd_topic=args.cmd_topic,
-                         search_window=12 if args.warmup else 40)
+                         search_window=12 if args.warmup else 40, corner_spin=args.corner_spin)
     try:
         while rclpy.ok() and not node.done:
             rclpy.spin_once(node, timeout_sec=0.1)
