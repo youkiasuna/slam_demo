@@ -237,6 +237,12 @@ class LiveMapper(Node):
         self.scan_min_apply_deg = self.declare_parameter("scan_match_min_apply_deg", 1.0).value
         self.scan_params = ScanMatchParams()
         self.field = None          # 建圖圈 occupied 格的 likelihood field，凍結時建立
+        # 建圖圈中的掃描比對（scan_lap，需要 scan_match 2）：深度和「幾秒前的地圖」比對，邊建圖邊修正 VIO 漂移（像雷射 SLAM）。
+        # b42_s33 建圖圈地圖南半部和真值完全一致、北半部偏 0.22–0.54 m（迴環修正只量到 0.24 m、-2.5°，照距離線性分攤修不掉局部變形），
+        # 導航時對這張地圖比對只會把車子對到錯的地方
+        self.scan_lap = bool(self.declare_parameter("scan_lap", False).value)
+        self.lap_ref = None
+        self.lap_ref_t = -math.inf
         self.last_scan = -1e9
         self.scan_targets: list[tuple[float, np.ndarray]] = []
         self.scan_stats = {"tried": 0, "ok": 0, "published": 0, "ms": 0.0}
@@ -305,6 +311,12 @@ class LiveMapper(Node):
         t_map_cam = transform_to_matrix(t_cam)
         base = transform_to_matrix(t_base)
         stamp_s = stamp.nanoseconds * 1e-9
+        if (self.scan_lap and self.field is None and self.scan_mode == 2 and self.recording
+                and stamp_s - self.last_scan >= self.scan_period):
+            ref = self.lap_reference(stamp_s)
+            if ref is not None:
+                self.last_scan = stamp_s
+                self.scan_match(depth, t_map_cam, base, stamp, field=ref)
         if self.field is not None and self.scan_mode and stamp_s - self.last_scan >= self.scan_period:
             self.last_scan = stamp_s
             self.scan_match(depth, t_map_cam, base, stamp)
@@ -330,16 +342,30 @@ class LiveMapper(Node):
             self.record.append((record_depth(depth), t_map_cam, xy, dist, stamp_s))
         self.history.maybe_snapshot(self.mapper, stamp_s, len(self.record))
 
-    def scan_match(self, depth: np.ndarray, t_map_cam: np.ndarray, base: np.ndarray, stamp: Time) -> None:
-        """和建圖圈地圖比對一次；連續 scan_agree_n 次一致時發布修正（scan_mode 2）或只記錄（1）。"""
+    def lap_reference(self, stamp_s: float):
+        """建圖圈中比對用的參考：至少 3 s 前的地圖快照（不和剛畫的格子比，否則永遠是 0 修正），每 5 s 換一次。"""
+        if self.lap_ref is not None and stamp_s - self.lap_ref_t < 5.0:
+            return self.lap_ref
+        snap = next((sn for sn in reversed(self.history.snapshots) if sn.stamp <= stamp_s - 3.0), None)
+        if snap is None or snap.frames < 30:
+            return None
+        p = self.mapper.params
+        occ = snap.logodds >= p.occupied_threshold
+        self.lap_ref = LikelihoodField(occ, self.spec, self.scan_params.sigma, occ | (snap.logodds <= p.free_threshold))
+        self.lap_ref_t = stamp_s
+        return self.lap_ref
+
+    def scan_match(self, depth: np.ndarray, t_map_cam: np.ndarray, base: np.ndarray, stamp: Time, field=None) -> None:
+        """和建圖圈地圖（field 沒給時）比對一次；連續 scan_agree_n 次一致時發布修正（scan_mode 2）或只記錄（1）。"""
+        field = self.field if field is None else field
         t0 = time.monotonic()
         stamp_s = stamp.nanoseconds * 1e-9
         pts = scan_points(depth, self.intrinsics, t_map_cam, self.scan_params)
         here = base[:2, 3]
         # 點數門檻在 scan_ok 判斷；15 點以上都比對並記錄，離線分析才看得到各種門檻的效果（相機低、地板佔大半，
         # 2D 去重複後一張常只有 30–70 點：b39_s11 用 60 點門檻時大部分深度根本沒比對）
-        pts = self.field.observed(pts)
-        r = match(self.field, pts, here, self.scan_params) if len(pts) >= 15 else None
+        pts = field.observed(pts)
+        r = match(field, pts, here, self.scan_params) if len(pts) >= 15 else None
         st = self.scan_stats
         st["tried"] += 1
         st["ms"] += 1e3 * (time.monotonic() - t0)
@@ -404,6 +430,7 @@ class LiveMapper(Node):
         self.latest_depth = None
         self.scan_targets = []   # 重啟前的 map → odom 和之後的無關
         self.verified_t = -math.inf
+        self.lap_ref = None      # 回滾後快照變了
         if self.intrinsics is None or self.mapper.frames == 0 or self.frozen:
             return
         cutoff = self.get_clock().now().nanoseconds * 1e-9 - self.rollback_s
@@ -474,6 +501,7 @@ class LiveMapper(Node):
                        lambda dist: partial_loop_correction(d["center"], d["shift_xy"], d["yaw"], min(dist / total, 1.0)))
         self.mapper.logodds, self.mapper.frames = rebuilt.logodds, rebuilt.frames
         self.history.clear()   # 修正前的快照不能再用來回滾
+        self.lap_ref = None
         self.get_logger().info(f"迴環修正：用 {len(self.record)} 張深度重建地圖（{time.monotonic() - t0:.1f} s）")
         self.record = []
         self.publish_map()

@@ -9,7 +9,7 @@
      都至少 spin_clear_m（原地轉時車角的半徑約 0.27 m，unknown 裡可能有障礙物）。
   2. 視點的分數：轉一圈看得到的 unknown 格數（每 5° 一條射線，遇到 occupied 停；穿過 unknown 時最多算 unknown_cap_m，
      再遠看不到），減去距離的成本。已經去過的視點附近不再選。
-  3. 用 Nav2 開過去，原地轉一圈（Nav2 Spin，有碰撞檢查），重新看地圖選下一個；最好的分數低於 min_gain 格、
+  3. 用 Nav2 開過去，原地轉一圈（自己送角速度，見 rotate_in_place），重新看地圖選下一個；最好的分數低於 min_gain 格、
      去了 max_views 個視點或超過時間就結束。
 
 live_mapper 在 FREEZE_MAP=2 時只鎖建圖圈看過的格子，unknown 的格子導航中照常補，所以探索看到的會進地圖。
@@ -79,12 +79,24 @@ def choose_viewpoint(grid: np.ndarray, origin_xy, res: float, robot_xy, visited:
     return None if best is None else best[1:]
 
 
+def lethal_within(costmap, radius_m: float) -> bool:
+    """rolling window local costmap（車子在中心）上 radius_m 內有沒有致命格（100）。"""
+    g = np.array(costmap.data, np.int16).reshape(costmap.info.height, costmap.info.width)
+    ii, jj = np.nonzero(g == 100)
+    if len(ii) == 0:
+        return False
+    d = np.hypot(ii - (g.shape[0] - 1) / 2, jj - (g.shape[1] - 1) / 2) * costmap.info.resolution
+    return bool(d.min() < radius_m)
+
+
 def main() -> int:
     import rclpy
-    from nav2_msgs.action import Spin
+    from geometry_msgs.msg import Twist
     from nav_msgs.msg import OccupancyGrid
-    from rclpy.action import ActionClient
     from rclpy.duration import Duration
+    from rclpy.parameter import Parameter
+    from rclpy.parameter_client import AsyncParameterClient
+    from std_srvs.srv import SetBool
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
     from rclpy.time import Time
     from tf2_ros import Buffer, TransformException, TransformListener
@@ -97,19 +109,42 @@ def main() -> int:
     parser.add_argument("--budget-s", type=float, default=300.0, help="探索的模擬時間上限")
     parser.add_argument("--min-gain", type=int, default=40, help="看得到的 unknown 少於這麼多格就結束")
     parser.add_argument("--timeout", type=float, default=90.0, help="每個視點的導航上限（模擬秒）")
+    parser.add_argument("--spin-rate", type=float, default=0.4, help="原地轉的角速度（rad/s，同 045 建圖圈角落轉圈）")
+    parser.add_argument("--spin-clear", type=float, default=0.32, help="local costmap 這個半徑內有致命格就不轉（車角半徑約 0.27 m）")
     args = parser.parse_args()
     rclpy.init()
     node = GoalRunner()
     node.get_logger().info("探索開始")
-    spin = ActionClient(node, Spin, "spin")
+    # 原地轉不用 Nav2 Spin：b40_s33、b41_s33 視點上離最近真實障礙物 0.47–0.68 m、local costmap 0.7 m 內也沒有致命格，
+    # Spin 仍轉到一半就「Collision Ahead」中止（7 次全部）。改成自己送角速度到控制器的輸出話題，照樣經過 collision monitor
+    cmd_pub = node.create_publisher(Twist, "/cmd_vel_nav", 10)
     tf_buffer = Buffer(cache_time=Duration(seconds=10.0))
     TransformListener(tf_buffer, node)
     state = {}
     latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
     node.create_subscription(OccupancyGrid, "/map", lambda m: state.__setitem__("map", m), latched)
-    if not node.client.wait_for_server(timeout_sec=60.0) or not spin.wait_for_server(timeout_sec=30.0):
-        print("等不到 navigate_to_pose / spin 動作伺服器")
+    node.create_subscription(OccupancyGrid, "/local_costmap/costmap", lambda m: state.__setitem__("local", m), latched)
+    if not node.client.wait_for_server(timeout_sec=60.0):
+        print("等不到 navigate_to_pose 動作伺服器")
         return 2
+    # 探索時規劃不穿過 unknown：視點都在 unknown 旁邊，最短路線常穿過 unknown，裡面有沒畫的障礙物，RPP 一直「collision ahead」
+    # 到 patience 用完（b41_s11 6 個視點 5 個中止）；走在地圖已知的地方，定位也比較好（b41_s33 往內部開時 30 s 漂 0.31 m 擦到障礙物）
+    planner_params = AsyncParameterClient(node, "planner_server")
+    freeze = node.create_client(SetBool, "/live_mapper/freeze")
+
+    def set_allow_unknown(value: bool) -> None:
+        if planner_params.wait_for_services(timeout_sec=5.0):
+            fut = planner_params.set_parameters([Parameter("GridBased.allow_unknown", value=value)])
+            rclpy.spin_until_future_complete(node, fut, timeout_sec=5.0)
+            node.get_logger().info(f"規劃 allow_unknown = {value}")
+
+    def relock() -> None:
+        """把剛轉一圈補起來的格子鎖住，也更新掃描比對的參考（live_mapper 的 freeze 服務）。"""
+        if freeze.wait_for_service(timeout_sec=5.0):
+            fut = freeze.call_async(SetBool.Request(data=True))
+            rclpy.spin_until_future_complete(node, fut, timeout_sec=10.0)
+
+    set_allow_unknown(False)
     deadline = time.monotonic() + 30.0
     while (node.now_s() <= 0.0 or "map" not in state) and time.monotonic() < deadline:
         rclpy.spin_once(node, timeout_sec=0.1)
@@ -122,6 +157,28 @@ def main() -> int:
             except TransformException:
                 rclpy.spin_once(node, timeout_sec=0.1)
         return None
+
+    def rotate_in_place() -> str:
+        """原地轉一圈：轉之前和轉的時候 local costmap 在 spin_clear 內有致命格、或 VIO 失效就停。"""
+        for _ in range(10):
+            rclpy.spin_once(node, timeout_sec=0.05)
+        if "local" in state and lethal_within(state["local"], args.spin_clear):
+            return "too_close"
+        cmd = Twist()
+        t0 = node.now_s()
+        result = "succeeded"
+        while node.now_s() - t0 < 2 * math.pi / args.spin_rate:
+            rclpy.spin_once(node, timeout_sec=0.05)
+            if node.guard_state != "ok":
+                result = "vio_failed"; break
+            if "local" in state and lethal_within(state["local"], args.spin_clear - 0.02):
+                result = "obstacle"; break
+            cmd.angular.z = args.spin_rate
+            cmd_pub.publish(cmd)
+        cmd.angular.z = 0.0
+        for _ in range(3):
+            cmd_pub.publish(cmd)
+        return result
 
     def unknown_count(m) -> int:
         return int(sum(1 for v in m.data if v == UNKNOWN))
@@ -146,25 +203,23 @@ def main() -> int:
         x, y, gain = view
         visited.append((x, y))
         node.get_logger().info(f"探索視點 {len(visited)}：({x:.2f}, {y:.2f})，預計看到 unknown {gain} 格")
+        node.recovered_during_goal = False
         r = node.go(x, y, args.timeout)
+        if r["status"] != "succeeded" and node.recovered_during_goal:
+            # 導航中 VIO 失效（b40_s33 第 1 個視點遇到強制失效就放棄了）：等恢復後重送一次
+            node.get_logger().warn("視點導航在 VIO 恢復期間失敗，等恢復後重送")
+            node.wait_until_healthy()
+            r = node.go(x, y, args.timeout)
         entry = {"view": [x, y], "gain": gain, "nav": r["status"]}
         if r["status"] == "succeeded":
-            goal = Spin.Goal()
-            goal.target_yaw = 2 * math.pi
-            goal.time_allowance = Duration(seconds=40.0).to_msg()
-            send = spin.send_goal_async(goal)
-            rclpy.spin_until_future_complete(node, send, timeout_sec=10.0)
-            handle = send.result()
-            if handle is not None and handle.accepted:
-                res = handle.get_result_async()
-                rclpy.spin_until_future_complete(node, res, timeout_sec=120.0)
-                entry["spin"] = "succeeded" if res.done() and res.result().status == 4 else "failed"
-            else:
-                entry["spin"] = "rejected"
+            entry["spin"] = rotate_in_place()
+            if entry["spin"] == "succeeded":
+                relock()
         node.get_logger().info(f"  → 導航 {entry['nav']}、原地轉 {entry.get('spin', '-')}")
         log.append(entry)
     for _ in range(30):   # 等最後一圈整合進地圖
         rclpy.spin_once(node, timeout_sec=0.1)
+    set_allow_unknown(True)   # run_nav_sim.sh 在 ALLOW_UNKNOWN=1 時開；探索只在這種設定下跑
     after = unknown_count(state["map"])
     summary = {"views": log, "unknown_before": before, "unknown_after": after, "duration_s": node.now_s() - start}
     args.out.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

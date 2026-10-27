@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 階段 4 閉環測試：Gazebo → OpenVINS（即時）→ TF 橋接 → 即時建圖 → 建圖圈 → Nav2 導航到多個目標 → 評估。
 # 在 pixi 環境內執行：pixi run nav-sim
-# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）TEST_MAP_FAULT_S（同上，建圖圈開始後幾秒）ALLOW_UNKNOWN（1 規劃可穿過未知區）WARMUP（1：建圖圈前先暖機）INFLATION（膨脹半徑 m）COST_SCALING（膨脹成本衰減）RELOC_GPU（1：重新定位的特徵比對用 GPU）CLOCK_HZ（/clock 降頻，0 不降）FREEZE_MAP（預設 2：只鎖建圖圈已知的格子；1：建圖圈後全部凍結；0：不凍結）CORNER_SPIN（1：建圖圈在中間三個角原地轉一圈）SCAN_MATCH（1：深度和建圖圈地圖比對、只記錄；2：發布修正、用深度確認錨點）EXPLORE（1：建圖圈後探索房間內部、原地轉補死角）CONTROLLER（rpp 或 mppi）STATIC_LAYER（0：全域 costmap 不用靜態地圖）RUN_NAME FORCE_GPU
+# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）TEST_MAP_FAULT_S（同上，建圖圈開始後幾秒）ALLOW_UNKNOWN（1 規劃可穿過未知區）WARMUP（1：建圖圈前先暖機）INFLATION（膨脹半徑 m）COST_SCALING（膨脹成本衰減）RELOC_GPU（1：重新定位的特徵比對用 GPU）CLOCK_HZ（/clock 降頻，0 不降）FREEZE_MAP（預設 2：只鎖建圖圈已知的格子；1：建圖圈後全部凍結；0：不凍結）CORNER_SPIN（1：建圖圈在中間三個角原地轉一圈）SCAN_MATCH（1：深度和建圖圈地圖比對、只記錄；2：發布修正、用深度確認錨點）EXPLORE（1：建圖圈後探索房間內部、原地轉補死角）LAP_SCAN（1：建圖圈中深度和幾秒前的地圖比對、邊建圖邊修正，需 SCAN_MATCH=2）CONTROLLER（rpp 或 mppi）STATIC_LAYER（0：全域 costmap 不用靜態地圖）RUN_NAME FORCE_GPU
 #
 # 真值的用途只有兩個：建圖圈用它開車（代替實際上人工遙控繞場）、事後評估。
 # SLAM、建圖、Nav2 都只看相機與 IMU。
@@ -104,7 +104,7 @@ fi
 FREEZE_MAP="${FREEZE_MAP:-2}"
 FREEZE_MODE=all; [[ "$FREEZE_MAP" == 2 ]] && FREEZE_MODE=known
 start mapper.log python nav/live_mapper.py --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC" -p freeze_mode:=$FREEZE_MODE \
-  -p scan_match:="${SCAN_MATCH:-0}"
+  -p scan_match:="${SCAN_MATCH:-0}" -p scan_lap:="$([[ "${LAP_SCAN:-0}" == 1 ]] && echo true || echo false)"
 RELOC="${RELOC:-1}"   # 1：建圖圈存關鍵幀、導航時對建圖圈重新定位
 # 1：relocalizer 在 pixi 的 depth 環境跑（有 PyTorch），ORB 暴力比對用 GPU。CPU 版在 VIO 恢復期間每次全域比對
 # 685 ms、佔 4–6 核，GPU 版 22 ms（更新紀錄 025）
@@ -275,6 +275,12 @@ if ! nav2_ready; then
   nav2_ready || echo "Nav2 重啟後仍未就緒" | tee -a "$RUN/nav2_restart.txt"
 fi
 set +e
+# /clock 只能有一個發布者：殘留的 throttle 也在轉發時，兩路交錯送出，Nav2 每幾秒偵測到時間倒退、清空 TF 暫存，
+# 碰撞檢查一直誤判（b39_s77 殘留到 b41，更新紀錄 046）
+n_clock=$(timeout 20 ros2 topic info /clock 2>/dev/null | grep -oE "Publisher count: [0-9]+" | grep -oE "[0-9]+")
+if [[ "${n_clock:-0}" != 1 ]]; then
+  echo "警告：/clock 有 ${n_clock:-?} 個發布者（應為 1），結果不可採用" | tee -a "$RUN/clock_publishers.txt"
+fi
 ros2 topic pub --once /vio_guard/nav_started std_msgs/msg/Empty "{}" > /dev/null 2>&1 || true
 if [[ "${EXPLORE:-0}" == 1 ]]; then
   # 建圖圈後先探索房間內部（原地轉一圈補死角），再把補起來的格子鎖住、當成掃描比對的參考（更新紀錄 046）

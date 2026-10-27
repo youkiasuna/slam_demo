@@ -13,8 +13,15 @@ set -u
 DOMAIN="${1:-${NAV_DOMAIN_ID:-66}}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# 命令列沒有執行目錄的：/clock 降頻轉發（topic_tools throttle）、robot_state_publisher。只殺本專案 pixi 環境裡的。
+# b39_s77 被 timeout 結束後，它的 throttle 活了 8 小時：之後每次模擬 /clock 有兩個發布者、交錯送出，Nav2 每幾秒偵測到
+# 時間倒退、清空 TF 暫存，原地轉、倒退和 RPP 的碰撞檢查都誤判「Collision Ahead」（更新紀錄 046）
+ENV_BIN="$ROOT/.pixi/envs/default"
 for pat in "python nav/[v]io_guard.py" "python nav/[r]elocalizer.py" "python nav/[l]ive_mapper.py" \
            "python nav/[s]lam_tf_bridge.py" "python nav/[e]xcitation.py" "python nav/[r]un_goals.py" \
+           "python nav/[e]xplore.py" "python tools/[p]ose_logger.py" \
+           "$ENV_BIN/lib/topic_tools/[t]hrottle" "$ENV_BIN/bin/ros2 run topic_tools [t]hrottle" \
+           "$ENV_BIN/lib/robot_state_publisher/[r]obot_state_publisher" \
            "$ROOT/outputs/[n]av/"; do
   pkill -u "$USER" -f "$pat" 2>/dev/null
 done

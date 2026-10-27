@@ -492,6 +492,7 @@ class Relocalizer(Node):
         p("scan_recover_deg", 10.0)
         p("scan_recover_min_drop", 0.1)  # 位置只靠深度決定，要夠尖（不是沿牆可滑動）
         p("scan_recover_n", 3)           # 連續幾次一致才發布
+        p("scan_recover_frames", 15)     # 累積最近幾張深度一起比對（全域重新定位每秒一張）
         p("scan_recover_agree_m", 0.06)
         p("scan_recover_agree_deg", 2.0)
         p("anchor_free_radius_m", 0.12)   # 錨定後相機位置這個半徑內不能有地圖上的 occupied 格（車子不可能在障礙物裡）
@@ -513,7 +514,8 @@ class Relocalizer(Node):
                                       "keyframe_warmup_s", "anchor_votes", "anchor_window_s", "view_max_shift_m", "chain_min_sessions", "chain_max_spread_m", "chain_view_min_inliers", "chain_fallback_s", "view_min_inliers", "mv_min_inliers",
                                       "scan_anchor", "scan_min_points", "scan_confirm_ratio", "scan_confirm_m", "scan_confirm_deg",
                                       "scan_reject_ratio", "scan_max_sigma_m", "scan_recover_shift_m", "scan_recover_deg",
-                                      "scan_recover_min_drop", "scan_recover_n", "scan_recover_agree_m", "scan_recover_agree_deg",
+                                      "scan_recover_min_drop", "scan_recover_n", "scan_recover_frames", "scan_recover_agree_m",
+                                      "scan_recover_agree_deg",
                                       "mv_min_spread_deg", "mv_max_rms_px", "mv_max_sigma_m", "mv_max_sigma_deg", "mv_narrow_max_sigma_m", "anchor_free_radius_m", "corr_free_radius_m",
                                       "loop_early_frac", "loop_max_m", "nav_kf_window_s", "nav_kf_max_shift_m",
                                       "nav_kf_max_deg", "nav_kf_dist_m", "nav_kf_max")}
@@ -585,6 +587,7 @@ class Relocalizer(Node):
         self.global_depth = None   # 全域重新定位用的這張深度
         self.scan_prior_xy = None  # 掃描恢復的初始位置：導航中失效前 base 在 map 的位置
         self.scan_anchors: list[np.ndarray] = []
+        self.recover_pts: list[np.ndarray] = []   # 掃描恢復累積的障礙點（這段 VIO 的 odom 座標）
 
     def on_map(self, msg: OccupancyGrid) -> None:
         self.map = (np.array(msg.data, np.int8).reshape(msg.info.height, msg.info.width),
@@ -686,6 +689,7 @@ class Relocalizer(Node):
             self.get_logger().warn(f"建圖圈中 VIO 失效：丟掉 {n - len(self.keyframes)} 個關鍵幀，"
                                    f"建圖圈距離退回 {self.traveled:.1f} m")
         self.scan_anchors = []
+        self.recover_pts = []   # 新的 VIO 是新的 odom 座標，舊的累積點不能用
         if self.localizing and not chained and self.pose_hist and self.t_base_cam is not None:
             # 連續重啟時保留第一次失效的：恢復期間車子停著或原地轉，pose_hist 也不再更新
             self.scan_prior_xy = (self.pose_hist[-1][1] @ np.linalg.inv(self.t_base_cam))[:2, 3].copy()
@@ -889,10 +893,19 @@ class Relocalizer(Node):
         if self.lap_field is None or self.scan_prior_xy is None or self.t_base_cam is None or self.global_depth is None:
             return None
         cand = scan_anchor_candidate(self.scan_prior_xy, t_odom_cam, self.t_base_cam, predicted)
-        t_map_cam = cand @ t_odom_cam
         intr = (self.intr[0, 0], self.intr[1, 1], self.intr[0, 2], self.intr[1, 2])
-        pts = self.lap_field.observed(scan_points(self.global_depth, intr, t_map_cam, self.scan_params))
+        # 累積這段 VIO 最近幾張深度的障礙點（odom 座標）：恢復時車子停著或原地轉，新 VIO 短時間內一致，幾張合起來接近一圈。
+        # 單張視角約 69°，常只看到一面牆（b41_s33 強制失效：內點全對但尖度 0.00–0.01，沿牆滑 0.6 m）或幾乎沒有點
+        # （b41_s33 第 3 次失效：120 s 內沒有一張點數夠）
+        self.recover_pts = (self.recover_pts + [scan_points(self.global_depth, intr, t_odom_cam, self.scan_params)])[
+            -self.cfg["scan_recover_frames"]:]
+        acc = np.vstack(self.recover_pts)
+        if len(acc):
+            _, keep = np.unique(np.floor(acc / self.scan_params.voxel).astype(np.int64), axis=0, return_index=True)
+            acc = acc[keep]
+        pts = self.lap_field.observed(acc @ cand[:2, :2].T + cand[:2, 3])
         if len(pts) < self.cfg["scan_min_points"]:
+            self.get_logger().info(f"掃描恢復：累積 {len(self.recover_pts)} 張、落在地圖看過的格子上 {len(pts)} 點，不夠")
             return None
         params = dataclasses.replace(self.scan_params, max_shift=self.cfg["scan_recover_shift_m"],
                                      max_deg=self.cfg["scan_recover_deg"])
