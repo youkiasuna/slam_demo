@@ -492,7 +492,8 @@ class Relocalizer(Node):
         p("scan_recover_deg", 10.0)
         p("scan_recover_min_drop", 0.1)  # 位置只靠深度決定，要夠尖（不是沿牆可滑動）
         p("scan_recover_n", 3)           # 連續幾次一致才發布
-        p("scan_recover_frames", 15)     # 累積最近幾張深度一起比對（全域重新定位每秒一張）
+        p("scan_recover_frames", 15)
+        p("keyframe_dump", "")           # 迴環修正時把建圖圈關鍵幀存到這個檔（離線分析）     # 累積最近幾張深度一起比對（全域重新定位每秒一張）
         p("scan_recover_agree_m", 0.06)
         p("scan_recover_agree_deg", 2.0)
         p("anchor_free_radius_m", 0.12)   # 錨定後相機位置這個半徑內不能有地圖上的 occupied 格（車子不可能在障礙物裡）
@@ -514,7 +515,7 @@ class Relocalizer(Node):
                                       "keyframe_warmup_s", "anchor_votes", "anchor_window_s", "view_max_shift_m", "chain_min_sessions", "chain_max_spread_m", "chain_view_min_inliers", "chain_fallback_s", "view_min_inliers", "mv_min_inliers",
                                       "scan_anchor", "scan_min_points", "scan_confirm_ratio", "scan_confirm_m", "scan_confirm_deg",
                                       "scan_reject_ratio", "scan_max_sigma_m", "scan_recover_shift_m", "scan_recover_deg",
-                                      "scan_recover_min_drop", "scan_recover_n", "scan_recover_frames", "scan_recover_agree_m",
+                                      "scan_recover_min_drop", "scan_recover_n", "scan_recover_frames", "keyframe_dump", "scan_recover_agree_m",
                                       "scan_recover_agree_deg",
                                       "mv_min_spread_deg", "mv_max_rms_px", "mv_max_sigma_m", "mv_max_sigma_deg", "mv_narrow_max_sigma_m", "anchor_free_radius_m", "corr_free_radius_m",
                                       "loop_early_frac", "loop_max_m", "nav_kf_window_s", "nav_kf_max_shift_m",
@@ -1170,6 +1171,7 @@ class Relocalizer(Node):
         yaw = float(np.mean([v[1] for v in self.loop_votes]))
         center = (float(here[0]), float(here[1]))
         total = max(self.traveled, 1e-6)
+        self.dump_keyframes(center, shift_xy, yaw, t_map_cam_vio, stamp)
         for kf in self.keyframes:
             c = partial_loop_correction(center, shift_xy, yaw, min(kf.traveled / total, 1.0))
             kf.t_map_cam = c @ kf.t_map_cam
@@ -1195,6 +1197,22 @@ class Relocalizer(Node):
         self.anchor_narrow = False
         self.get_logger().info(f"迴環修正完成：整圈漂移 {np.linalg.norm(shift_xy):.2f} m、{math.degrees(yaw):.1f}°，"
                                f"已修正 {len(self.keyframes)} 個關鍵幀")
+
+    def dump_keyframes(self, center, shift_xy, yaw: float, t_map_cam_vio: np.ndarray, stamp) -> None:
+        """把建圖圈的關鍵幀（迴環修正前）存成 pickle，離線試位姿圖優化用（keyframe_dump 參數，空字串不存）。"""
+        path = self.cfg["keyframe_dump"]
+        if not path:
+            return
+        import pickle
+        data = {"keyframes": [dataclasses.asdict(kf) for kf in self.keyframes], "intr": self.intr,
+                "loop": {"center": center, "shift_xy": np.asarray(shift_xy), "yaw": yaw, "t_map_cam_vio": t_map_cam_vio,
+                         "stamp": stamp.sec + stamp.nanosec * 1e-9, "traveled": self.traveled}}
+        try:
+            with open(path, "wb") as f:
+                pickle.dump(data, f)
+            self.get_logger().info(f"建圖圈關鍵幀 {len(self.keyframes)} 個存到 {path}")
+        except OSError as e:
+            self.get_logger().warn(f"存關鍵幀失敗：{e!r}")
 
     def localize(self, gray, t_map_cam_vio, stamp) -> None:
         self.stats["attempts"] += 1

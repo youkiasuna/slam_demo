@@ -104,7 +104,7 @@ fi
 FREEZE_MAP="${FREEZE_MAP:-2}"
 FREEZE_MODE=all; [[ "$FREEZE_MAP" == 2 ]] && FREEZE_MODE=known
 start mapper.log python nav/live_mapper.py --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC" -p freeze_mode:=$FREEZE_MODE \
-  -p scan_match:="${SCAN_MATCH:-0}" -p scan_lap:="$([[ "${LAP_SCAN:-0}" == 1 ]] && echo true || echo false)"
+  -p scan_match:="${SCAN_MATCH:-0}" -p scan_lap:="$([[ "${LAP_SCAN:-0}" == 1 ]] && echo true || echo false)" -p depth_dump:="$RUN/nav_depth.npz" -p lap_dump:="$RUN/lap_records.npz"
 RELOC="${RELOC:-1}"   # 1：建圖圈存關鍵幀、導航時對建圖圈重新定位
 # 1：relocalizer 在 pixi 的 depth 環境跑（有 PyTorch），ORB 暴力比對用 GPU。CPU 版在 VIO 恢復期間每次全域比對
 # 685 ms、佔 4–6 核，GPU 版 22 ms（更新紀錄 025）
@@ -115,10 +115,10 @@ if [[ "$RELOC" == 1 && "$RELOC_GPU" == 1 ]]; then
   PIXI="$(command -v pixi || echo "$HOME/.pixi/bin/pixi")"
   start reloc.log env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE \
     "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python nav/relocalizer.py \
-    --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC" -p scan_anchor:="${SCAN_MATCH:-0}"
+    --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC" -p scan_anchor:="${SCAN_MATCH:-0}" -p keyframe_dump:="$RUN/lap_keyframes.pkl"
 elif [[ "$RELOC" == 1 ]]; then
   start reloc.log python nav/relocalizer.py --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC" -p gpu_match:=false \
-    -p scan_anchor:="${SCAN_MATCH:-0}"
+    -p scan_anchor:="${SCAN_MATCH:-0}" -p keyframe_dump:="$RUN/lap_keyframes.pkl"
 fi
 start pose_logger.log python tools/pose_logger.py --topic /slam/odom --type odometry \
   --out "$RUN/slam_base.tum" --stats "$RUN/pose_logger.json"

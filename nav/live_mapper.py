@@ -241,6 +241,14 @@ class LiveMapper(Node):
         # b42_s33 建圖圈地圖南半部和真值完全一致、北半部偏 0.22–0.54 m（迴環修正只量到 0.24 m、-2.5°，照距離線性分攤修不掉局部變形），
         # 導航時對這張地圖比對只會把車子對到錯的地方
         self.scan_lap = bool(self.declare_parameter("scan_lap", False).value)
+        # 離線分析用：凍結後每 depth_dump_period_s 秒存一張降取樣深度與估計的相機位姿（每 60 s 寫一次檔），空字串不存
+        self.depth_dump = self.declare_parameter("depth_dump", "").value
+        self.depth_dump_period = self.declare_parameter("depth_dump_period_s", 2.0).value
+        # 離線分析用：迴環修正時把建圖圈的深度紀錄（降取樣深度、位姿、走過距離）和修正量存檔，可以離線用不同參數重建地圖
+        self.lap_dump = self.declare_parameter("lap_dump", "").value
+        self.dump_items: list[tuple[float, np.ndarray, np.ndarray]] = []
+        self.last_dump = -math.inf
+        self.last_dump_write = time.monotonic()
         self.lap_ref = None
         self.lap_ref_t = -math.inf
         self.last_scan = -1e9
@@ -321,6 +329,11 @@ class LiveMapper(Node):
             self.last_scan = stamp_s
             self.scan_match(depth, t_map_cam, base, stamp)
         self.last_base_xy = base[:2, 3].copy()
+        if self.depth_dump and self.mapper.locked is not None and stamp_s - self.last_dump >= self.depth_dump_period:
+            self.last_dump = stamp_s
+            self.dump_items.append((stamp_s, record_depth(depth), t_map_cam))
+            if time.monotonic() - self.last_dump_write > 60.0:
+                self.write_depth_dump()
         if self.frozen:
             return
         # 凍結（鎖住建圖圈的格子）之後，只在位姿最近被確認過時才寫地圖（scan_match 2）：b40_s33 探索時 VIO 漂了 0.3–0.7 m、
@@ -341,6 +354,14 @@ class LiveMapper(Node):
             dist = self.record[-1][3] + float(np.linalg.norm(xy - self.record[-1][2])) if self.record else 0.0
             self.record.append((record_depth(depth), t_map_cam, xy, dist, stamp_s))
         self.history.maybe_snapshot(self.mapper, stamp_s, len(self.record))
+
+    def write_depth_dump(self) -> None:
+        self.last_dump_write = time.monotonic()
+        if not self.dump_items or self.intrinsics is None:
+            return
+        np.savez_compressed(self.depth_dump, stamps=np.array([d[0] for d in self.dump_items]),
+                            depth=np.stack([d[1] for d in self.dump_items]), t_map_cam=np.stack([d[2] for d in self.dump_items]),
+                            intrinsics=np.array(record_intrinsics(self.intrinsics)))
 
     def lap_reference(self, stamp_s: float):
         """建圖圈中比對用的參考：至少 3 s 前的地圖快照（不和剛畫的格子比，否則永遠是 0 修正），每 5 s 換一次。"""
@@ -496,6 +517,11 @@ class LiveMapper(Node):
         t0 = time.monotonic()
         self.recording = False
         total = max(self.record[-1][3], 1e-6)
+        if self.lap_dump:
+            np.savez_compressed(self.lap_dump, depth=np.stack([r[0] for r in self.record]),
+                                t_map_cam=np.stack([r[1] for r in self.record]), xy=np.stack([r[2] for r in self.record]),
+                                dist=np.array([r[3] for r in self.record]), stamps=np.array([r[4] for r in self.record]),
+                                intrinsics=np.array(self.intrinsics), loop=np.array(json.dumps(d)))
         rebuilt = OccupancyMapper(self.spec, self.mapper.params)
         replay_records(rebuilt, self.record, self.intrinsics, self.robot_radius,
                        lambda dist: partial_loop_correction(d["center"], d["shift_xy"], d["yaw"], min(dist / total, 1.0)))
@@ -528,6 +554,8 @@ def main() -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        if node.depth_dump:
+            node.write_depth_dump()
         node.destroy_node()
         rclpy.try_shutdown()
     return 0
