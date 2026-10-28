@@ -258,7 +258,8 @@ if [[ "$EXCITE" == 1 ]]; then
 fi
 nav2_ready() {  # bt_navigator 進入 active 才算就緒
   for _ in $(seq 1 60); do
-    ros2 lifecycle get /bt_navigator 2>/dev/null | grep -q "^active" && return 0
+    # ros2 CLI 偶爾一直等不到回應（b39_s77 的 service call、b47_s57 卡在 Nav2 重啟之後、到整次逾時都沒開始導航），都加上限
+    timeout 10 ros2 lifecycle get /bt_navigator 2>/dev/null | grep -q "^active" && return 0
     sleep 1
   done
   return 1
@@ -281,7 +282,7 @@ n_clock=$(timeout 20 ros2 topic info /clock 2>/dev/null | grep -oE "Publisher co
 if [[ "${n_clock:-0}" != 1 ]]; then
   echo "警告：/clock 有 ${n_clock:-?} 個發布者（應為 1），結果不可採用" | tee -a "$RUN/clock_publishers.txt"
 fi
-ros2 topic pub --once /vio_guard/nav_started std_msgs/msg/Empty "{}" > /dev/null 2>&1 || true
+timeout 20 ros2 topic pub --once /vio_guard/nav_started std_msgs/msg/Empty "{}" > /dev/null 2>&1 || true
 if [[ "${EXPLORE:-0}" == 1 ]]; then
   # 建圖圈後先探索房間內部（原地轉一圈補死角），再把補起來的格子鎖住、當成掃描比對的參考（更新紀錄 046）
   timeout 900 python nav/explore.py --out "$RUN/explore.json" 2>&1 | tail -1

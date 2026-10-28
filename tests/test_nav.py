@@ -794,7 +794,7 @@ def test_nav_nodes_have_no_undefined_names():
     assert rep.bad == []
 
 
-def test_wedge_escape_only_backs_along_own_track():
+def test_wedge_escape_triggers_after_stuck_and_tracks_own_path():
     from nav.vio_guard import WedgeEscape
     w = WedgeEscape(stuck_s=10.0, dist=0.15)
     # 朝 +y 開了 0.3 m 後停住（b35_s57：車角卡在障礙物角旁）
@@ -804,17 +804,31 @@ def test_wedge_escape_only_backs_along_own_track():
     for k in range(1, 120):
         w.on_pose(t + k * 0.1, 0.0, 0.0, math.pi / 2)
     assert not w.should_escape(t + 5.0, True)        # 還沒滿 10 s
-    assert w.should_escape(t + 11.0, True)
+    assert w.should_escape(t + 11.0, True) and w.came_from_behind()
     assert not w.should_escape(t + 11.0, False)      # 沒有執行中的目標
     w.escaped(t + 11.0)
     assert not w.should_escape(t + 12.0, True)       # 剛退過
-    # 原地轉到朝 +x 後卡住：剛走過的路在車子左側，不是正後方，不退
+    # 原地轉到朝 +x 後卡住：剛走過的路在車子左側，不是正後方（方向改由 escape_direction 依 costmap 決定）
     w2 = WedgeEscape(stuck_s=10.0, dist=0.15)
     for k in range(31):
         w2.on_pose(k * 0.1, 0.0, -0.3 + 0.01 * k, math.pi / 2)
     for k in range(1, 150):
         w2.on_pose(3.0 + k * 0.1, 0.0, 0.0, 0.0)
-    assert not w2.should_escape(18.0, True)
+    assert w2.should_escape(18.0, True) and not w2.came_from_behind()
+
+
+def test_escape_direction_moves_away_from_nearest_obstacle():
+    """卡住時：從正後方開過來、車後空的 → 倒退；否則往最近障礙物的反方向，那邊要空。"""
+    import numpy as np
+    from nav.vio_guard import escape_direction
+    front = np.array([[0.30, 0.0], [0.30, 0.1]])        # 車頭前 0.09 m（車身前緣 0.21）
+    back = np.array([[-0.30, 0.0], [-0.30, -0.1]])
+    assert escape_direction(front, (0.0, 0.0), 0.0, 0.15, came_from_behind=True) == -1
+    assert escape_direction(front, (0.0, 0.0), 0.0, 0.15, came_from_behind=False) == -1
+    assert escape_direction(back, (0.0, 0.0), 0.0, 0.15, came_from_behind=False) == 1
+    assert escape_direction(back, (0.0, 0.0), 0.0, 0.15, came_from_behind=True) == 1   # 車後被擋：改往前
+    assert escape_direction(np.vstack([front, back]), (0.0, 0.0), 0.0, 0.15, came_from_behind=False) == 0
+    assert escape_direction(np.empty((0, 2)), (0.0, 0.0), 0.0, 0.15, came_from_behind=False) == 0
 
 
 def test_corner_spin_indices_one_per_corner_in_order():

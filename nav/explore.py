@@ -165,9 +165,9 @@ def main() -> int:
         if "local" in state and lethal_within(state["local"], args.spin_clear):
             return "too_close"
         cmd = Twist()
-        t0 = node.now_s()
+        t0, wall_end = node.now_s(), time.monotonic() + 60.0   # 模擬時間停住時也會結束
         result = "succeeded"
-        while node.now_s() - t0 < 2 * math.pi / args.spin_rate:
+        while node.now_s() - t0 < 2 * math.pi / args.spin_rate and time.monotonic() < wall_end:
             rclpy.spin_once(node, timeout_sec=0.05)
             if node.guard_state != "ok":
                 result = "vio_failed"; break
@@ -185,8 +185,10 @@ def main() -> int:
 
     start = node.now_s()
     visited, log = [], []
+    failed_in_row = 0
     before = unknown_count(state["map"])
-    while len(visited) < args.max_views and node.now_s() - start < args.budget_s:
+    wall_end = time.monotonic() + 3 * args.budget_s   # 模擬比即時慢或停住時的上限
+    while len(visited) < args.max_views and node.now_s() - start < args.budget_s and time.monotonic() < wall_end:
         node.wait_until_healthy()
         for _ in range(10):   # 拿最新的地圖
             rclpy.spin_once(node, timeout_sec=0.05)
@@ -217,6 +219,12 @@ def main() -> int:
                 relock()
         node.get_logger().info(f"  → 導航 {entry['nav']}、原地轉 {entry.get('spin', '-')}")
         log.append(entry)
+        # 連續 2 個視點開不到就結束：車子多半停在窄處，再試只會越卡越深（b46_s42 最後 4 個視點都中止，
+        # 之後前 2 個目標 19 s 就規劃不出來，更新紀錄 048）
+        failed_in_row = 0 if r["status"] == "succeeded" else failed_in_row + 1
+        if failed_in_row >= 2:
+            node.get_logger().warn("連續 2 個視點開不到，結束探索")
+            break
     for _ in range(30):   # 等最後一圈整合進地圖
         rclpy.spin_once(node, timeout_sec=0.1)
     set_allow_unknown(True)   # run_nav_sim.sh 在 ALLOW_UNKNOWN=1 時開；探索只在這種設定下跑

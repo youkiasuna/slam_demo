@@ -228,6 +228,30 @@ def clearance_from(points, xy) -> float:
     return float(np.min(np.hypot(points[:, 0] - xy[0], points[:, 1] - xy[1])))
 
 
+def sweep_clear(points, xy, yaw: float, dist: float, direction: int, body: float = 0.21, half_width: float = 0.19,
+                margin: float = 0.03) -> bool:
+    """往前（direction 1）或往後（−1）移 dist 公尺時車身掃過的矩形內沒有致命格。"""
+    return rear_clear(points, xy, yaw if direction < 0 else yaw + math.pi, dist, body, half_width, margin)
+
+
+def escape_direction(points, xy, yaw: float, dist: float, came_from_behind: bool) -> int:
+    """卡住時往哪裡移（1 前進、−1 倒退、0 不動）。從正後方開過來、車後是空的就沿原路倒退（043）；
+    否則看 local costmap 上最近的致命格在車頭還是車尾那一側，往反方向移，那個方向掃過的矩形要是空的。
+    探索原地轉完或中止的導航停在障礙物旁時，車後常沒有剛走過的軌跡，043 的條件從不成立
+    （b46_s57 探索後第一個目標 19 s 規劃不出來、沒有觸發脫困，更新紀錄 048）。"""
+    import numpy as np
+
+    if came_from_behind and sweep_clear(points, xy, yaw, dist, -1):
+        return -1
+    if len(points) == 0:
+        return 0
+    d = np.asarray(points) - np.asarray(xy)
+    k = int(np.argmin(np.hypot(d[:, 0], d[:, 1])))
+    ahead = d[k, 0] * math.cos(yaw) + d[k, 1] * math.sin(yaw) > 0.0
+    direction = -1 if ahead else 1
+    return direction if sweep_clear(points, xy, yaw, dist, direction) else 0
+
+
 def rear_clear(points, xy, yaw: float, dist: float, body_back: float = 0.21, half_width: float = 0.19,
                margin: float = 0.03) -> bool:
     """往後退 dist 公尺時車尾掃過的矩形（車子座標 x ∈ [−body_back − dist − margin, 0]、|y| ≤ half_width）內沒有致命格。"""
@@ -287,8 +311,9 @@ class WedgeEscape:
         return False
 
     def should_escape(self, t: float, goal_active: bool) -> bool:
+        """方向由 escape_direction 決定（不再只限從正後方開過來）。"""
         return (goal_active and self.ref is not None and t - self.ref[0] >= self.stuck_s
-                and t - self.last_escape >= self.min_interval and self.came_from_behind())
+                and t - self.last_escape >= self.min_interval)
 
     def escaped(self, t: float) -> None:
         self.last_escape = t
@@ -463,6 +488,7 @@ class VioGuard(Node):
         self.backup_m = g("backup_m")
         self.backup_window = None   # (開始, 結束) 時間；None 表示不倒退
         self.wedge = WedgeEscape(stuck_s=g("wedge_stuck_s"), dist=g("wedge_backup_m"))
+        self.escape_dir = -1
         self.wedge_on = g("wedge_stuck_s") > 0 and g("wedge_backup_m") > 0
         self.escape_until = None   # 正在倒退脫困時：結束時間
         self.escapes = 0
@@ -658,7 +684,7 @@ class VioGuard(Node):
         elif self.escape_until is not None:
             if t < self.escape_until:
                 cmd = Twist()
-                cmd.linear.x = -0.05
+                cmd.linear.x = 0.05 * self.escape_dir
                 self.detector.add_cmd(t, 0.05)
                 self.slow_detector.add_cmd(t, 0.05)
                 self.send(cmd)
@@ -670,13 +696,14 @@ class VioGuard(Node):
             cm, (x, y, yaw) = self.local_costmap, self.wedge.pose
             pts = (lethal_points(cm.data, cm.info.width, cm.info.height, cm.info.resolution,
                                  (cm.info.origin.position.x, cm.info.origin.position.y)) if cm is not None else [])
-            if rear_clear(pts, (x, y), yaw, self.wedge.dist):
+            self.escape_dir = escape_direction(pts, (x, y), yaw, self.wedge.dist, self.wedge.came_from_behind())
+            if self.escape_dir != 0:
                 self.escapes += 1
                 self.escape_until = t + self.wedge.dist / 0.05
-                self.get_logger().warn(f"導航中 {self.wedge.stuck_s:.0f} 秒沒有移動：沿剛開過來的路倒退 {self.wedge.dist:.2f} m 脫困"
-                                       f"（第 {self.escapes} 次）")
+                self.get_logger().warn(f"導航中 {self.wedge.stuck_s:.0f} 秒沒有移動：{'倒退' if self.escape_dir < 0 else '前進'} "
+                                       f"{self.wedge.dist:.2f} m 脫困（第 {self.escapes} 次）")
             else:
-                self.wedge.escaped(t)   # 車後有障礙物：這次不退，min_interval 後再看
+                self.wedge.escaped(t)   # 前後都有障礙物：這次不動，min_interval 後再看
 
     def trigger(self, reason: str) -> None:
         self.faults += 1
@@ -759,7 +786,7 @@ def main() -> int:
     except KeyboardInterrupt:
         pass
     finally:
-        node.get_logger().info(f"失效次數 {node.faults}，正常導航中啟用靜止提示 {node.drift_hints} 次，倒退脫困 {node.escapes} 次")
+        node.get_logger().info(f"失效次數 {node.faults}，正常導航中啟用靜止提示 {node.drift_hints} 次，脫困（前進或倒退） {node.escapes} 次")
         node.destroy_node()
         rclpy.try_shutdown()
     return 0
