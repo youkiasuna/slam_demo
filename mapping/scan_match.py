@@ -53,6 +53,9 @@ class MatchResult:
     inliers: int         # 最佳解下距離 < 2σ 的點數
     points: int
     min_drop: float      # 最佳解往各方向偏一點時，分數掉的最小比例
+    perp_drop: float = 0.0   # 垂直於最平坦方向的分數下降（只看到一面牆時，垂直牆的方向仍可觀）
+    axis: float = 0.0        # 最平坦（不可觀）的平移方向（rad）
+    rot_drop: float = 0.0    # 轉 ±probe_deg 時的分數下降
 
     @property
     def shift(self) -> float:
@@ -177,13 +180,30 @@ def match(field: LikelihoodField, pts: np.ndarray, center, p: ScanMatchParams) -
               for t in np.arange(8) * math.pi / 4]
     probes += [score(fx, fy, a + math.radians(sign * p.probe_deg)) for sign in (-1, 1)]
     min_drop = (s - max(probes)) / s if s > 0 else 0.0
+    drops = [(s - v) / s if s > 0 else 0.0 for v in probes]
+    along = [min(drops[k], drops[k + 4]) for k in range(4)]    # 0°、45°、90°、135° 這 4 個軸，兩個方向都要掉
+    k0 = int(np.argmin(along))
+    perp_drop, axis, rot_drop = along[(k0 + 2) % 4], k0 * math.pi / 4, min(drops[8:])
     d = field.dist
     q = transform(pts, center, fx, fy, a)
     res = field.spec.resolution
     j = np.clip(np.floor((q[:, 0] - field.spec.origin_xy[0]) / res).astype(np.int64), 0, d.shape[1] - 1)
     i = np.clip(np.floor((q[:, 1] - field.spec.origin_xy[1]) / res).astype(np.int64), 0, d.shape[0] - 1)
     inliers = int((d[i, j] < 2 * p.sigma).sum())
-    return MatchResult(fx, fy, a, s, score(0.0, 0.0, 0.0), inliers, len(pts), min_drop)
+    return MatchResult(fx, fy, a, s, score(0.0, 0.0, 0.0), inliers, len(pts), min_drop, perp_drop, axis, rot_drop)
+
+
+def observable_correction(r: MatchResult, min_drop: float):
+    """只取可觀的分量（更新紀錄 050）：各方向都夠尖 → 整個修正；只有一個軸平坦（只看到一面牆）→ 平移只留垂直那個軸的分量，
+    旋轉夠尖才留；兩個軸都平坦 → None。b50_s3 的 225 次比對有 96 次因為退化整個不用，其中有估計位姿差 0.25 m、
+    垂直牆的方向明明對得上的。"""
+    if r.min_drop >= min_drop:
+        return r.dx, r.dy, r.dyaw
+    if r.perp_drop < min_drop:
+        return None
+    nx, ny = -math.sin(r.axis), math.cos(r.axis)
+    k = r.dx * nx + r.dy * ny
+    return k * nx, k * ny, (r.dyaw if r.rot_drop >= min_drop else 0.0)
 
 
 def correction_matrix(r: MatchResult, center) -> np.ndarray:

@@ -287,3 +287,16 @@ def test_mark_free_disk_override_clears_locked_phantom():
     assert (m.grid()[near] == FREE).all()
     m.integrate(np.full((48, 64), np.nan, np.float32), (50.0, 50.0, 32.0, 24.0), np.eye(4))   # 之後的整合不會還原
     assert (m.grid()[near] == FREE).all()
+
+
+def test_observable_correction_keeps_only_perpendicular_to_single_wall():
+    """只看到一面牆（x = 3 的牆，沿 y）時估計位姿偏 (0.1, 0.1)：整體退化，但垂直牆的 x 分量可觀 → 只修 x。"""
+    from mapping.scan_match import match, observable_correction, transform
+    field, occ_xy, p = _room_field()
+    c = np.array([0.5, 0.8])
+    wall = occ_xy[(occ_xy[:, 0] > 2.9) & (np.abs(occ_xy[:, 1]) < 1.0)]
+    wall = wall + np.random.default_rng(1).normal(0.0, 0.01, wall.shape)
+    r = match(field, transform(wall, c, 0.1, 0.1, 0.0), c, p)
+    assert r.min_drop < 0.02 and r.perp_drop > 0.1
+    dx, dy, _ = observable_correction(r, 0.1)
+    assert abs(dx + 0.1) < 0.03 and abs(dy) < 1e-9

@@ -917,3 +917,51 @@ def test_scan_anchor_candidate_puts_base_at_prior_with_predicted_heading():
     t_map_base = cand @ t_odom_base
     assert np.allclose(t_map_base[:2, 3], (1.0, 2.0))
     assert math.isclose(cam_heading(cand @ t_odom_cam), 1.2, abs_tol=1e-9)
+
+
+def test_posegraph_corrections_and_interpolation():
+    """平面修正：correction2 把 before 移到 after；依時間內插（含角度跨 ±π）。"""
+    import math
+    from nav.posegraph import correction2, correction_matrix2, interpolate_corrections, wrap
+    before, after = np.array([1.0, 2.0, 0.3]), np.array([1.4, 1.7, 0.5])
+    c = correction2(before, after)
+    m = correction_matrix2(c)
+    p = m @ np.array([before[0], before[1], 0.0, 1.0])
+    assert np.allclose(p[:2], after[:2]) and math.isclose(wrap(before[2] + c[2]), after[2])
+    nodes = np.array([[0.0, 0.0, 0.0, math.pi - 0.1], [10.0, 1.0, -1.0, -math.pi + 0.1]])
+    mid = interpolate_corrections(nodes[:, 0], nodes[:, 1:], 5.0)
+    assert np.allclose(mid[:2], [0.5, -0.5]) and abs(abs(mid[2]) - math.pi) < 1e-9
+    assert np.allclose(interpolate_corrections(nodes[:, 0], nodes[:, 1:], -3.0)[:2], [0.0, 0.0])
+
+
+def test_posegraph_loop_edge_pulls_middle_back():
+    """正方形一圈，VIO 每段航向多偏 4°（漂移不均勻集中在轉彎）：只有里程時中間節點偏很多；
+    加上「中途節點對起點附近」的迴環邊與終點的迴環量測後，優化結果比線性分攤更接近真值。"""
+    import math
+    from nav.posegraph import optimize, rel2
+    true = []
+    for side in range(4):
+        for k in range(5):
+            yaw = side * math.pi / 2
+            base = [(0, 0), (2, 0), (2, 2), (0, 2)][side]
+            true.append(np.array([base[0] + 0.4 * k * math.cos(yaw), base[1] + 0.4 * k * math.sin(yaw), yaw]))
+    true.append(np.array([0.0, 0.0, 2 * math.pi]))
+    true = np.array(true)
+    meas = [rel2(true[k], true[k + 1]) for k in range(len(true) - 1)]
+    est = [true[0].copy()]
+    for k, m in enumerate(meas):
+        m = m.copy()
+        if k % 5 == 4:
+            m[2] += math.radians(4.0)          # 轉彎時航向誤差
+        a = est[-1]
+        c, s = math.cos(a[2]), math.sin(a[2])
+        est.append(np.array([a[0] + c * m[0] - s * m[1], a[1] + s * m[0] + c * m[1], a[2] + m[2]]))
+    est = np.array(est)
+    w_odo, w_loop = np.array([1.0, 1.0, 3.0]), np.array([3.0, 3.0, 9.0])
+    edges = [(k, k + 1, rel2(est[k], est[k + 1]), w_odo) for k in range(len(est) - 1)]
+    edges += [(0, len(est) - 1, rel2(true[0], true[-1]), w_loop),      # 迴環量測：終點回到起點
+              (0, 10, rel2(true[0], true[10]), w_loop)]               # 對角那點也看得到起點
+    opt = optimize(est.copy(), edges, fixed=0)
+    err_est = np.hypot(*(est[:, :2] - true[:, :2]).T).max()
+    err_opt = np.hypot(*(opt[:, :2] - true[:, :2]).T).max()
+    assert err_opt < 0.5 * err_est

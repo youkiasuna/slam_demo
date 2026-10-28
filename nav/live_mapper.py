@@ -58,7 +58,9 @@ from tf2_ros import Buffer, TransformException, TransformListener
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mapping.occupancy import GridSpec, MapperParams, OccupancyMapper  # noqa: E402
-from mapping.scan_match import LikelihoodField, ScanMatchParams, correction_matrix, match, scan_points  # noqa: E402
+from mapping.scan_match import (LikelihoodField, ScanMatchParams, correction_matrix, match, observable_correction,  # noqa: E402
+                                scan_points)
+from nav.posegraph import correction_matrix2, interpolate_corrections  # noqa: E402
 from nav.slam_tf_bridge import matrix_to_quat, partial_loop_correction, quat_to_matrix, se3, yaw_of  # noqa: E402
 
 RECORD_STRIDE = 4   # 迴環重建用的深度降取樣倍數
@@ -78,13 +80,13 @@ def record_intrinsics(intrinsics: tuple[float, float, float, float]) -> tuple[fl
 
 def replay_records(mapper: OccupancyMapper, records, intrinsics, robot_radius: float, correction=None) -> None:
     """把降取樣深度紀錄 (深度, T_map_cam, base xy, 走過距離, 時間戳) 整合進 mapper。
-    correction(dist) 回傳要左乘到位姿上的修正（迴環用）；None 表示不修正。"""
+    correction(dist, stamp) 回傳要左乘到位姿上的修正（迴環用）；None 表示不修正。"""
     params = mapper.params
     mapper.params = dataclasses.replace(params, pixel_stride=max(1, params.pixel_stride // RECORD_STRIDE))
     intr = record_intrinsics(intrinsics)
     try:
-        for depth, t_map_cam, xy, dist, _stamp in records:
-            c = np.eye(4) if correction is None else correction(dist)
+        for depth, t_map_cam, xy, dist, stamp in records:
+            c = np.eye(4) if correction is None else correction(dist, stamp)
             mapper.integrate(depth.astype(np.float32), intr, c @ t_map_cam)
             q = c @ np.array([xy[0], xy[1], 0.0, 1.0])
             mapper.mark_free_disk((q[0], q[1]), robot_radius)
@@ -229,6 +231,7 @@ class LiveMapper(Node):
         self.scan_min_points = self.declare_parameter("scan_match_min_points", 30).value
         self.scan_min_inliers = self.declare_parameter("scan_match_min_inliers", 25).value
         self.scan_min_drop = self.declare_parameter("scan_match_min_drop", 0.1).value
+        self.scan_partial = bool(self.declare_parameter("scan_match_partial", False).value)   # 只修可觀的分量（050）
         self.scan_agree_n = self.declare_parameter("scan_match_agree_n", 3).value
         self.scan_agree_s = self.declare_parameter("scan_match_agree_window_s", 3.0).value
         self.scan_agree_m = self.declare_parameter("scan_match_agree_m", 0.06).value
@@ -391,13 +394,22 @@ class LiveMapper(Node):
         st["tried"] += 1
         st["ms"] += 1e3 * (time.monotonic() - t0)
         ok = scan_ok(r, self.scan_min_points, self.scan_min_inliers, self.scan_min_drop)
+        partial = False
+        if (not ok and self.scan_partial and r is not None and r.points >= self.scan_min_points
+                and r.inliers >= self.scan_min_inliers and r.score > r.score_zero):
+            # 只有一個軸平坦（只看到一面牆）：用垂直那個軸的分量（mapping/scan_match.observable_correction）
+            obs = observable_correction(r, self.scan_min_drop)
+            if obs is not None:
+                r = dataclasses.replace(r, dx=obs[0], dy=obs[1], dyaw=obs[2])
+                ok = partial = True
         yaw = yaw_of(base[:3, :3])
         if r is not None:
             # 分析用：每次比對都記錄（離線和真值比較，scan_match 1 時用來決定門檻）
             self.get_logger().info(
                 f"掃描比對 t={stamp_s:.2f} 位置 ({here[0]:+.3f}, {here[1]:+.3f}, {yaw:+.4f}) "
                 f"修正 ({r.dx:+.3f}, {r.dy:+.3f}, {math.degrees(r.dyaw):+.2f}°) 分數 {r.score:.3f}/{r.score_zero:.3f} "
-                f"內點 {r.inliers}/{r.points} 尖度 {r.min_drop:.3f} {'通過' if ok else '不通過'}")
+                f"內點 {r.inliers}/{r.points} 尖度 {r.min_drop:.3f}/{r.perp_drop:.3f} "
+                f"{'部分通過' if partial else ('通過' if ok else '不通過')}")
         if not ok:
             return
         st["ok"] += 1
@@ -523,12 +535,20 @@ class LiveMapper(Node):
                                 dist=np.array([r[3] for r in self.record]), stamps=np.array([r[4] for r in self.record]),
                                 intrinsics=np.array(self.intrinsics), loop=np.array(json.dumps(d)))
         rebuilt = OccupancyMapper(self.spec, self.mapper.params)
-        replay_records(rebuilt, self.record, self.intrinsics, self.robot_radius,
-                       lambda dist: partial_loop_correction(d["center"], d["shift_xy"], d["yaw"], min(dist / total, 1.0)))
+        if "keyframes" in d:
+            # 位姿圖（relocalizer 的 loop_posegraph）：各關鍵幀的修正依時間內插到每張深度（更新紀錄 050）
+            nodes = np.array(d["keyframes"], float)
+            nodes = nodes[np.argsort(nodes[:, 0])]
+            correction = lambda _dist, stamp: correction_matrix2(interpolate_corrections(nodes[:, 0], nodes[:, 1:], stamp))
+        else:
+            correction = lambda dist, _stamp: partial_loop_correction(d["center"], d["shift_xy"], d["yaw"],
+                                                                      min(dist / total, 1.0))
+        replay_records(rebuilt, self.record, self.intrinsics, self.robot_radius, correction)
         self.mapper.logodds, self.mapper.frames = rebuilt.logodds, rebuilt.frames
         self.history.clear()   # 修正前的快照不能再用來回滾
         self.lap_ref = None
-        self.get_logger().info(f"迴環修正：用 {len(self.record)} 張深度重建地圖（{time.monotonic() - t0:.1f} s）")
+        self.get_logger().info(f"迴環修正：用 {len(self.record)} 張深度重建地圖（{'位姿圖' if 'keyframes' in d else '線性分攤'}，"
+                               f"{time.monotonic() - t0:.1f} s）")
         self.record = []
         self.publish_map()
 
