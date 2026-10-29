@@ -94,5 +94,7 @@ def test_goal_marker_hidden_from_robot_cameras(tmp_path):
     assert flags == {gw.MARKER_VISIBILITY_FLAG} and len(masks) == 2
     assert all(mask & gw.MARKER_VISIBILITY_FLAG == 0 for mask in masks)
     assert "goal_marker_xy" in m
+    names = {v.get("name") for v in root.findall(".//model[@name='goal_marker']//visual")}
+    assert names == {"disk", "shaft", "head_l", "head_r"}   # 圓盤是位置、箭頭是朝向（更新紀錄 053）
     plain = gw.generate_world(tmp_path / "plain", seed=3)
     assert ET.parse(plain["files"]["sdf"]).getroot().find(".//model[@name='goal_marker']") is None

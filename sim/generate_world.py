@@ -116,9 +116,10 @@ SENSOR_VISIBILITY_MASK = 0xFFFFFFFF & ~MARKER_VISIBILITY_FLAG   # 機器人相�
 
 
 def _add_goal_marker(world: ET.Element, xy) -> None:
-    """互動模式的目標標記（更新紀錄 051）：在 Gazebo 畫面用平移工具拖到想去的地方，nav/goal_marker.py 讀它的位置送給 Nav2。
-    紅色扁圓盤、沒有碰撞（車子開過去不會撞）、不受重力（拖到哪就停在哪）；visual 的 visibility_flags 讓機器人的
-    RGB / 深度相機看不到它（相機的 visibility_mask 不含這個位元），不影響 SLAM 與避障，只有 Gazebo 畫面看得到。"""
+    """互動模式的目標標記（更新紀錄 051、053）：紅色圓盤是目標位置、黃色箭頭是目標朝向（車頭方向）。
+    Gazebo 畫面的「目標箭頭」外掛（sim/gui_plugins/goal_arrow）拉箭頭時把它移到目標的位姿，RViz 指定的目標也由
+    nav/goal_marker.py 移過來，所以畫面上看得到目前的目標。沒有碰撞（車子開過去不會撞）、不受重力；visual 的
+    visibility_flags 讓機器人的 RGB / 深度相機看不到它（相機的 visibility_mask 不含這個位元），不影響 SLAM 與避障。"""
     model = _sub(world, "model", name="goal_marker")
     _sub(model, "pose", _fmt((xy[0], xy[1], 0.004, 0, 0, 0)))
     link = _sub(model, "link", name="link")
@@ -128,11 +129,16 @@ def _add_goal_marker(world: ET.Element, xy) -> None:
     inertia = _sub(inertial, "inertia")
     for tag in ("ixx", "iyy", "izz"):
         _sub(inertia, tag, "1e-5")
-    for name, geom, size, rgba in (("disk", "cylinder", (0.15, 0.006), (0.9, 0.1, 0.1)),
-                                   ("arrow", "box", (0.18, 0.04, 0.008), (1.0, 1.0, 1.0))):
+    red, yellow = (0.9, 0.1, 0.1), (1.0, 0.85, 0.0)
+    tip, bar, w = 0.6, 0.24, 0.08    # 箭頭長 0.6 m（整個房間的視角也看得到）、尖端兩支斜桿長 0.24、各 45°
+    head = bar / 2 * math.sqrt(0.5)  # 斜桿中心離尖端的 x / y
+    for name, geom, size, pose, rgba in (
+            ("disk", "cylinder", (0.15, 0.006), (0, 0, 0, 0), red),
+            ("shaft", "box", (tip - 0.02, w, 0.008), (tip / 2 - 0.01, 0, 0.004, 0), yellow),
+            ("head_l", "box", (bar, w, 0.008), (tip - head, head, 0.004, 3 * math.pi / 4), yellow),
+            ("head_r", "box", (bar, w, 0.008), (tip - head, -head, 0.004, -3 * math.pi / 4), yellow)):
         visual = _sub(link, "visual", name=name)
-        if name == "arrow":
-            _sub(visual, "pose", _fmt((0.06, 0, 0.004, 0, 0, 0)))
+        _sub(visual, "pose", _fmt((*pose[:3], 0, 0, pose[3])))
         g = _sub(_sub(visual, "geometry"), geom)
         if geom == "cylinder":
             _sub(g, "radius", f"{size[0]:g}")
@@ -143,11 +149,6 @@ def _add_goal_marker(world: ET.Element, xy) -> None:
         _sub(material, "ambient", _fmt((*rgba, 1)))
         _sub(material, "diffuse", _fmt((*rgba, 1)))
         _sub(visual, "visibility_flags", str(MARKER_VISIBILITY_FLAG))
-    # 自己的位姿話題 /model/goal_marker/pose（世界座標）：dynamic_pose/info 橋接成 TFMessage 時模型名稱會掉，認不出哪個是標記
-    plugin = _sub(model, "plugin", filename="gz-sim-pose-publisher-system", name="gz::sim::systems::PosePublisher")
-    for tag, text in (("publish_model_pose", "true"), ("publish_link_pose", "false"), ("publish_nested_model_pose", "false"),
-                      ("use_pose_vector_msg", "false"), ("update_frequency", "10")):
-        _sub(plugin, tag, text)
     for sensor in world.findall("./model[@name='rover']/link[@name='camera_link']/sensor"):
         camera = sensor.find("camera")
         if camera is not None:

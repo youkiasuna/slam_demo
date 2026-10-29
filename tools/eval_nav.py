@@ -54,17 +54,23 @@ def evaluate(truth: np.ndarray, manifest: dict, goals: list[dict], stride: int =
     clearances = np.array([clearance(footprint_points(truth[k, 1], truth[k, 2], yaw[k]), manifest)
                            for k in range(0, len(truth), stride)])
     per_goal = []
+    replaced = [g for g in goals if g["status"] == "replaced"]   # 互動模式被新目標取代的，不算成敗（更新紀錄 053）
+    goals = [g for g in goals if g["status"] != "replaced"]
     for g in goals:
         k = int(np.clip(np.searchsorted(truth[:, 0], g["end_s"]), 0, len(truth) - 1))
         err = float(math.dist(truth[k, 1:3], g["goal"]))
-        per_goal.append({"goal": g["goal"], "status": g["status"], "duration_s": round(g["end_s"] - g["start_s"], 2),
-                         "goal_error_m": round(err, 3)})
+        item = {"goal": g["goal"], "status": g["status"], "duration_s": round(g["end_s"] - g["start_s"], 2),
+                "goal_error_m": round(err, 3)}
+        if "goal_yaw" in g:   # 互動模式指定了朝向
+            item["yaw_error_deg"] = round(math.degrees(abs(math.remainder(yaw[k] - g["goal_yaw"], 2 * math.pi))), 1)
+        per_goal.append(item)
     return {
         "collision_samples": int((clearances < 0).sum()),
         "samples_checked": int(len(clearances)),
         "min_clearance_m": float(clearances.min()),
         "goals_succeeded": sum(g["status"] == "succeeded" for g in goals),
         "goals_total": len(goals),
+        "goals_replaced": len(replaced),
         "goals_within_0p2m": sum(p["goal_error_m"] <= 0.2 for p in per_goal),
         "goals": per_goal,
         "path_length_m": float(np.linalg.norm(np.diff(truth[:, 1:3], axis=0), axis=1).sum()),

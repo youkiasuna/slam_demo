@@ -1,0 +1,5 @@
+<RCC>
+  <qresource prefix="GoalArrow/">
+    <file>GoalArrow.qml</file>
+  </qresource>
+</RCC>

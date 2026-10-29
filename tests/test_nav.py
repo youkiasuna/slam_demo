@@ -967,28 +967,38 @@ def test_posegraph_loop_edge_pulls_middle_back():
     assert err_opt < 0.5 * err_est
 
 
-def test_marker_tracker_sends_only_after_drag_settles():
-    """第一筆當基準不送；拖曳途中（還在動）不送；停住 1 s、離上個目標 > 0.15 m 才送；小抖動不再送。"""
-    from nav.goal_marker import MarkerTracker
-    tr = MarkerTracker(min_move_m=0.15, stable_s=1.0)
-    assert tr.update(0.0, -2.8, -2.0, 0.0) is None              # 基準（啟動時的位置）
-    for k in range(10):                                          # 拖曳中
-        assert tr.update(0.1 * k + 0.1, -2.8 + 0.2 * k, -2.0, 0.0) is None
-    assert tr.update(1.5, -1.0, -2.0, 0.0) is None               # t = 1.0 起停在 (−1.0, −2.0)
-    assert tr.update(1.9, -1.0, -2.0, 0.0) is None
-    assert tr.update(2.1, -1.0, -2.0, 0.0) == (-1.0, -2.0, 0.0)  # 停住 1.1 s
-    assert tr.update(5.0, -1.01, -2.0, 0.0) is None              # 小抖動
-    assert tr.update(9.0, -1.05, -2.0, 0.0) is None              # 離上個目標 < 0.15 m
+def test_goal_arrow_yaw_ignores_roll_pitch():
+    """目標箭頭只取 yaw：四元數帶了 roll / pitch（例如在 Gazebo 傾斜了標記）也只留繞 z 的朝向。"""
+    from types import SimpleNamespace
+    from scipy.spatial.transform import Rotation
+    from nav.goal_marker import yaw_of
+    for yaw in (0.0, 1.2, -2.5, 3.1):
+        x, y, z, w = Rotation.from_euler("ZYX", [yaw, 0.3, -0.2]).as_quat()
+        assert yaw_of(SimpleNamespace(x=x, y=y, z=z, w=w)) == pytest.approx(yaw, abs=1e-9)
+
+
+def test_evaluate_skips_replaced_goals_and_reports_yaw():
+    """互動模式：被新目標取代的不算成敗；指定朝向的目標回報到點朝向誤差。"""
+    truth = np.zeros((11, 8))
+    truth[:, 0] = np.arange(11.0)
+    truth[:, 1] = -2.0
+    truth[:, 2] = -2.0
+    truth[:, 6], truth[:, 7] = math.sin(0.25), math.cos(0.25)   # yaw 0.5 rad
+    goals = [{"goal": [1.0, 1.0], "status": "replaced", "start_s": 0.0, "end_s": 3.0},
+             {"goal": [-2.0, -2.0], "goal_yaw": 0.4, "status": "succeeded", "start_s": 3.0, "end_s": 10.0}]
+    report = eval_nav.evaluate(truth, MANIFEST, goals, stride=1)
+    assert report["goals_total"] == 1 and report["goals_replaced"] == 1 and report["goals_succeeded"] == 1
+    assert report["goals"][0]["yaw_error_deg"] == pytest.approx(math.degrees(0.1), abs=0.1)
 
 
 def test_goal_marker_node_constructs(tmp_path):
     """GoalMarker 節點建得起來（屬性名稱不能和 rclpy Node 的唯讀屬性撞名，例如 handle），一開始就寫出空的結果檔。"""
     import json
     import rclpy
-    from nav.goal_marker import GoalMarker, MarkerTracker
+    from nav.goal_marker import GoalMarker
     rclpy.init()
     try:
-        node = GoalMarker(tmp_path / "goals.json", MarkerTracker(), "/sim/goal_marker")
+        node = GoalMarker(tmp_path / "goals.json", "/sim/goal_arrow")
         assert json.loads((tmp_path / "goals.json").read_text())["results"] == []
         node.destroy_node()
     finally:
