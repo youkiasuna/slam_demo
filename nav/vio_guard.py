@@ -448,16 +448,21 @@ class VioGuard(Node):
         self.declare_parameter("rotating_hint", True)         # 原地轉時發布 /ov_msckf/rotating_hint（RotatingTracker）
         self.declare_parameter("still_drift_mps", 0.03)       # 正常導航中靜止時 VIO 速度超過這個值就啟用靜止提示
         self.declare_parameter("recover_timeout_s", 120.0)   # 恢復期間這麼久沒重新錨定，就再重啟一次 OpenVINS（要夠掃描一圈）
-        self.declare_parameter("scan_after_s", 8.0)
+        # 掃描節奏（更新紀錄 052）：VIO 回來到錨定的中位數 24 s，大多在等轉到 45° 的方向差（8 s + 兩步 × 5.3 s）；
+        # 靜止初始化只要 1.5 s，等待從 8 s 降到 4 s、每步停 4 s 降到 2.5 s（重新定位改成每 0.5 s 一次，每步仍有好幾個視角）
+        self.declare_parameter("scan_after_s", 4.0)
         self.declare_parameter("scan_turn_s", 1.3)
         self.declare_parameter("scan_rate", 0.4)            # rad/s；每次約 30°
-        self.declare_parameter("scan_pause_s", 4.0)
+        self.declare_parameter("scan_pause_s", 2.5)
         self.declare_parameter("scan_steps", 12)
         self.declare_parameter("blind_scan_after_s", 15.0)   # 重啟後這麼久 VIO 還沒輸出就直接掃描
         # 原地掃描前要求車身旋轉半徑（矩形半對角線 0.27 m）+ 餘量內沒有障礙物。掃描指令直接發 /cmd_vel、不經過
         # collision monitor：b16/b17 換場景的接觸樣本大多（215/329、625/670、100/100）發生在恢復期間（更新紀錄 024）
         self.declare_parameter("scan_clearance_m", 0.32)
         self.declare_parameter("escalate_noscan_after", 1)   # 不能掃描的恢復連續幾次沒錨定後改用慢速掃描（chained_scan_decision）
+        # 不能掃描（旁邊有障礙物）時，VIO 回來這麼久還沒錨定就在同一次恢復裡改用慢速掃描，不等 recover_timeout_s 重啟 OpenVINS。
+        # 只有一個視角時方向差到不了、ORB 常對不上：interactive3_s33、b51_s33 都等滿 120 s 才重啟改慢速掃描，之後 13–17 s 就錨定
+        self.declare_parameter("noscan_escalate_s", 20.0)
         # 恢復期間新的 VIO 位置漂超過這個值（車子只停著或原地轉）就再重啟（RecoveryDrift）。
         # b22、b25 其他的恢復最多漂 0.26 m；錨定錯、錨定後 3 s 內又失效的 2 次是 0.56、1.01 m（更新紀錄 028）
         self.declare_parameter("recover_drift_m", 0.3)
@@ -501,6 +506,8 @@ class VioGuard(Node):
         self.chain_scan_allowed = True   # 這串恢復第一次失效時的掃描判斷（連續重啟時沿用）
         self.chain_noscan = 0
         self.escalate_after = int(g("escalate_noscan_after"))
+        self.noscan_escalate_s = g("noscan_escalate_s")
+        self.escalated_t = None
         self.recover_drift_m = g("recover_drift_m")
         self.recov_drift = RecoveryDrift()
         self.drifted = 0.0   # 恢復期間偵測到的新 VIO 漂移（> 0 時下一個 tick 重啟）
@@ -605,7 +612,12 @@ class VioGuard(Node):
                 self.rot_pub.publish(Bool(data=self.rotating.rotating(self.now())))
 
     def on_goal_status(self, msg: GoalStatusArray) -> None:
-        self.goal_active = any(s.status == GoalStatus.STATUS_EXECUTING for s in msg.status_list)
+        active = any(s.status == GoalStatus.STATUS_EXECUTING for s in msg.status_list)
+        if active and not self.goal_active:
+            # 目標剛開始：「多久沒移動」從現在算。互動模式車子停著等使用者指定目標，目標一送出就被當成卡住、往前衝 0.15 m
+            # （interactive3_s33，更新紀錄 052）
+            self.wedge.ref = None
+        self.goal_active = active
 
     def on_cmd(self, msg: Twist) -> None:
         if self.state != "ok" or self.escape_until is not None:
@@ -646,6 +658,12 @@ class VioGuard(Node):
                 if b0 <= t < b1:
                     cmd.linear.x = -self.backup_m / (b1 - b0)
                 scan_t0 = b1   # 倒退完才開始掃描的時間軸
+            if (not self.scan_allowed and self.vio_back is not None and self.noscan_escalate_s > 0
+                    and t - self.vio_back > self.noscan_escalate_s):
+                self.scan_allowed, self.scan_slow, self.escalated_t = True, True, t
+                self.get_logger().warn(f"不能掃描的恢復 VIO 回來 {self.noscan_escalate_s:.0f} 秒還沒錨定：改用慢速原地掃描")
+            if self.escalated_t is not None:
+                scan_t0 = max(scan_t0, self.escalated_t - self.scan[0])   # 改成掃描的當下就開始轉
             if self.scan_allowed and t >= scan_t0:
                 vio_back = None if self.vio_back is None else max(self.vio_back, scan_t0)
                 scan = self.scan
@@ -724,6 +742,7 @@ class VioGuard(Node):
         self.backup_window = None
         self.scan_allowed = True
         self.scan_slow = False
+        self.escalated_t = None
         if chained:
             self.scan_allowed, self.scan_slow, self.chain_noscan = chained_scan_decision(
                 self.chain_scan_allowed, self.chain_noscan, self.escalate_after)

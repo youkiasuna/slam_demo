@@ -447,6 +447,11 @@ class Relocalizer(Node):
         p("keyframe_dist_m", 0.3)
         p("keyframe_angle_deg", 15.0)
         p("localize_period_s", 1.0)
+        # 恢復中（全域重新定位）每 0.5 s 試一次：視角和深度累積得比較快，GPU 比對一次約 22 ms（更新紀錄 052）
+        p("global_period_s", 0.5)
+        # 方向差不足時，有朝向先驗、離第一次失效這麼久就改由朝向先驗把關（原本 30 s，更新紀錄 024）。b51_s57：恢復開始後
+        # 約 15 s 單張錨點就一致（差 < 5 cm），之後為了湊 45° 方向差又等了 5 s；放寬後仍檢查朝向（10°）、窄視角標準差 ≤ 0.02 m
+        p("mv_relax_s", 15.0)
         p("gpu_match", True)   # ORB 暴力比對在 GPU 上算（需要 pixi 的 depth 環境；沒有 GPU 時自動用 CPU，結果相同）
         p("min_inliers", 30)
         p("max_correction_m", 1.5)
@@ -494,6 +499,11 @@ class Relocalizer(Node):
         p("scan_recover_min_drop", 0.1)  # 位置只靠深度決定，要夠尖（不是沿牆可滑動）
         p("scan_recover_n", 3)           # 連續幾次一致才發布
         p("scan_recover_frames", 15)
+        p("scan_recover_min_points", 60)     # 掃描恢復的錨點：點數、對得上的比例要比一般修正高（052）
+        p("scan_recover_ratio", 0.8)
+        p("scan_recover_edge", 0.8)          # 修正量超過搜尋範圍的這個比例不接受（邊上的解常是錯的）
+        p("scan_recover_min_turn_deg", 10.0) # 一致的幾次之間相機至少轉這麼多（不同視角才算獨立）
+        p("scan_recover_orb_veto_m", 0.3)    # 和一致的 ORB 單張錨點差這麼多就不發布
         p("keyframe_dump", "")
         p("loop_posegraph", False)       # 迴環修正用位姿圖優化（nav/posegraph.py，更新紀錄 050），否則照距離線性分攤           # 迴環修正時把建圖圈關鍵幀存到這個檔（離線分析）     # 累積最近幾張深度一起比對（全域重新定位每秒一張）
         p("scan_recover_agree_m", 0.06)
@@ -514,10 +524,11 @@ class Relocalizer(Node):
         self.cfg = {k: g(k) for k in ("keyframe_dist_m", "keyframe_angle_deg", "localize_period_s",
                                       "min_inliers", "max_correction_m", "max_correction_deg", "smoothing",
                                       "consistency_m", "consistency_deg", "budget_base_m", "narrow_budget_base_m", "narrow_window_m", "large_corr_m", "large_corr_min_inliers", "budget_per_m", "fresh_budget_per_m", "fresh_window_m",
-                                      "keyframe_warmup_s", "anchor_votes", "anchor_window_s", "view_max_shift_m", "chain_min_sessions", "chain_max_spread_m", "chain_view_min_inliers", "chain_fallback_s", "view_min_inliers", "mv_min_inliers",
+                                      "keyframe_warmup_s", "global_period_s", "mv_relax_s", "anchor_votes", "anchor_window_s", "view_max_shift_m", "chain_min_sessions", "chain_max_spread_m", "chain_view_min_inliers", "chain_fallback_s", "view_min_inliers", "mv_min_inliers",
                                       "scan_anchor", "scan_min_points", "scan_confirm_ratio", "scan_confirm_m", "scan_confirm_deg",
                                       "scan_reject_ratio", "scan_max_sigma_m", "scan_recover_shift_m", "scan_recover_deg",
-                                      "scan_recover_min_drop", "scan_recover_n", "scan_recover_frames", "keyframe_dump", "loop_posegraph", "scan_recover_agree_m",
+                                      "scan_recover_min_drop", "scan_recover_n", "scan_recover_frames", "keyframe_dump", "scan_recover_min_points", "scan_recover_ratio",
+                                      "scan_recover_edge", "scan_recover_min_turn_deg", "scan_recover_orb_veto_m", "loop_posegraph", "scan_recover_agree_m",
                                       "scan_recover_agree_deg",
                                       "mv_min_spread_deg", "mv_max_rms_px", "mv_max_sigma_m", "mv_max_sigma_deg", "mv_narrow_max_sigma_m", "anchor_free_radius_m", "corr_free_radius_m",
                                       "loop_early_frac", "loop_max_m", "nav_kf_window_s", "nav_kf_max_shift_m",
@@ -590,6 +601,7 @@ class Relocalizer(Node):
         self.global_depth = None   # 全域重新定位用的這張深度
         self.scan_prior_xy = None  # 掃描恢復的初始位置：導航中失效前 base 在 map 的位置
         self.scan_anchors: list[np.ndarray] = []
+        self.scan_headings: list[float] = []
         self.recover_pts: list[np.ndarray] = []   # 掃描恢復累積的障礙點（這段 VIO 的 odom 座標）
 
     def on_map(self, msg: OccupancyGrid) -> None:
@@ -691,7 +703,7 @@ class Relocalizer(Node):
             self.last_vio_xy = self.keyframes[-1].t_map_cam[:2, 3].copy() if self.keyframes else None
             self.get_logger().warn(f"建圖圈中 VIO 失效：丟掉 {n - len(self.keyframes)} 個關鍵幀，"
                                    f"建圖圈距離退回 {self.traveled:.1f} m")
-        self.scan_anchors = []
+        self.scan_anchors, self.scan_headings = [], []
         self.recover_pts = []   # 新的 VIO 是新的 odom 座標，舊的累積點不能用
         if self.localizing and not chained and self.pose_hist and self.t_base_cam is not None:
             # 連續重啟時保留第一次失效的：恢復期間車子停著或原地轉，pose_hist 也不再更新
@@ -830,7 +842,7 @@ class Relocalizer(Node):
         # 方向差的要求是為了讓朝向可觀；有朝向先驗、30 s 還沒錨定時（例如車子貼著障礙物、vio_guard 不掃描）放寬，
         # 改由朝向先驗把關（容許 10°）。否則不能轉的時候永遠湊不到 45°（b20_s3：離障礙物 0.26 m，連續重啟，更新紀錄 024）
         has_prior = predicted is not None
-        relaxed = has_prior and self.global_since is not None and now - self.global_since > 30.0
+        relaxed = has_prior and self.global_since is not None and now - self.global_since > self.cfg["mv_relax_s"]
         if total < self.cfg["mv_min_inliers"] or (spread < self.cfg["mv_min_spread_deg"] and not relaxed):
             return "收集視角"
         narrow = spread < self.cfg["mv_min_spread_deg"]
@@ -916,7 +928,11 @@ class Relocalizer(Node):
         r = match(self.lap_field, pts, center, params)
         if r is None:
             return None
-        ok = r.ratio >= self.cfg["scan_confirm_ratio"] and r.min_drop >= self.cfg["scan_recover_min_drop"]
+        # 錨點是整個位姿，要求比一般修正嚴（更新紀錄 052）：b53_s11 點數 40–45、比例 0.73–0.78、修正 −0.57 m（搜尋範圍 ±0.6 m 的邊上）
+        # 的錨點錯 0.61 m；同時 ORB 單張錨點在真值附近
+        ok = (r.points >= self.cfg["scan_recover_min_points"] and r.ratio >= self.cfg["scan_recover_ratio"]
+              and r.min_drop >= self.cfg["scan_recover_min_drop"]
+              and r.shift <= self.cfg["scan_recover_edge"] * self.cfg["scan_recover_shift_m"])
         anchor = correction_matrix(r, center) @ cand
         ax, ay, ayaw = anchor[0, 3], anchor[1, 3], yaw_of(anchor[:3, :3])
         self.get_logger().info(f"掃描恢復：錨點 ({ax:.2f}, {ay:.2f}, {math.degrees(ayaw):.1f}°)、深度修正 ({r.dx:+.2f}, {r.dy:+.2f}, "
@@ -925,7 +941,13 @@ class Relocalizer(Node):
         if not ok:
             return None
         self.scan_anchors = (self.scan_anchors + [anchor])[-self.cfg["scan_recover_n"]:]
+        self.scan_headings = (self.scan_headings + [cam_heading(t_odom_cam)])[-self.cfg["scan_recover_n"]:]
         if len(self.scan_anchors) < self.cfg["scan_recover_n"]:
+            return None
+        # 一致要來自不同的視角：每 0.5 s 試一次時，車子停著的那幾張是同一份資料，三次一模一樣不算三個證據（b53_s11）
+        h = np.array(self.scan_headings)
+        spread = max(angle_diff_deg(a, b) for a in h for b in h)
+        if spread < self.cfg["scan_recover_min_turn_deg"]:
             return None
         xs = np.array([[a[0, 3], a[1, 3]] for a in self.scan_anchors])
         yaws = np.array([yaw_of(a[:3, :3]) for a in self.scan_anchors])
@@ -934,6 +956,12 @@ class Relocalizer(Node):
                 or np.abs(dyaws).max() > self.cfg["scan_recover_agree_deg"]):
             return None
         yaw = float(yaws[-1] + np.radians(dyaws.mean()))
+        orb = self.orb_view_cluster()
+        if orb is not None and np.hypot(*(xs.mean(axis=0) - orb)) > self.cfg["scan_recover_orb_veto_m"]:
+            self.get_logger().info(f"掃描恢復錨點 ({xs[:, 0].mean():.2f}, {xs[:, 1].mean():.2f}) 和一致的 ORB 單張錨點 "
+                                   f"({orb[0]:.2f}, {orb[1]:.2f}) 差 {np.hypot(*(xs.mean(axis=0) - orb)):.2f} m，不發布")
+            self.scan_anchors, self.scan_headings = [], []
+            return None
         if self.cfg["scan_anchor"] != 2:
             self.get_logger().info(f"掃描恢復錨點（只記錄）：({xs[:, 0].mean():.2f}, {xs[:, 1].mean():.2f}, {math.degrees(yaw):.1f}°)")
             self.scan_anchors = []
@@ -941,8 +969,17 @@ class Relocalizer(Node):
         self.get_logger().info(f"掃描恢復錨點：連續 {len(xs)} 次一致，發布")
         # narrow：位置只靠深度，之後的一般修正用較大的上限，錯了修得回來
         self.publish_anchor(xs.mean(axis=0), yaw, stamp, narrow=True)
-        self.scan_anchors = []
+        self.scan_anchors, self.scan_headings = [], []
         return "掃描錨點"
+
+    def orb_view_cluster(self):
+        """這段 VIO 最近的 ORB 單張錨點（map → odom 的平移）至少 3 個、彼此差不到 0.15 m 時回傳中位數，否則 None。"""
+        if len(self.views) < 3:
+            return None
+        xy = np.array([[v[4][0, 3], v[4][1, 3]] for v in self.views[-5:]])
+        med = np.median(xy, axis=0)
+        close = np.linalg.norm(xy - med, axis=1) <= 0.15
+        return med if close.sum() >= 3 else None
 
     def publish_anchor(self, xy, yaw: float, stamp, narrow: bool = False, nav_kf: bool = False) -> None:
         """nav_kf：導航中、方向差足夠的多視角錨點，錨定後馬上補存導航關鍵幀。原本要等「小而一致的修正被接受」，
@@ -1014,7 +1051,7 @@ class Relocalizer(Node):
         now = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         if self.global_mode:
             # VIO 重啟後：當下的 map 位姿不可信，只做全域重新定位
-            if now - self.last_try >= self.cfg["localize_period_s"]:
+            if now - self.last_try >= self.cfg["global_period_s"]:
                 self.last_try = now
                 self.global_depth = np.frombuffer(msg.data, np.float32).reshape(msg.height, msg.step // 4)[:, : msg.width]
                 try:
