@@ -212,7 +212,7 @@ class LiveMapper(Node):
         self.create_timer(g("integrate_period"), self.integrate_latest, callback_group=map_group)
         self.create_timer(g("publish_period"), self.publish_map, callback_group=map_group)
         self.skipped = 0
-        self.stats = {"depth_in": 0, "integrated": 0, "tf_skipped": 0, "replaced": 0, "unverified": 0,
+        self.stats = {"depth_in": 0, "integrated": 0, "tf_skipped": 0, "replaced": 0, "unverified": 0, "still": 0,
                       "integrate_s": 0.0, "tf_wait_s": 0.0}
         self.create_timer(20.0, self.report, callback_group=map_group)
         # 迴環修正與失效回滾用的紀錄：(降取樣深度, T_map_cam, base 的 xy, 走過的距離, 時間戳)
@@ -238,6 +238,10 @@ class LiveMapper(Node):
         self.scan_agree_deg = self.declare_parameter("scan_match_agree_deg", 2.0).value
         self.scan_min_apply_m = self.declare_parameter("scan_match_min_apply_m", 0.04).value
         self.scan_min_apply_deg = self.declare_parameter("scan_match_min_apply_deg", 1.0).value
+        # 太大的掃描修正不發布（交給 ORB）：b54、b56 發布過的最大 0.23 m / 4.4°；比對用導航層的 b57、b58 出現 0.35–0.58 m、
+        # −8° 的錯誤修正（b58_s11 把位姿推偏 0.55–0.8 m 約 150 s、擦到障礙物，更新紀錄 055）
+        self.scan_max_apply_m = self.declare_parameter("scan_match_max_apply_m", 0.25).value
+        self.scan_max_apply_deg = self.declare_parameter("scan_match_max_apply_deg", 4.0).value
         self.scan_params = ScanMatchParams()
         self.field = None          # 建圖圈 occupied 格的 likelihood field，凍結時建立
         # 建圖圈中的掃描比對（scan_lap，需要 scan_match 2）：深度和「幾秒前的地圖」比對，邊建圖邊修正 VIO 漂移（像雷射 SLAM）。
@@ -265,6 +269,37 @@ class LiveMapper(Node):
         self.verify_corr_m = self.declare_parameter("verify_corr_m", 0.10).value
         self.verified_t = -math.inf
         self.last_base_xy = None
+        # 導航中怎麼寫地圖（凍結 known 且 scan_match 2 時，更新紀錄 055）：
+        #   verified        ：位姿最近確認過才用估計位姿寫（046，預設）
+        #   registered      ：這張深度和地圖比對完整通過時，用比對修正後的位姿寫（先對準再寫，像雷射 SLAM）；之後 write_hold_s 秒內
+        #                     （中間沒有收到其他修正）沿用同一個修正寫，VIO 短時間內準
+        #   registered_orb  ：registered，再加上 2 s 內有小修正（ORB / 掃描，在車子處 ≤ verify_corr_m）時用估計位姿寫
+        #   registered_verified：registered，其餘照 verified（位姿 verify_window_s 內確認過）用估計位姿寫。b56（registered）
+        #                     假障礙少 75%，但房間內部大片沒寫到（障礙物邊界覆蓋 0.24 → 0.15）
+        # 新模式都略過「位姿和上次寫入相差 < write_min_move_m 且 < write_min_turn_deg」的張：靜止時 VIO 慢漂（arrow_user2 停著 400 s 漂 0.7 m），
+        # 重複寫同一個視角只會把漂移畫進去
+        self.map_write = self.declare_parameter("map_write", "verified").value
+        self.write_min_move = self.declare_parameter("write_min_move_m", 0.05).value
+        self.write_min_turn = math.radians(self.declare_parameter("write_min_turn_deg", 3.0).value)
+        self.write_hold = self.declare_parameter("write_hold_s", 2.0).value
+        # 對準修正太大的不當成對準（可能對錯位置，寫進導航層會變成之後錯誤修正的來源，b58_s11）
+        self.write_reg_max_m = self.declare_parameter("write_reg_max_m", 0.15).value
+        self.write_reg_max_deg = self.declare_parameter("write_reg_max_deg", 3.0).value
+        self.small_corr_t = -math.inf
+        self.last_write = None
+        self.last_reg = (-math.inf, None)
+        # 掃描比對也用導航中記住的格子（scan_nav_layer，更新紀錄 055）：建圖圈很少看到房間內部，只看到一面牆時沿牆方向不可觀，
+        # 比對一直不通過（arrow_user2 t 381–504 偏 0.21 m）。只用 nav_layer_delay_s 秒前的地圖快照（不和剛寫的自己比），
+        # log-odds ≥ nav_layer_logodds（至少兩次命中）才算 occupied
+        self.scan_nav_layer = bool(self.declare_parameter("scan_nav_layer", False).value)
+        self.nav_layer_thr = self.declare_parameter("nav_layer_logodds", 1.6).value
+        self.nav_layer_delay = self.declare_parameter("nav_layer_delay_s", 6.0).value
+        self.lap_occ = self.lap_known = None
+        # 導航層只收「比對對準過」的張（registered 寫入的），不收用估計位姿寫的：b57（registered_verified + 導航層用整張地圖）
+        # 估計位姿畫歪的格子變成比對參考，比對把位姿拉向畫歪的地方，0.2 m 內 22 → 16、有一次接觸
+        self.reg_mapper = OccupancyMapper(self.spec, self.mapper.params)
+        self.nav_snaps: list[tuple[float, np.ndarray]] = []
+        self.nav_field_t = -math.inf
         self.create_subscription(PoseStamped, "/reloc/correction", self.on_correction, 10, callback_group=map_group)
 
     def on_info(self, msg: CameraInfo) -> None:
@@ -328,9 +363,12 @@ class LiveMapper(Node):
             if ref is not None:
                 self.last_scan = stamp_s
                 self.scan_match(depth, t_map_cam, base, stamp, field=ref)
+        reg = None
         if self.field is not None and self.scan_mode and stamp_s - self.last_scan >= self.scan_period:
             self.last_scan = stamp_s
-            self.scan_match(depth, t_map_cam, base, stamp)
+            if self.scan_nav_layer:
+                self.update_nav_field(stamp_s)
+            reg = self.scan_match(depth, t_map_cam, base, stamp)
         self.last_base_xy = base[:2, 3].copy()
         if self.depth_dump and self.mapper.locked is not None and stamp_s - self.last_dump >= self.depth_dump_period:
             self.last_dump = stamp_s
@@ -341,6 +379,9 @@ class LiveMapper(Node):
             return
         # 凍結（鎖住建圖圈的格子）之後，只在位姿最近被確認過時才寫地圖（scan_match 2）：b40_s33 探索時 VIO 漂了 0.3–0.7 m、
         # 100 多秒沒有接受任何修正，用漂掉的位姿把障礙物畫在車子真正站的地方，之後被鎖住、車子再也規劃不出去（更新紀錄 046）
+        if self.scan_mode == 2 and self.mapper.locked is not None and self.map_write != "verified":
+            self.write_registered(depth, t_map_cam, base, reg, stamp_s)
+            return
         verified = stamp_s - self.verified_t <= self.verify_window_s
         if self.scan_mode == 2 and self.mapper.locked is not None and not verified:
             self.stats["unverified"] += 1
@@ -357,6 +398,55 @@ class LiveMapper(Node):
             dist = self.record[-1][3] + float(np.linalg.norm(xy - self.record[-1][2])) if self.record else 0.0
             self.record.append((record_depth(depth), t_map_cam, xy, dist, stamp_s))
         self.history.maybe_snapshot(self.mapper, stamp_s, len(self.record))
+
+    def write_registered(self, depth: np.ndarray, t_map_cam: np.ndarray, base: np.ndarray, reg, stamp_s: float) -> None:
+        """map_write registered / registered_orb：比對完整通過就用修正後的位姿寫，否則（registered_orb）最近有小修正才用估計位姿寫。"""
+        if reg is not None and (np.linalg.norm(reg[:2, 3] + reg[:2, :2] @ base[:2, 3] - base[:2, 3]) > self.write_reg_max_m
+                                or abs(math.degrees(yaw_of(reg[:3, :3]))) > self.write_reg_max_deg):
+            reg = None
+        if reg is not None:
+            self.last_reg = (stamp_s, reg)
+        elif stamp_s - self.last_reg[0] <= self.write_hold:
+            reg = self.last_reg[1]
+        if reg is not None:
+            t_cam, t_base = reg @ t_map_cam, reg @ base
+        elif self.map_write == "registered_orb" and stamp_s - self.small_corr_t <= 2.0:
+            t_cam, t_base = t_map_cam, base
+        elif self.map_write == "registered_verified" and stamp_s - self.verified_t <= self.verify_window_s:
+            t_cam, t_base = t_map_cam, base
+        else:
+            self.stats["unverified"] += 1
+            return
+        if self.last_write is not None:
+            d = float(np.linalg.norm(t_cam[:2, 3] - self.last_write[:2, 3]))
+            turn = abs(math.remainder(yaw_of(t_cam[:3, :3]) - yaw_of(self.last_write[:3, :3]), 2 * math.pi))
+            if d < self.write_min_move and turn < self.write_min_turn:
+                self.stats["still"] += 1
+                return
+        self.last_write = t_cam
+        t1 = time.monotonic()
+        self.mapper.integrate(depth, self.intrinsics, t_cam)
+        self.stats["integrated"] += 1
+        self.stats["integrate_s"] += time.monotonic() - t1
+        self.mapper.mark_free_disk((t_base[0, 3], t_base[1, 3]), self.robot_radius, override_locked=reg is not None)
+        if reg is not None:
+            self.reg_mapper.integrate(depth, self.intrinsics, t_cam)
+        self.history.maybe_snapshot(self.mapper, stamp_s, len(self.record))
+
+    def update_nav_field(self, stamp_s: float) -> None:
+        """scan_nav_layer：每秒存一份地圖快照，用 nav_layer_delay_s 秒前那份重建比對參考（建圖圈 + 導航中記住的格子）。"""
+        if self.lap_occ is None or stamp_s - self.nav_field_t < 1.0:
+            return
+        self.nav_field_t = stamp_s
+        self.nav_snaps.append((stamp_s, self.reg_mapper.logodds.copy()))
+        old = [sn for sn in self.nav_snaps if sn[0] <= stamp_s - self.nav_layer_delay]
+        if not old:
+            return
+        self.nav_snaps = self.nav_snaps[len(old) - 1:]
+        snap = old[-1][1]
+        nav_occ = (snap >= self.nav_layer_thr) & ~self.lap_known
+        known = self.lap_known | nav_occ | (snap <= self.mapper.params.free_threshold)
+        self.field = LikelihoodField(self.lap_occ | nav_occ, self.spec, self.scan_params.sigma, known)
 
     def write_depth_dump(self) -> None:
         self.last_dump_write = time.monotonic()
@@ -379,8 +469,9 @@ class LiveMapper(Node):
         self.lap_ref_t = stamp_s
         return self.lap_ref
 
-    def scan_match(self, depth: np.ndarray, t_map_cam: np.ndarray, base: np.ndarray, stamp: Time, field=None) -> None:
-        """和建圖圈地圖（field 沒給時）比對一次；連續 scan_agree_n 次一致時發布修正（scan_mode 2）或只記錄（1）。"""
+    def scan_match(self, depth: np.ndarray, t_map_cam: np.ndarray, base: np.ndarray, stamp: Time, field=None):
+        """和建圖圈地圖（field 沒給時）比對一次；連續 scan_agree_n 次一致時發布修正（scan_mode 2）或只記錄（1）。
+        回傳這次完整通過（不含部分通過）時的 4×4 修正（map_write registered 用），否則 None。"""
         field = self.field if field is None else field
         t0 = time.monotonic()
         stamp_s = stamp.nanoseconds * 1e-9
@@ -411,35 +502,39 @@ class LiveMapper(Node):
                 f"內點 {r.inliers}/{r.points} 尖度 {r.min_drop:.3f}/{r.perp_drop:.3f} "
                 f"{'部分通過' if partial else ('通過' if ok else '不通過')}")
         if not ok:
-            return
+            return None
         st["ok"] += 1
+        reg = None if partial else correction_matrix(r, here)
         if r.shift <= self.verify_scan_m and abs(math.degrees(r.dyaw)) <= self.verify_scan_deg:
             self.verified_t = stamp_s   # 深度和地圖對得上、幾乎不用修：位姿可信
         try:
             t_mo = transform_to_matrix(self.tf_buffer.lookup_transform(self.map_frame, "odom", stamp))
             t_mo_now = transform_to_matrix(self.tf_buffer.lookup_transform(self.map_frame, "odom", Time()))
         except TransformException:
-            return
+            return reg
         self.scan_targets = [(s, t) for s, t in self.scan_targets if stamp_s - s <= self.scan_agree_s]
         self.scan_targets.append((stamp_s, correction_matrix(r, here) @ t_mo))
         if len(self.scan_targets) < self.scan_agree_n:
-            return
+            return reg
         here_now = (t_mo_now @ np.linalg.inv(t_mo) @ np.array([here[0], here[1], 0.0, 1.0]))[:2]
         agreed = agreed_correction([t for _, t in self.scan_targets[-self.scan_agree_n:]], t_mo_now, here_now,
                                    self.scan_agree_m, self.scan_agree_deg)
         if agreed is None:
-            return
+            return reg
         shift_xy, dyaw = agreed
         self.scan_targets = []
         if np.linalg.norm(shift_xy) < self.scan_min_apply_m and abs(math.degrees(dyaw)) < self.scan_min_apply_deg:
-            return
+            return reg
+        if np.linalg.norm(shift_xy) > self.scan_max_apply_m or abs(math.degrees(dyaw)) > self.scan_max_apply_deg:
+            self.get_logger().warn(f"掃描比對修正太大不發布：位移 ({shift_xy[0]:+.3f}, {shift_xy[1]:+.3f})、{math.degrees(dyaw):+.2f}°")
+            return reg
         c = math.cos(dyaw), math.sin(dyaw)
         rot = np.array([[c[0], -c[1]], [c[1], c[0]]])
         tx, ty = here_now + shift_xy - rot @ here_now
         self.get_logger().info(f"掃描比對修正{'' if self.scan_mode == 2 else '（只記錄）'}：位移 ({shift_xy[0]:+.3f}, "
                                f"{shift_xy[1]:+.3f})、{math.degrees(dyaw):+.2f}°，位置 ({here_now[0]:+.2f}, {here_now[1]:+.2f})")
         if self.scan_mode != 2:
-            return
+            return reg
         msg = PoseStamped()
         msg.header.stamp, msg.header.frame_id = stamp.to_msg(), self.map_frame
         msg.pose.position.x, msg.pose.position.y = float(tx), float(ty)
@@ -447,16 +542,18 @@ class LiveMapper(Node):
         msg.pose.orientation.x, msg.pose.orientation.y, msg.pose.orientation.z, msg.pose.orientation.w = q
         self.corr_pub.publish(msg)
         st["published"] += 1
+        return reg
 
     def on_correction(self, msg: PoseStamped) -> None:
         """/reloc/correction（ORB 或掃描比對）：在車子位置的修正量很小，表示修正前的位姿就是對的。"""
+        self.last_reg = (-math.inf, None)   # map → odom 改了：沿用的比對修正不再適用
         if self.last_base_xy is None:
             return
         q, p = msg.pose.orientation, msg.pose.position
         c = se3(quat_to_matrix(q), (p.x, p.y, 0.0))
         here = np.array([self.last_base_xy[0], self.last_base_xy[1], 0.0, 1.0])
         if float(np.linalg.norm((c @ here)[:2] - here[:2])) <= self.verify_corr_m:
-            self.verified_t = Time.from_msg(msg.header.stamp).nanoseconds * 1e-9
+            self.verified_t = self.small_corr_t = Time.from_msg(msg.header.stamp).nanoseconds * 1e-9
 
     def on_vio_reset(self, _msg: Empty) -> None:
         """VIO 失效：地圖回滾到 rollback_s 秒之前（失效前幾秒的位姿已經在發散）。"""
@@ -464,6 +561,7 @@ class LiveMapper(Node):
         self.scan_targets = []   # 重啟前的 map → odom 和之後的無關
         self.verified_t = -math.inf
         self.lap_ref = None      # 回滾後快照變了
+        self.nav_snaps, self.last_write, self.last_reg = [], None, (-math.inf, None)
         if self.intrinsics is None or self.mapper.frames == 0 or self.frozen:
             return
         cutoff = self.get_clock().now().nanoseconds * 1e-9 - self.rollback_s
@@ -478,7 +576,7 @@ class LiveMapper(Node):
         st = self.stats
         n = max(st["integrated"], 1)
         self.get_logger().info(f"20 s 統計：深度 {st['depth_in']}、整合 {st['integrated']}、TF 查不到 {st['tf_skipped']}、"
-                               f"未整合就被取代 {st['replaced']}、位姿未確認不寫 {st['unverified']}；整合平均 {1e3 * st['integrate_s'] / n:.0f} ms、"
+                               f"未整合就被取代 {st['replaced']}、位姿未確認不寫 {st['unverified']}、靜止略過 {st['still']}；整合平均 {1e3 * st['integrate_s'] / n:.0f} ms、"
                                f"查 TF 共 {st['tf_wait_s']:.2f} s")
         self.stats = {k: 0 if isinstance(v, int) else 0.0 for k, v in st.items()}
         sc = self.scan_stats
@@ -505,7 +603,8 @@ class LiveMapper(Node):
             # 掃描比對的參考：只用建圖圈的 occupied 格（導航中補畫的格子不算，見檔頭）
             p = self.mapper.params
             occ = self.mapper.logodds >= p.occupied_threshold
-            self.field = LikelihoodField(occ, self.spec, self.scan_params.sigma, occ | (self.mapper.logodds <= p.free_threshold))
+            self.lap_occ, self.lap_known = occ, occ | (self.mapper.logodds <= p.free_threshold)
+            self.field = LikelihoodField(occ, self.spec, self.scan_params.sigma, self.lap_known)
             self.get_logger().info(f"掃描比對參考地圖：建圖圈 occupied {int(occ.sum())} 格")
         if self.freeze_mode == "known":
             if request.data:

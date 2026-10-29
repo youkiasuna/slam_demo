@@ -1003,3 +1003,46 @@ def test_goal_marker_node_constructs(tmp_path):
         node.destroy_node()
     finally:
         rclpy.try_shutdown()
+
+
+def test_live_mapper_registered_write():
+    """map_write registered（更新紀錄 055）：比對通過的那張用修正後的位姿寫（牆畫在修正後的位置）；沒對準過不寫；
+    write_hold_s 內沿用同一個修正；位姿幾乎沒變（靜止）不重複寫。"""
+    import rclpy
+    from nav.live_mapper import LiveMapper
+    from nav.slam_tf_bridge import se3
+    rclpy.init()
+    try:
+        node = LiveMapper()
+        node.map_write, node.scan_mode = "registered", 2
+        fx = 100.0
+        node.intrinsics = (fx, fx, 32.0, 24.0)
+        node.mapper.lock_known()          # 凍結（known）之後
+        depth = np.full((48, 64), 2.0, np.float32)   # 正前方 2 m 一面牆
+        r_opt = np.array([[0, 0, 1], [-1, 0, 0], [0, -1, 0]], float)   # 相機光學座標：z 朝前（世界 +x）
+        t_cam = se3(r_opt, (0.0, 0.0, 0.3))
+        base = se3(np.eye(3), (0.0, 0.0, 0.0))
+        node.write_registered(depth, t_cam, base, None, 10.0)
+        assert node.mapper.frames == 0 and node.stats["unverified"] == 1   # 沒對準過：不寫
+        node.write_registered(depth, t_cam, base, se3(np.eye(3), (0.5, 0.0, 0.0)), 10.5)
+        assert node.mapper.frames == 0           # 對準修正 0.5 m > write_reg_max_m：不當成對準
+        reg = se3(np.eye(3), (0.1, 0.0, 0.0))   # 比對說位姿要往 +x 移 0.1 m
+        node.write_registered(depth, t_cam, base, reg, 11.0)
+        assert node.mapper.frames == 1 and node.reg_mapper.frames == 1   # 對準過的也進比對用的導航層
+        grid = node.mapper.grid()
+        col = lambda x: int(np.floor((x - node.spec.origin_xy[0]) / node.spec.resolution))
+        assert (grid[:, col(2.1)] == 100).sum() >= 5      # 牆在 x = 0.1 + 2.0
+        assert not (grid[:, col(1.99)] == 100).any()      # 不在估計位姿算出的 x = 2.0
+        node.write_registered(depth, t_cam, base, None, 11.5)   # 0.5 s 後、位姿沒變：靜止略過
+        assert node.mapper.frames == 1 and node.stats["still"] == 1
+        moved = se3(r_opt, (0.3, 0.0, 0.3))
+        node.write_registered(depth, moved, base, None, 12.5)   # 2 s 內沿用修正
+        assert node.mapper.frames == 2
+        node.write_registered(depth, se3(r_opt, (0.6, 0.0, 0.3)), base, None, 14.0)   # 超過 write_hold_s
+        assert node.mapper.frames == 2
+        node.map_write, node.verified_t = "registered_verified", 14.5
+        node.write_registered(depth, se3(r_opt, (0.9, 0.0, 0.3)), base, None, 15.0)   # 位姿確認過：用估計位姿寫地圖
+        assert node.mapper.frames == 3 and node.reg_mapper.frames == 2              # 但不進導航層
+        node.destroy_node()
+    finally:
+        rclpy.try_shutdown()
