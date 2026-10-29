@@ -23,6 +23,13 @@
   gz_type_name: gz.msgs.CameraInfo
   direction: GZ_TO_ROS
 
+# 雙目的右相機（generate_world.py --stereo-baseline，更新紀錄 056）；單目場景沒有這個話題，橋接閒置
+- ros_topic_name: /camera_right/image_raw
+  gz_topic_name: /camera_right/image
+  ros_type_name: sensor_msgs/msg/Image
+  gz_type_name: gz.msgs.Image
+  direction: GZ_TO_ROS
+
 - ros_topic_name: /imu/data
   gz_topic_name: /imu/data
   ros_type_name: sensor_msgs/msg/Imu

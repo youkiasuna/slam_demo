@@ -33,9 +33,15 @@ def t_base_camera(manifest: dict) -> np.ndarray:
     return _se3(r, manifest["camera_xyz_in_base"])
 
 
-def t_imu_camera(manifest: dict) -> np.ndarray:
-    """相機光學座標 → IMU 座標（Kalibr 的 T_imu_cam、ORB-SLAM3 的 T_b_c1）。"""
-    return np.linalg.inv(t_base_imu(manifest)) @ t_base_camera(manifest)
+def t_base_camera_right(manifest: dict) -> np.ndarray:
+    """雙目右相機的光學座標：左相機光學座標沿自己的 x（朝右）平移基線（更新紀錄 056）。"""
+    return t_base_camera(manifest) @ _se3(np.eye(3), (manifest["stereo"]["baseline_m"], 0, 0))
+
+
+def t_imu_camera(manifest: dict, right: bool = False) -> np.ndarray:
+    """相機光學座標 → IMU 座標（Kalibr 的 T_imu_cam、ORB-SLAM3 的 T_b_c1）。right=True 為雙目的右相機。"""
+    t_base_cam = t_base_camera_right(manifest) if right else t_base_camera(manifest)
+    return np.linalg.inv(t_base_imu(manifest)) @ t_base_cam
 
 
 def t_base_sensor(manifest: dict, sensor: str) -> np.ndarray:

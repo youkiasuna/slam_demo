@@ -2,6 +2,7 @@
 # 產生場景 → 啟動 Gazebo → 橋接 → 錄影 → 資料收集駕駛 → 收尾。
 # 在 pixi 環境內執行：pixi run record
 # 可用環境變數調整：SEED IMU_MOUNT IMU_RATE TEXTURE LAPS STYLE SPEED RECORD_DEPTH RUN_NAME FORCE_GPU
+#                   CAMERA_RATE STEREO_BASELINE（m，> 0 時多錄右相機 /camera_right/image_raw，更新紀錄 056）
 set -euo pipefail
 # 同時跑多個模擬時，每個給不同的 REC_DOMAIN_ID；Gazebo 本身也要用不同的 partition，否則感測器話題會互串
 export ROS_DOMAIN_ID="${REC_DOMAIN_ID:-$ROS_DOMAIN_ID}"
@@ -19,7 +20,10 @@ LAPS="${LAPS:-2}"
 STYLE="${STYLE:-smooth}"
 SPEED="${SPEED:-0.05 0.32 3.0}"  # 最低 最高 週期
 RECORD_DEPTH="${RECORD_DEPTH:-0}"
-RUN_NAME="${RUN_NAME:-seed${SEED}_${IMU_MOUNT}_imu${IMU_RATE}_${STYLE}$([[ $TEXTURE == 1 ]] || echo _plain)}"
+CAMERA_RATE="${CAMERA_RATE:-20}"
+STEREO_BASELINE="${STEREO_BASELINE:-0}"
+is_stereo=$(python -c "print(int(float('$STEREO_BASELINE') > 0))")
+RUN_NAME="${RUN_NAME:-seed${SEED}_${IMU_MOUNT}_imu${IMU_RATE}_${STYLE}$([[ $TEXTURE == 1 ]] || echo _plain)$([[ $is_stereo == 0 ]] || echo _stereo)}"
 RUN="$ROOT/outputs/runs/${RUN_NAME}_$(date +%Y%m%d_%H%M%S)"
 MIN_FREE_GB=20
 
@@ -62,7 +66,8 @@ start() {  # start <log> <cmd...>：用新的 process group 啟動，方便整�
 }
 
 # --- 場景 -------------------------------------------------------------------
-world_args=(--seed "$SEED" --imu-mount "$IMU_MOUNT" --imu-rate "$IMU_RATE" --output "$RUN/world")
+world_args=(--seed "$SEED" --imu-mount "$IMU_MOUNT" --imu-rate "$IMU_RATE" --camera-rate "$CAMERA_RATE"
+            --stereo-baseline "$STEREO_BASELINE" --output "$RUN/world")
 [[ "$TEXTURE" == 1 ]] || world_args+=(--no-texture)
 [[ "$RECORD_DEPTH" == 1 ]] || world_args+=(--no-depth)
 python sim/generate_world.py "${world_args[@]}"
@@ -74,15 +79,24 @@ start bridge.log ros2 run ros_gz_bridge parameter_bridge --ros-args -p config_fi
 start rsp.log ros2 run robot_state_publisher robot_state_publisher --ros-args \
   -p use_sim_time:=true -p robot_description:="$(< "$RUN/world.urdf")"
 
-python tools/check_topics.py --timeout 90 --min-imu-hz "$(python -c "print(0.9 * $IMU_RATE)")" \
-  | tee "$RUN/topic_check.json"
+check_args=(--min-imu-hz "$(python -c "print(0.9 * $IMU_RATE)")" --min-camera-hz "$(python -c "print(0.9 * $CAMERA_RATE)")")
+[[ "$is_stereo" == 0 ]] || check_args+=(--stereo)
+python tools/check_topics.py --timeout 90 "${check_args[@]}" | tee "$RUN/topic_check.json"
 
 # --- 錄影 -------------------------------------------------------------------
 topics=(/clock /camera/image_raw /camera/camera_info /imu/data /sim/truth_odom /tf_static)
 [[ "$RECORD_DEPTH" == 1 ]] && topics+=(/sim/depth)
+QOS="$ROOT/sim/config/rosbag_qos.yaml"
+if [[ "$is_stereo" == 1 ]]; then
+  topics+=(/camera_right/image_raw)
+  # 雙目時影像改用 reliable（和橋接端相同）：兩路影像用 best effort 錄，左相機掉約 25%，Gazebo 端其實完整（更新紀錄 056）
+  python -c "import yaml,sys; q=yaml.safe_load(open(sys.argv[1])); q.pop('/camera/image_raw', None); yaml.safe_dump(q, open(sys.argv[2], 'w'))" \
+    "$QOS" "$RUN/rosbag_qos.yaml"
+  QOS="$RUN/rosbag_qos.yaml"
+fi
 # 用 MCAP 寫入端的區塊壓縮；rosbag2 的逐筆壓縮來不及處理 20 Hz 影像，佇列滿了會丟訊息
 start record.log ros2 bag record --use-sim-time -s mcap --storage-preset-profile zstd_fast \
-  --qos-profile-overrides-path "$ROOT/sim/config/rosbag_qos.yaml" \
+  --qos-profile-overrides-path "$QOS" \
   -o "$RUN/bag" "${topics[@]}"
 REC_PID="${PIDS[-1]}"
 sleep 3

@@ -97,6 +97,33 @@ def test_openvins_config_files(tmp_path):
     assert "[1, 0, 0]" in (tmp_path / "ov3" / "kalibr_imu_chain.yaml").read_text().split("Ta:")[1]
 
 
+def test_openvins_stereo_config(tmp_path):
+    manifest = gw.generate_world(tmp_path / "w", stereo_baseline_m=0.065)
+    mo.write_config(manifest, tmp_path / "ov", stereo=True)
+    est = (tmp_path / "ov" / "estimator_config.yaml").read_text()
+    assert "use_stereo: true" in est and "max_cameras: 2" in est
+    chain = (tmp_path / "ov" / "kalibr_imucam_chain.yaml").read_text()
+    assert "rostopic: /camera_right/image_raw" in chain and "cam_overlaps: [0]" in chain
+    # 右相機在左相機右邊 0.065 m：IMU 座標（x 前、y 左）裡 y 少 0.065，其餘相同
+    left, right = frames.t_imu_camera(manifest), frames.t_imu_camera(manifest, right=True)
+    assert np.allclose(right[:3, :3], left[:3, :3])
+    assert np.allclose(right[:3, 3] - left[:3, 3], [0, -0.065, 0])
+    with pytest.raises(ValueError):
+        mo.write_config(gw.generate_world(tmp_path / "mono"), tmp_path / "ov_mono", stereo=True)
+
+
+def test_segment_scale_finds_collapse():
+    t = np.arange(0, 60, 0.1)
+    ref = np.stack([0.1 * t, np.zeros_like(t), np.zeros_like(t)], axis=1)   # 等速 0.1 m/s
+    speed = np.where((t >= 20) & (t < 30), 0.04, 0.1)                       # 20–30 s 估成 0.4 倍
+    est = np.stack([np.concatenate([[0], np.cumsum(speed[:-1] * 0.1)]), np.zeros_like(t), np.zeros_like(t)], axis=1)
+    seg = eval_slam.segment_scale(t, ref, est)
+    assert seg["windows"] == 5 and seg["collapse_windows"] == 1 and seg["blowup_windows"] == 0
+    assert seg["min_ratio"] == pytest.approx(0.4, abs=0.02)
+    assert seg["median_abs_err"] < 0.02
+    assert eval_slam.segment_scale(t, ref, 3 * est)["blowup_windows"] == 4   # 塌縮那段 × 3 = 1.2，不算暴衝
+
+
 def test_driver_helpers():
     assert cd.wrap(3 * math.pi) == pytest.approx(math.pi)
     assert cd.world_to_frame((1, 1), (1, 1, 0)) == pytest.approx((0, 0))

@@ -13,6 +13,10 @@ COLUMNS = [
     ("ate_se3_m", "ATE SE3 (m)"),
     ("ate_posyaw_m", "ATE 4DoF (m)"),
     ("scale", "尺度"),
+    ("seg_scale_err", "10s 尺度誤差中位"),
+    ("seg_scale_p90", "10s 尺度誤差 p90"),
+    ("collapse", "塌縮段"),
+    ("blowup", "暴衝段"),
     ("rpe_1m_m", "RPE/1m (m)"),
     ("rot_ate_deg", "旋轉 (°)"),
     ("end_error_pct_of_path", "終點漂移 (%)"),
@@ -47,7 +51,12 @@ def row_from(path: Path) -> dict:
     report = json.loads(path.read_text(encoding="utf-8"))
     run = path.parents[2].name
     time_ms = frame_time_p50_ms(path.parent)
+    seg = report.get("segment_scale") or {}
     return {
+        "seg_scale_err": seg.get("median_abs_err"),
+        "seg_scale_p90": seg.get("p90_abs_err"),
+        "collapse": seg.get("collapse_windows"),
+        "blowup": seg.get("blowup_windows"),
         "run": run,
         "label": report.get("label"),
         "ate_se3_m": report.get("ate_se3_m"),

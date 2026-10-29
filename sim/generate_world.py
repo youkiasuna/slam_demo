@@ -1,4 +1,4 @@
-"""產生可重現的 Gazebo 房間：差速車、單目相機、MPU6050 等級的 IMU、帶紋理的牆面與地板。
+"""產生可重現的 Gazebo 房間：差速車、單目相機（可選雙目）、MPU6050 等級的 IMU、帶紋理的牆面與地板。
 
 同一個 seed 一定產生相同的障礙物與紋理。輸出：
   <output>.sdf   Gazebo 世界
@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import random
@@ -109,6 +110,21 @@ def _configure_camera(world: ET.Element, width: int, height: int, rate_hz: float
     return {"width": width, "height": height, "rate_hz": rate_hz,
             "fx": fx, "fy": fx, "cx": width / 2, "cy": height / 2,
             "horizontal_fov_rad": hfov_rad, "pitch_deg": pitch_deg}
+
+
+def _add_right_camera(world: ET.Element, baseline_m: float) -> None:
+    """雙目的右相機（更新紀錄 056）：複製已設定好的左相機（內參、頻率、噪聲相同），放在左相機右邊 baseline_m。
+    camera_link 是 x 前、y 左，所以右相機在 y = −baseline。兩支相機在同一個物理步渲染，時間戳相同。"""
+    link = world.find("./model[@name='rover']/link[@name='camera_link']")
+    left = link.find("sensor[@name='rgb_camera']")
+    right = copy.deepcopy(left)
+    right.set("name", "rgb_camera_right")
+    pose = ET.Element("pose")
+    pose.text = _fmt((0, -baseline_m, 0, 0, 0, 0))
+    right.insert(0, pose)
+    right.find("topic").text = "/camera_right/image"
+    right.find("gz_frame_id").text = "camera_right_optical_frame"
+    link.insert(list(link).index(left) + 1, right)
 
 
 MARKER_VISIBILITY_FLAG = 2            # 目標標記的 visual 用這個位元
@@ -259,17 +275,23 @@ def _place_obstacles(world: ET.Element, rng: random.Random, count: int, layout: 
     return obstacles
 
 
-def _robot_urdf(imu_xyz, pitch_deg: float) -> ET.ElementTree:
+def _robot_urdf(imu_xyz, pitch_deg: float, stereo_baseline_m: float = 0.0) -> ET.ElementTree:
     robot = ET.Element("robot", name="rover")
-    for name in ("base_link", "camera_link", "camera_optical_frame", "imu_link"):
+    links = ["base_link", "camera_link", "camera_optical_frame", "imu_link"]
+    if stereo_baseline_m > 0:
+        links.append("camera_right_optical_frame")
+    for name in links:
         _sub(robot, "link", name=name)
-    joints = (
+    joints = [
         ("camera_joint", "base_link", "camera_link", CAMERA_XYZ, (0, math.radians(pitch_deg), 0)),
         # REP 103 光學座標：z 朝前、x 朝右、y 朝下
         ("camera_optical_joint", "camera_link", "camera_optical_frame", (0, 0, 0),
          (-math.pi / 2, 0, -math.pi / 2)),
         ("imu_joint", "base_link", "imu_link", imu_xyz, (0, 0, 0)),
-    )
+    ]
+    if stereo_baseline_m > 0:
+        joints.append(("camera_right_optical_joint", "camera_link", "camera_right_optical_frame",
+                       (0, -stereo_baseline_m, 0), (-math.pi / 2, 0, -math.pi / 2)))
     for name, parent, child, xyz, rpy in joints:
         joint = _sub(robot, "joint", name=name, type="fixed")
         _sub(joint, "parent", link=parent)
@@ -284,7 +306,7 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
                    camera_hfov_rad: float = 1.2, camera_pitch_deg: float = 0.0,
                    with_depth: bool = True, depth_rate_hz: float = 5.0,
                    start_xy_yaw: tuple[float, float, float] = (-LOOP_HALF_M, -LOOP_HALF_M, math.pi / 2),
-                   goal_marker: bool = False) -> dict:
+                   goal_marker: bool = False, stereo_baseline_m: float = 0.0) -> dict:
     if layout not in ("loop", "random"):
         raise ValueError("layout 必須是 loop 或 random")
     if imu_mount not in IMU_MOUNTS:
@@ -296,6 +318,8 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
     start_x, start_y, start_yaw = start_xy_yaw
     if max(abs(start_x), abs(start_y)) > ROOM_HALF_M - 0.5:
         raise ValueError("出生點離牆至少 0.5 m")
+    if not 0 <= stereo_baseline_m <= 0.3:
+        raise ValueError("雙目基線需介於 0–0.3 m（0 表示單目）")
 
     tree = ET.parse(TEMPLATE)
     world = tree.getroot().find("world")
@@ -303,7 +327,9 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
     imu_discrete = _configure_imu(world, imu_rate_hz, imu_mount)
     camera = _configure_camera(world, camera_width, camera_height, camera_rate_hz,
                                camera_hfov_rad, camera_pitch_deg, with_depth, depth_rate_hz)
-    placed = _place_obstacles(world, rng, obstacles, layout, (start_x, start_y))
+    if stereo_baseline_m > 0:
+        _add_right_camera(world, stereo_baseline_m)
+    placed =_place_obstacles(world, rng, obstacles, layout, (start_x, start_y))
     texture_count = _add_texture(world, random.Random(seed ^ 0x7E57)) if texture else 0
     world.find("./model[@name='rover']/pose").text = _fmt((start_x, start_y, 0.067, 0, 0, start_yaw))
     marker_xy = (start_x + 0.8 * math.cos(start_yaw), start_y + 0.8 * math.sin(start_yaw))   # 出生點正前方 0.8 m
@@ -314,7 +340,7 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
     sdf_path, urdf_path, json_path = (output.with_suffix(s) for s in (".sdf", ".urdf", ".json"))
     ET.indent(tree, space="  ")
     tree.write(sdf_path, encoding="utf-8", xml_declaration=True)
-    urdf = _robot_urdf(IMU_MOUNTS[imu_mount], camera_pitch_deg)
+    urdf = _robot_urdf(IMU_MOUNTS[imu_mount], camera_pitch_deg, stereo_baseline_m)
     ET.indent(urdf, space="  ")
     urdf.write(urdf_path, encoding="utf-8", xml_declaration=True)
 
@@ -331,6 +357,9 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
         "camera_xyz_in_base": list(CAMERA_XYZ),
         "imu": {"mount": imu_mount, "xyz_in_base": list(IMU_MOUNTS[imu_mount]),
                 "rate_hz": imu_rate_hz, **MPU6050_NOISE, **imu_discrete, "accel_scale": list(SIM_ACCEL_SCALE)},
+        # 右相機的光學座標系 = 左相機光學座標系沿 x（朝右）平移 baseline_m
+        "stereo": {"baseline_m": stereo_baseline_m, "right_topic": "/camera_right/image_raw"}
+                  if stereo_baseline_m > 0 else None,
         "with_depth": with_depth,
         "depth_rate_hz": depth_rate_hz if with_depth else None,
         "files": {"sdf": str(sdf_path), "urdf": str(urdf_path)},
@@ -359,6 +388,8 @@ def main() -> int:
     parser.add_argument("--no-depth", action="store_true", help="不產生真值深度相機")
     parser.add_argument("--depth-rate", type=float, default=5.0, help="真值深度相機頻率（Hz）；建圖不需要和 RGB 一樣快")
     parser.add_argument("--goal-marker", action="store_true", help="加一個可以在 Gazebo 畫面拖曳的目標標記（互動模式）")
+    parser.add_argument("--stereo-baseline", type=float, default=0.0,
+                        help="雙目基線（m），0 為單目；右相機發布 /camera_right/image（更新紀錄 056）")
     args = parser.parse_args()
     manifest = generate_world(
         args.output, seed=args.seed, obstacles=args.obstacles, layout=args.layout,
@@ -366,7 +397,7 @@ def main() -> int:
         camera_width=args.camera_width, camera_height=args.camera_height,
         camera_rate_hz=args.camera_rate, camera_hfov_rad=args.camera_hfov,
         camera_pitch_deg=args.camera_pitch_deg, with_depth=not args.no_depth, depth_rate_hz=args.depth_rate,
-        goal_marker=args.goal_marker)
+        goal_marker=args.goal_marker, stereo_baseline_m=args.stereo_baseline)
     print(f"已產生 {manifest['files']['sdf']}：{len(manifest['obstacles'])} 個障礙物、"
           f"{manifest['texture_patches']} 塊紋理（seed={args.seed}）")
     return 0

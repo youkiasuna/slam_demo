@@ -3,6 +3,7 @@
 #   bash scripts/run_openvins.sh <run 目錄> [標籤]
 # run 目錄需含 bag/ 與 world.json（record_sim.sh 的輸出）。結果寫到 <run>/slam/<標籤>/。
 # 環境變數 OV_SET="key=value key=value" 可臨時覆蓋設定。
+# OV_STEREO=1：用錄影裡的雙目（cam0 + cam1，場景要用 STEREO_BASELINE 錄，更新紀錄 056）。
 # 同時跑多組時給每組不同的 SLAM_DOMAIN_ID（pixi 啟動時會把 ROS_DOMAIN_ID 設回 61，所以不能直接用它），
 # 否則每組會收到其他組播放的重複 IMU 資料，時間差為 0 而算出 NaN。
 set -euo pipefail
@@ -21,9 +22,18 @@ source "$ROOT/third_party/ws/install/setup.bash"
 set -u
 set_args=()
 for kv in ${OV_SET:-}; do set_args+=(--set "$kv"); done
+STEREO="${OV_STEREO:-0}"
+play_topics=(/clock /camera/image_raw /imu/data)
+if [[ "$STEREO" == 1 ]]; then
+  set_args+=(--stereo)
+  play_topics+=(/camera_right/image_raw)
+  ov_cams=(-p use_stereo:=true -p max_cameras:=2)
+else
+  ov_cams=(-p use_stereo:=false -p max_cameras:=1)
+fi
 python "$ROOT/tools/make_openvins_config.py" --manifest "$RUN/world.json" --out "$OUT/config" "${set_args[@]}" \
   ${OV_ACCEL_SCALE:+--accel-scale $OV_ACCEL_SCALE} >/dev/null
-echo "${OV_SET:-} accel_scale=${OV_ACCEL_SCALE:-1 1 1}" > "$OUT/overrides.txt"
+echo "${OV_SET:-} accel_scale=${OV_ACCEL_SCALE:-1 1 1} stereo=$STEREO" > "$OUT/overrides.txt"
 [[ -f "$RUN/truth.tum" ]] || python "$ROOT/tools/export_truth.py" --bag "$RUN/bag" --out "$RUN/truth.tum"
 
 # 注意：非互動式 bash 放到背景的程式會忽略 SIGINT，所以一律用 SIGTERM 讓它們正常收尾
@@ -36,7 +46,7 @@ cleanup() {
 trap cleanup EXIT
 
 setsid ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
-  -p use_sim_time:=true -p verbosity:=INFO -p use_stereo:=false -p max_cameras:=1 \
+  -p use_sim_time:=true -p verbosity:=INFO "${ov_cams[@]}" \
   -p config_path:="$OUT/config/estimator_config.yaml" >"$OUT/openvins.log" 2>&1 &
 PIDS+=("$!")
 setsid python "$ROOT/tools/pose_logger.py" --topic /ov_msckf/poseimu --type pose_cov \
@@ -52,7 +62,7 @@ sleep 3
 
 start_wall=$(date +%s.%N)
 ros2 bag play "$RUN/bag" --clock "${PLAY_CLOCK_HZ:-200}" --rate "$RATE" \
-  --topics /clock /camera/image_raw /imu/data >"$OUT/play.log" 2>&1
+  --topics "${play_topics[@]}" >"$OUT/play.log" 2>&1
 end_wall=$(date +%s.%N)
 sleep 2
 kill -TERM -- "-$LOGGER" "-$SLAMBAG" 2>/dev/null || true

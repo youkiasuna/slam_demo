@@ -28,6 +28,8 @@ def main() -> int:
                    "/sim/truth_odom": 100.0}
     if manifest.get("depth_rate_hz") and "/sim/depth" in bag_topics(args.bag):
         expected_hz["/sim/depth"] = manifest["depth_rate_hz"]
+    if manifest.get("stereo"):
+        expected_hz[manifest["stereo"]["right_topic"]] = manifest["camera"]["rate_hz"]
     stamps: dict[str, list[float]] = {t: [] for t in expected_hz}
     for topic, msg in read_messages(args.bag, list(expected_hz)):
         stamps[topic].append(stamp_s(msg))
@@ -48,6 +50,12 @@ def main() -> int:
         entry["pass"] = entry["ratio"] >= args.min_ratio and entry["max_gap_s"] <= args.max_gap_s
         ok &= entry["pass"]
         report[topic] = entry
+    if manifest.get("stereo"):
+        # OpenVINS 雙目要左右同一個時間戳才配得成對（更新紀錄 056）
+        left = set(stamps["/camera/image_raw"])
+        right = set(stamps[manifest["stereo"]["right_topic"]])
+        report["stereo_paired_ratio"] = len(left & right) / max(1, len(left))
+        ok &= report["stereo_paired_ratio"] >= args.min_ratio
     report["pass"] = ok
     text = json.dumps(report, indent=2, ensure_ascii=False)
     print(text)

@@ -3,6 +3,7 @@
 指標：
   ate_se3_m        整條軌跡 SE(3) 對齊（不調尺度）後的位置 RMSE；VIO 應已有公尺尺度
   scale            Sim(3) 對齊得到的尺度；1.0 表示尺度正確
+  segment_scale    每 10 s 的路程比（估計 / 真值）：誤差中位數、p90、低於 0.6（塌縮）與高於 1/0.6（暴衝）的段數
   rpe_1m_m         每走 1 m 的相對位置誤差（RMSE）
   rot_ate_deg      SE(3) 對齊後的旋轉誤差（RMSE）
   ate_posyaw_m     只對齊位置與航向（4 自由度）後的位置 RMSE；VIO 已對齊重力，這是 VIO 的標準評估方式
@@ -51,6 +52,28 @@ def path_length(xyz: np.ndarray) -> float:
     return float(np.linalg.norm(np.diff(xyz, axis=0), axis=1).sum()) if len(xyz) > 1 else 0.0
 
 
+def segment_scale(t: np.ndarray, ref_xyz: np.ndarray, est_xyz: np.ndarray, window_s: float = 10.0,
+                  min_path_m: float = 0.3, collapse_ratio: float = 0.6) -> dict:
+    """每 window_s 秒一段的路程比（估計 / 真值）。整條軌跡的 Sim(3) 尺度看不到短時間的尺度塌縮
+    （例如等速慢行 20 s 估成一半速度，更新紀錄 021），這裡逐段看；ratio < collapse_ratio 算塌縮（和 vio_guard 的 0.6 一致），
+    ratio > 1 / collapse_ratio 算暴衝（單目在弱激勵下發散時是這種，更新紀錄 056）。"""
+    ratios = []
+    start = t[0]
+    while start + window_s <= t[-1]:
+        sel = (t >= start) & (t < start + window_s)
+        truth_len = path_length(ref_xyz[sel])
+        if sel.sum() >= 2 and truth_len >= min_path_m:
+            ratios.append(path_length(est_xyz[sel]) / truth_len)
+        start += window_s
+    if not ratios:
+        return {"window_s": window_s, "windows": 0}
+    r = np.array(ratios)
+    err = np.abs(r - 1)
+    return {"window_s": window_s, "windows": int(len(r)), "median_abs_err": float(np.median(err)),
+            "p90_abs_err": float(np.percentile(err, 90)), "min_ratio": float(r.min()), "max_ratio": float(r.max()),
+            "collapse_windows": int((r < collapse_ratio).sum()), "blowup_windows": int((r > 1 / collapse_ratio).sum())}
+
+
 def evaluate(truth: PoseTrajectory3D, est: PoseTrajectory3D, head_align_s: float, gap_s: float) -> tuple[dict, dict]:
     report: dict = {}
     est_times = est.timestamps
@@ -70,6 +93,7 @@ def evaluate(truth: PoseTrajectory3D, est: PoseTrajectory3D, head_align_s: float
     ref, est_sync = sync.associate_trajectories(truth, est, max_diff=0.02)
     report["matched_poses"] = int(ref.num_poses)
     report["truth_path_m"] = path_length(ref.positions_xyz)
+    report["segment_scale"] = segment_scale(ref.timestamps, ref.positions_xyz, est_sync.positions_xyz)
 
     est_se3 = copy.deepcopy(est_sync)
     est_se3.align(ref, correct_scale=False)

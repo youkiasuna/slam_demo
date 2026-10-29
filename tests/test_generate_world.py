@@ -62,6 +62,21 @@ def test_no_depth_removes_depth_sensor(tmp_path):
     assert world.find(".//sensor[@name='rgb_camera']") is not None
 
 
+def test_stereo_adds_right_camera(tmp_path):
+    manifest, world = _generate(tmp_path, stereo_baseline_m=0.065, camera_rate_hz=15.0)
+    link = world.find("./model[@name='rover']/link[@name='camera_link']")
+    left, right = link.find("sensor[@name='rgb_camera']"), link.find("sensor[@name='rgb_camera_right']")
+    assert right.find("topic").text == "/camera_right/image"
+    assert [float(v) for v in right.find("pose").text.split()] == pytest.approx([0, -0.065, 0, 0, 0, 0])
+    for tag in ("update_rate", "camera/horizontal_fov", "camera/image/width", "camera/noise/stddev"):
+        assert right.find(tag).text == left.find(tag).text
+    assert manifest["stereo"]["baseline_m"] == 0.065
+    urdf = ET.parse(manifest["files"]["urdf"]).getroot()
+    assert urdf.find("./joint[@name='camera_right_optical_joint']/origin").get("xyz").split()[1] == "-0.065"
+    mono, mono_world = _generate(tmp_path / "mono")
+    assert mono["stereo"] is None and mono_world.find(".//sensor[@name='rgb_camera_right']") is None
+
+
 def test_texture_can_be_disabled(tmp_path):
     textured, _ = _generate(tmp_path / "t", texture=True)
     plain, _ = _generate(tmp_path / "p", texture=False)

@@ -37,15 +37,34 @@ def apply_overrides(text: str, overrides: dict[str, str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _camera_yaml(name: str, t_imu_cam: np.ndarray, overlaps: list[int], cam: dict, topic: str) -> str:
+    return f"""{name}:
+  T_imu_cam:
+{_matrix_yaml(t_imu_cam, "    ")}
+  cam_overlaps: {overlaps}
+  camera_model: pinhole
+  distortion_coeffs: [0.0, 0.0, 0.0, 0.0]
+  distortion_model: radtan
+  intrinsics: [{cam["fx"]:.6f}, {cam["fy"]:.6f}, {cam["cx"]:.6f}, {cam["cy"]:.6f}]
+  resolution: [{cam["width"]}, {cam["height"]}]
+  rostopic: {topic}
+"""
+
+
 def write_config(manifest: dict, out_dir: Path, image_topic: str = "/camera/image_raw",
                  imu_topic: str = "/imu/data", overrides: dict[str, str] | None = None,
-                 accel_scale: tuple[float, float, float] | None = None) -> Path:
+                 accel_scale: tuple[float, float, float] | None = None, stereo: bool = False) -> Path:
     """accel_scale：加速度計各軸的比例（量測 = 比例 × 真實），寫進 kalibr 模型的 Ta，OpenVINS 傳播時用 Ta⁻¹ 修正。
-    沒給時用場景清單的 imu.accel_scale（模擬的校正值，見 sim/generate_world.py），舊清單沒有就是 1。"""
+    沒給時用場景清單的 imu.accel_scale（模擬的校正值，見 sim/generate_world.py），舊清單沒有就是 1。
+    stereo：加上場景清單裡的右相機（cam1）並開啟雙目追蹤；場景沒有雙目時報錯（更新紀錄 056）。"""
     out_dir.mkdir(parents=True, exist_ok=True)
     imu, cam = manifest["imu"], manifest["camera"]
     if accel_scale is None:
         accel_scale = tuple(imu.get("accel_scale", (1.0, 1.0, 1.0)))
+    if stereo:
+        if not manifest.get("stereo"):
+            raise ValueError("場景清單沒有雙目（generate_world.py --stereo-baseline）")
+        overrides = {**(overrides or {}), "use_stereo": "true", "max_cameras": "2"}
 
     estimator = TEMPLATE.read_text(encoding="utf-8")
     estimator = estimator.replace('filepath_est: "/tmp/ov_estimate.txt"', f'filepath_est: "{out_dir}/ov_estimate.txt"')
@@ -83,19 +102,11 @@ imu0:
 {_matrix_yaml(np.zeros((3, 3)), "    ")}
 """, encoding="utf-8")
 
-    (out_dir / "kalibr_imucam_chain.yaml").write_text(f"""%YAML:1.0
-
-cam0:
-  T_imu_cam:
-{_matrix_yaml(t_imu_camera(manifest), "    ")}
-  cam_overlaps: []
-  camera_model: pinhole
-  distortion_coeffs: [0.0, 0.0, 0.0, 0.0]
-  distortion_model: radtan
-  intrinsics: [{cam["fx"]:.6f}, {cam["fy"]:.6f}, {cam["cx"]:.6f}, {cam["cy"]:.6f}]
-  resolution: [{cam["width"]}, {cam["height"]}]
-  rostopic: {image_topic}
-""", encoding="utf-8")
+    cameras = _camera_yaml("cam0", t_imu_camera(manifest), [1] if stereo else [], cam, image_topic)
+    if stereo:
+        cameras += "\n" + _camera_yaml("cam1", t_imu_camera(manifest, right=True), [0], cam,
+                                       manifest["stereo"]["right_topic"])
+    (out_dir / "kalibr_imucam_chain.yaml").write_text("%YAML:1.0\n\n" + cameras, encoding="utf-8")
     return out_dir / "estimator_config.yaml"
 
 
@@ -107,11 +118,12 @@ def main() -> int:
                         help="加速度計各軸比例（量測 = 比例 × 真實）；預設用場景清單的 imu.accel_scale")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                         help="覆蓋 estimator_config.yaml 的參數，可重複")
+    parser.add_argument("--stereo", action="store_true", help="用場景的雙目（cam0 + cam1）")
     args = parser.parse_args()
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     overrides = dict(item.split("=", 1) for item in args.set)
     print(write_config(manifest, args.out.resolve(), overrides=overrides,
-                       accel_scale=tuple(args.accel_scale) if args.accel_scale else None))
+                       accel_scale=tuple(args.accel_scale) if args.accel_scale else None, stereo=args.stereo))
     return 0
 
 
