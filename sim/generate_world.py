@@ -111,6 +111,49 @@ def _configure_camera(world: ET.Element, width: int, height: int, rate_hz: float
             "horizontal_fov_rad": hfov_rad, "pitch_deg": pitch_deg}
 
 
+MARKER_VISIBILITY_FLAG = 2            # 目標標記的 visual 用這個位元
+SENSOR_VISIBILITY_MASK = 0xFFFFFFFF & ~MARKER_VISIBILITY_FLAG   # 機器人相機不畫有這個位元的 visual
+
+
+def _add_goal_marker(world: ET.Element, xy) -> None:
+    """互動模式的目標標記（更新紀錄 051）：在 Gazebo 畫面用平移工具拖到想去的地方，nav/goal_marker.py 讀它的位置送給 Nav2。
+    紅色扁圓盤、沒有碰撞（車子開過去不會撞）、不受重力（拖到哪就停在哪）；visual 的 visibility_flags 讓機器人的
+    RGB / 深度相機看不到它（相機的 visibility_mask 不含這個位元），不影響 SLAM 與避障，只有 Gazebo 畫面看得到。"""
+    model = _sub(world, "model", name="goal_marker")
+    _sub(model, "pose", _fmt((xy[0], xy[1], 0.004, 0, 0, 0)))
+    link = _sub(model, "link", name="link")
+    _sub(link, "gravity", "false")
+    inertial = _sub(link, "inertial")
+    _sub(inertial, "mass", "0.01")
+    inertia = _sub(inertial, "inertia")
+    for tag in ("ixx", "iyy", "izz"):
+        _sub(inertia, tag, "1e-5")
+    for name, geom, size, rgba in (("disk", "cylinder", (0.15, 0.006), (0.9, 0.1, 0.1)),
+                                   ("arrow", "box", (0.18, 0.04, 0.008), (1.0, 1.0, 1.0))):
+        visual = _sub(link, "visual", name=name)
+        if name == "arrow":
+            _sub(visual, "pose", _fmt((0.06, 0, 0.004, 0, 0, 0)))
+        g = _sub(_sub(visual, "geometry"), geom)
+        if geom == "cylinder":
+            _sub(g, "radius", f"{size[0]:g}")
+            _sub(g, "length", f"{size[1]:g}")
+        else:
+            _sub(g, "size", _fmt(size))
+        material = _sub(visual, "material")
+        _sub(material, "ambient", _fmt((*rgba, 1)))
+        _sub(material, "diffuse", _fmt((*rgba, 1)))
+        _sub(visual, "visibility_flags", str(MARKER_VISIBILITY_FLAG))
+    # 自己的位姿話題 /model/goal_marker/pose（世界座標）：dynamic_pose/info 橋接成 TFMessage 時模型名稱會掉，認不出哪個是標記
+    plugin = _sub(model, "plugin", filename="gz-sim-pose-publisher-system", name="gz::sim::systems::PosePublisher")
+    for tag, text in (("publish_model_pose", "true"), ("publish_link_pose", "false"), ("publish_nested_model_pose", "false"),
+                      ("use_pose_vector_msg", "false"), ("update_frequency", "10")):
+        _sub(plugin, tag, text)
+    for sensor in world.findall("./model[@name='rover']/link[@name='camera_link']/sensor"):
+        camera = sensor.find("camera")
+        if camera is not None:
+            _sub(camera, "visibility_mask", str(SENSOR_VISIBILITY_MASK))
+
+
 def _add_patch(link: ET.Element, name: str, pose, size, rgba) -> None:
     visual = _sub(link, "visual", name=name)
     _sub(visual, "pose", _fmt((*pose, 0, 0, 0)))
@@ -240,7 +283,7 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
                    camera_hfov_rad: float = 1.2, camera_pitch_deg: float = 0.0,
                    with_depth: bool = True, depth_rate_hz: float = 5.0,
                    start_xy_yaw: tuple[float, float, float] = (-LOOP_HALF_M, -LOOP_HALF_M, math.pi / 2),
-                   ) -> dict:
+                   goal_marker: bool = False) -> dict:
     if layout not in ("loop", "random"):
         raise ValueError("layout 必須是 loop 或 random")
     if imu_mount not in IMU_MOUNTS:
@@ -262,6 +305,9 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
     placed = _place_obstacles(world, rng, obstacles, layout, (start_x, start_y))
     texture_count = _add_texture(world, random.Random(seed ^ 0x7E57)) if texture else 0
     world.find("./model[@name='rover']/pose").text = _fmt((start_x, start_y, 0.067, 0, 0, start_yaw))
+    marker_xy = (start_x + 0.8 * math.cos(start_yaw), start_y + 0.8 * math.sin(start_yaw))   # 出生點正前方 0.8 m
+    if goal_marker:
+        _add_goal_marker(world, marker_xy)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     sdf_path, urdf_path, json_path = (output.with_suffix(s) for s in (".sdf", ".urdf", ".json"))
@@ -288,6 +334,8 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
         "depth_rate_hz": depth_rate_hz if with_depth else None,
         "files": {"sdf": str(sdf_path), "urdf": str(urdf_path)},
     }
+    if goal_marker:
+        manifest["goal_marker_xy"] = [round(v, 3) for v in marker_xy]
     json_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return manifest
 
@@ -309,13 +357,15 @@ def main() -> int:
     parser.add_argument("--camera-pitch-deg", type=float, default=0.0, help="正值為朝下")
     parser.add_argument("--no-depth", action="store_true", help="不產生真值深度相機")
     parser.add_argument("--depth-rate", type=float, default=5.0, help="真值深度相機頻率（Hz）；建圖不需要和 RGB 一樣快")
+    parser.add_argument("--goal-marker", action="store_true", help="加一個可以在 Gazebo 畫面拖曳的目標標記（互動模式）")
     args = parser.parse_args()
     manifest = generate_world(
         args.output, seed=args.seed, obstacles=args.obstacles, layout=args.layout,
         texture=not args.no_texture, imu_mount=args.imu_mount, imu_rate_hz=args.imu_rate,
         camera_width=args.camera_width, camera_height=args.camera_height,
         camera_rate_hz=args.camera_rate, camera_hfov_rad=args.camera_hfov,
-        camera_pitch_deg=args.camera_pitch_deg, with_depth=not args.no_depth, depth_rate_hz=args.depth_rate)
+        camera_pitch_deg=args.camera_pitch_deg, with_depth=not args.no_depth, depth_rate_hz=args.depth_rate,
+        goal_marker=args.goal_marker)
     print(f"已產生 {manifest['files']['sdf']}：{len(manifest['obstacles'])} 個障礙物、"
           f"{manifest['texture_patches']} 塊紋理（seed={args.seed}）")
     return 0

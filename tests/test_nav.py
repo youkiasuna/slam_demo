@@ -965,3 +965,31 @@ def test_posegraph_loop_edge_pulls_middle_back():
     err_est = np.hypot(*(est[:, :2] - true[:, :2]).T).max()
     err_opt = np.hypot(*(opt[:, :2] - true[:, :2]).T).max()
     assert err_opt < 0.5 * err_est
+
+
+def test_marker_tracker_sends_only_after_drag_settles():
+    """第一筆當基準不送；拖曳途中（還在動）不送；停住 1 s、離上個目標 > 0.15 m 才送；小抖動不再送。"""
+    from nav.goal_marker import MarkerTracker
+    tr = MarkerTracker(min_move_m=0.15, stable_s=1.0)
+    assert tr.update(0.0, -2.8, -2.0, 0.0) is None              # 基準（啟動時的位置）
+    for k in range(10):                                          # 拖曳中
+        assert tr.update(0.1 * k + 0.1, -2.8 + 0.2 * k, -2.0, 0.0) is None
+    assert tr.update(1.5, -1.0, -2.0, 0.0) is None               # t = 1.0 起停在 (−1.0, −2.0)
+    assert tr.update(1.9, -1.0, -2.0, 0.0) is None
+    assert tr.update(2.1, -1.0, -2.0, 0.0) == (-1.0, -2.0, 0.0)  # 停住 1.1 s
+    assert tr.update(5.0, -1.01, -2.0, 0.0) is None              # 小抖動
+    assert tr.update(9.0, -1.05, -2.0, 0.0) is None              # 離上個目標 < 0.15 m
+
+
+def test_goal_marker_node_constructs(tmp_path):
+    """GoalMarker 節點建得起來（屬性名稱不能和 rclpy Node 的唯讀屬性撞名，例如 handle），一開始就寫出空的結果檔。"""
+    import json
+    import rclpy
+    from nav.goal_marker import GoalMarker, MarkerTracker
+    rclpy.init()
+    try:
+        node = GoalMarker(tmp_path / "goals.json", MarkerTracker(), "/sim/goal_marker")
+        assert json.loads((tmp_path / "goals.json").read_text())["results"] == []
+        node.destroy_node()
+    finally:
+        rclpy.try_shutdown()

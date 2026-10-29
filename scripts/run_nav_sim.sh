@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 階段 4 閉環測試：Gazebo → OpenVINS（即時）→ TF 橋接 → 即時建圖 → 建圖圈 → Nav2 導航到多個目標 → 評估。
 # 在 pixi 環境內執行：pixi run nav-sim
-# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）TEST_MAP_FAULT_S（同上，建圖圈開始後幾秒）ALLOW_UNKNOWN（1 規劃可穿過未知區）WARMUP（1：建圖圈前先暖機）INFLATION（膨脹半徑 m）COST_SCALING（膨脹成本衰減）RELOC_GPU（1：重新定位的特徵比對用 GPU）CLOCK_HZ（/clock 降頻，0 不降）FREEZE_MAP（預設 2：只鎖建圖圈已知的格子；1：建圖圈後全部凍結；0：不凍結）CORNER_SPIN（1：建圖圈在中間三個角原地轉一圈）SCAN_MATCH（1：深度和建圖圈地圖比對、只記錄；2：發布修正、用深度確認錨點）EXPLORE（1：建圖圈後探索房間內部、原地轉補死角）LAP_SCAN（1：建圖圈中深度和幾秒前的地圖比對、邊建圖邊修正，需 SCAN_MATCH=2）LOOP_PG（1：迴環修正用位姿圖優化，需 LOOP=1）SCAN_PARTIAL（1：掃描比對只有一個軸退化時只修可觀的分量，需 SCAN_MATCH=2）CONTROLLER（rpp 或 mppi）STATIC_LAYER（0：全域 costmap 不用靜態地圖）RUN_NAME FORCE_GPU
+# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）TEST_MAP_FAULT_S（同上，建圖圈開始後幾秒）ALLOW_UNKNOWN（1 規劃可穿過未知區）WARMUP（1：建圖圈前先暖機）INFLATION（膨脹半徑 m）COST_SCALING（膨脹成本衰減）RELOC_GPU（1：重新定位的特徵比對用 GPU）CLOCK_HZ（/clock 降頻，0 不降）FREEZE_MAP（預設 2：只鎖建圖圈已知的格子；1：建圖圈後全部凍結；0：不凍結）CORNER_SPIN（1：建圖圈在中間三個角原地轉一圈）SCAN_MATCH（1：深度和建圖圈地圖比對、只記錄；2：發布修正、用深度確認錨點）EXPLORE（1：建圖圈後探索房間內部、原地轉補死角）LAP_SCAN（1：建圖圈中深度和幾秒前的地圖比對、邊建圖邊修正，需 SCAN_MATCH=2）LOOP_PG（1：迴環修正用位姿圖優化，需 LOOP=1）SCAN_PARTIAL（1：掃描比對只有一個軸退化時只修可觀的分量，需 SCAN_MATCH=2）GLOBAL_PADDING（全域 costmap 車身外擴 m，比 inscribed 0.16 + 外擴 還窄的縫不規劃）INTERACTIVE（1：建圖後在 Gazebo 拖曳目標標記或用 RViz 指定目標，INTERACTIVE_S 秒或 Ctrl+C 結束）VIEW（1：在主機桌面開 Gazebo 與 RViz）CONTROLLER（rpp 或 mppi）STATIC_LAYER（0：全域 costmap 不用靜態地圖）RUN_NAME FORCE_GPU
 #
 # 真值的用途只有兩個：建圖圈用它開車（代替實際上人工遙控繞場）、事後評估。
 # SLAM、建圖、Nav2 都只看相機與 IMU。
@@ -52,11 +52,14 @@ source "$ROOT/third_party/ws/install/setup.bash"
 set -u
 
 # --- 場景與模擬 -------------------------------------------------------------
+# 互動模式（INTERACTIVE=1，更新紀錄 051）：建圖後不跑目標檔，在 Gazebo 拖曳紅色目標標記或用 RViz 的 2D Goal Pose 指定目標
+INTERACTIVE="${INTERACTIVE:-0}"
+MARKER_ARG=(); [[ "$INTERACTIVE" == 1 ]] && MARKER_ARG=(--goal-marker)
 if [[ "$DEPTH_TOPIC" == "/sim/depth" ]]; then
-  python sim/generate_world.py --seed "$SEED" --output "$RUN/world" --depth-rate 5
+  python sim/generate_world.py --seed "$SEED" --output "$RUN/world" --depth-rate 5 "${MARKER_ARG[@]}"
 else
   # 純相機：不產生真值深度相機，省下 Gazebo 算圖與橋接的 CPU
-  python sim/generate_world.py --seed "$SEED" --output "$RUN/world" --no-depth
+  python sim/generate_world.py --seed "$SEED" --output "$RUN/world" --no-depth "${MARKER_ARG[@]}"
 fi
 start gazebo.log gz sim -r -s --headless-rendering "$RUN/world.sdf" -v 2
 # /clock 降頻（CLOCK_HZ，預設 100；0 = 不降頻）：Gazebo 每個物理步（2.5 ms）發一次 /clock，每個 use_sim_time 的
@@ -69,7 +72,24 @@ if [[ "$CLOCK_HZ" != 0 ]]; then
   BRIDGE_CFG="$RUN/bridge.yaml"
   start clock.log ros2 run topic_tools throttle messages /clock_raw "$CLOCK_HZ" /clock
 fi
+if [[ "$INTERACTIVE" == 1 ]]; then
+  # 目標標記的位置（世界座標，標記的 PosePublisher）→ /sim/goal_marker（只給 nav/goal_marker.py，不可接進定位）
+  [[ "$BRIDGE_CFG" == "$RUN/bridge.yaml" ]] || cp "$BRIDGE_CFG" "$RUN/bridge.yaml"
+  BRIDGE_CFG="$RUN/bridge.yaml"
+  cat >> "$BRIDGE_CFG" <<'YAML'
+
+- ros_topic_name: /sim/goal_marker
+  gz_topic_name: /model/goal_marker/pose
+  ros_type_name: geometry_msgs/msg/PoseStamped
+  gz_type_name: gz.msgs.Pose
+  direction: GZ_TO_ROS
+YAML
+fi
 start bridge.log ros2 run ros_gz_bridge parameter_bridge --ros-args -p config_file:="$BRIDGE_CFG"
+if [[ "${VIEW:-0}" == 1 ]]; then
+  # 在主機桌面（DISPLAY，預設 :0）開 Gazebo 畫面與 RViz，看得到建圖圈；關掉視窗不影響模擬
+  start view.log bash "$ROOT/scripts/view_sim.sh"
+fi
 start rsp.log ros2 run robot_state_publisher robot_state_publisher --ros-args \
   -p use_sim_time:=true -p robot_description:="$(< "$RUN/world.urdf")"
 python tools/check_topics.py --timeout 90 | tee "$RUN/topic_check.json"
@@ -231,6 +251,12 @@ if [[ "${ALLOW_UNKNOWN:-0}" == 1 ]]; then
   # 探索式導航：路線可以穿過建圖圈沒看過的區域，邊走邊由即時深度補上障礙物、重新規劃
   sed -i "s|      allow_unknown: false|      allow_unknown: true|" "$RUN/nav2_params.yaml"
 fi
+if [[ -n "${GLOBAL_PADDING:-}" ]]; then
+  # 全域 costmap 的車身外擴（只影響規劃）：inscribed 半徑 0.16 + 外擴，比這窄的縫規劃不走。位姿圖（050）讓地圖內部準了以後，
+  # 原本被畫歪的障礙物擋住的 0.54 m 窄縫（比車子原地轉的直徑 0.53 m 只寬一點）變成可走，b50_s3 146 條路線有 48 條穿過、卡在縫旁有接觸
+  sed -i "/^global_costmap:/,/^[a-z]/ s|^\(      footprint: .*\)$|\1\n      footprint_padding: $GLOBAL_PADDING|" "$RUN/nav2_params.yaml"
+  grep -q "footprint_padding: $GLOBAL_PADDING" "$RUN/nav2_params.yaml" || { echo "GLOBAL_PADDING 沒有套用" >&2; exit 1; }
+fi
 if [[ -n "${INFLATION:-}" ]]; then
   # 純相機的深度誤差讓障礙物在地圖上本來就比實際胖 10–20 cm，再膨脹 0.6 m 窄道就堵住；可改小（更新紀錄 024）
   sed -i "s|        inflation_radius: 0.6$|        inflation_radius: $INFLATION|" "$RUN/nav2_params.yaml"
@@ -289,9 +315,20 @@ if [[ "${EXPLORE:-0}" == 1 ]]; then
   [[ "$FREEZE_MAP" != 0 ]] && srv_call /live_mapper/freeze std_srvs/srv/SetBool "{data: true}" | tail -1
   [[ "$RELOC" == 1 ]] && srv_call /relocalizer/localize std_srvs/srv/SetBool "{data: true}" | tail -1
 fi
-python nav/run_goals.py --goals "$GOALS" --out "$RUN/goals_log.json" --timeout 150 &
-wait $!
-nav_rc=$?
+if [[ "$INTERACTIVE" == 1 ]]; then
+  echo "互動模式：在 Gazebo 用平移工具拖曳紅色目標標記（停住 1 秒後出發），或在 RViz 用 2D Goal Pose；" \
+       "Ctrl+C 結束（最長 ${INTERACTIVE_S:-3600} s），之後照常收尾與評估"
+  timeout "${INTERACTIVE_S:-3600}" python nav/goal_marker.py --out "$RUN/goals_log.json" &
+  GOAL_PID=$!
+  trap 'kill -INT "$GOAL_PID" 2>/dev/null' INT   # Ctrl+C 只結束互動，接著收尾
+  wait "$GOAL_PID"; wait "$GOAL_PID" 2>/dev/null
+  trap - INT
+  nav_rc=0
+else
+  python nav/run_goals.py --goals "$GOALS" --out "$RUN/goals_log.json" --timeout 150 &
+  wait $!
+  nav_rc=$?
+fi
 set -e
 
 # --- 收尾與評估 -------------------------------------------------------------

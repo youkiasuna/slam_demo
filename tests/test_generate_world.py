@@ -82,3 +82,17 @@ def test_manifest_is_valid_json(tmp_path):
 def test_rejects_invalid_arguments(tmp_path, kwargs):
     with pytest.raises(ValueError):
         gw.generate_world(tmp_path / "bad", **kwargs)
+
+
+def test_goal_marker_hidden_from_robot_cameras(tmp_path):
+    """互動模式的目標標記：在出生點前方，visual 有 visibility_flags，兩個機器人相機的 visibility_mask 不含那個位元。"""
+    import xml.etree.ElementTree as ET
+    m = gw.generate_world(tmp_path / "world", seed=3, goal_marker=True)
+    root = ET.parse(m["files"]["sdf"]).getroot()
+    flags = {int(v.find("visibility_flags").text) for v in root.findall(".//model[@name='goal_marker']//visual")}
+    masks = [int(c.text) for c in root.findall(".//model[@name='rover']//sensor/camera/visibility_mask")]
+    assert flags == {gw.MARKER_VISIBILITY_FLAG} and len(masks) == 2
+    assert all(mask & gw.MARKER_VISIBILITY_FLAG == 0 for mask in masks)
+    assert "goal_marker_xy" in m
+    plain = gw.generate_world(tmp_path / "plain", seed=3)
+    assert ET.parse(plain["files"]["sdf"]).getroot().find(".//model[@name='goal_marker']") is None
