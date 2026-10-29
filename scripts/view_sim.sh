@@ -21,6 +21,7 @@ if [[ "${INTERACTIVE:-0}" == 1 ]]; then
   PLUGIN_DIR="$ROOT/build/gui_plugins"
   [[ -f "$PLUGIN_DIR/libGoalArrow.so" ]] || bash "$ROOT/scripts/build_gui_plugins.sh"
   export GZ_GUI_PLUGIN_PATH="$PLUGIN_DIR${GZ_GUI_PLUGIN_PATH:+:$GZ_GUI_PLUGIN_PATH}"
+  # 目標箭頭外掛也會藏起 Gazebo 的重置鈕（<hide_reset>）
   cat "${CONDA_PREFIX:?要在 pixi 環境內執行}/share/gz/gz-sim8/gui/gui.config" \
       "$ROOT/sim/gui_plugins/goal_arrow/plugin.config" > "$PLUGIN_DIR/gui_interactive.config"
   GZ_ARGS=(--gui-config "$PLUGIN_DIR/gui_interactive.config")

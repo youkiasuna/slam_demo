@@ -3,6 +3,8 @@
 #include <cmath>
 #include <memory>
 
+#include <QTimer>
+
 #include <gz/common/MouseEvent.hh>
 #include <gz/gui/Application.hh>
 #include <gz/gui/GuiEvents.hh>
@@ -38,10 +40,28 @@ void GoalArrow::LoadConfig(const tinyxml2::XMLElement *_pluginElem)
     text("marker", this->markerName);
     if (auto *elem = _pluginElem->FirstChildElement("min_drag"))
       elem->QueryDoubleText(&this->minDrag);
+    if (auto *elem = _pluginElem->FirstChildElement("hide_reset"))
+      elem->QueryBoolText(&this->hideReset);
+  }
+  if (this->hideReset)
+  {
+    // 藏起 WorldControl 的重置鈕：重置只把模擬器的車子瞬移回起點、時間歸零，VIO / 地圖 / Nav2 不會跟著重置，整次就壞掉
+    // （arrow_user）。gz-gui 8 的 WorldControl 沒有 XML 設定可以關，直接改它 QML 的 showReset；外掛載入順序不一定，等一下再找
+    QTimer::singleShot(2000, this, [this]() { this->HideReset(); });
   }
   this->pub = this->node.Advertise<gz::msgs::Pose>(this->topic);
   gz::gui::App()->findChild<gz::gui::MainWindow *>()->installEventFilter(this);
   this->SetStatus("在地面上按住左鍵、往車頭方向拖、放開");
+}
+
+void GoalArrow::HideReset()
+{
+  for (auto *plugin : gz::gui::App()->findChildren<gz::gui::Plugin *>())
+  {
+    auto *item = plugin->PluginItem();
+    if (item && item->property("showReset").isValid())
+      item->setProperty("showReset", false);
+  }
 }
 
 void GoalArrow::SetActive(bool _active)

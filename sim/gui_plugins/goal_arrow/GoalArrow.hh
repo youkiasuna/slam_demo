@@ -43,12 +43,14 @@ class GoalArrow : public gz::gui::Plugin
   private: void Finish();
   private: void SetStatus(const QString &_status);
   private: void BlockOrbit(bool _block);
+  private: void HideReset();
 
   private: bool active{true};
   private: QString status;
   private: std::string topic{"/sim/goal_arrow"};
   private: std::string worldName{"slam_lab"};
   private: std::string markerName{"goal_marker"};
+  private: bool hideReset{true};       // 藏起 Gazebo 的重置鈕
   private: double minDrag{0.15};       // 拖曳短於這個長度（公尺）當成普通點擊，不發目標
 
   private: gz::transport::Node node;

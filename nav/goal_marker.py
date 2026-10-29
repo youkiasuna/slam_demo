@@ -100,9 +100,10 @@ class GoalMarker(Node):
             self.get_logger().warn("等不到 navigate_to_pose 動作伺服器，這個目標沒有送出")
             return
         if self.goal_handle is not None:
-            # 換目標：Nav2 用新目標取代舊的（舊的結果通常是 aborted），記成 replaced、不算失敗
+            # 換目標：bt_navigator 收到新目標就取代舊的（舊的結果是 aborted），記成 replaced、不算失敗。
+            # 不能再對舊目標送取消：取消請求到的時候新目標已經是目前的目標，bt_navigator 會把新目標取消掉
+            # （arrow_user：換目標後新目標 0.0 s 就 aborted，nav2.log「Client requested to cancel the goal」）
             self.current["replaced"] = True
-            self.goal_handle.cancel_goal_async()
         goal = NavigateToPose.Goal()
         goal.pose = PoseStamped()
         goal.pose.header.frame_id = "map"
