@@ -37,6 +37,15 @@ zupt_noise_multiplier: 10
 zupt_max_disparity: 0.05 # 模擬影像幾乎無噪聲，靜止時位移 < 0.005 px；實機需重調。0.5 會在慢速前進時誤判靜止
 zupt_only_at_beginning: false # 全程開啟：導航中停車時若沒有 ZUPT，VIO 會因速度誤差積分而發散（更新紀錄 008）
 
+# 輪速編碼器（更新紀錄 058，patches/open_vins_wheel.patch）：前進速度 = 編碼器、側向 / 垂直 = 0 當成車身速度量測。
+# 實車沒有編碼器，預設關；只給 OV_WHEEL=1 的比較實驗用
+use_wheel: false
+wheel_sigma_forward: 0.015 # m/s：霍爾編碼器的量化約 0.003、打滑；0.03 時尺度只拉回一半（seed 3：0.968 → 0.974，0.015：0.980，058）
+wheel_sigma_lateral: 0.05 # m/s：滑移轉向的側滑
+wheel_sigma_vertical: 0.05
+wheel_chi2_multiplier: 5.0
+wheel_window: 0.05 # s：只用離更新時間這麼近的輪速
+
 # ==================================================================
 # ==================================================================
 

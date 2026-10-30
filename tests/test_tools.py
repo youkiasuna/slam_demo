@@ -124,6 +124,31 @@ def test_segment_scale_finds_collapse():
     assert eval_slam.segment_scale(t, ref, 3 * est)["blowup_windows"] == 4   # 塌縮那段 × 3 = 1.2，不算暴衝
 
 
+def test_wheel_encoder_quantizes_ticks():
+    import wheel_encoder as we
+    assert we.ticks(2 * math.pi - 1e-9, 40) == 39 and we.ticks(-1e-9, 40) == -1
+    # 一圈 1320 脈衝、0.5 s 轉一圈：v = 2π r / 0.5
+    assert we.speed_from_ticks(1320, 1320, 0.5, 1320, 0.065) == pytest.approx(2 * math.pi * 0.065 / 0.5)
+    assert we.speed_from_ticks(10, -10, 0.1, 1320, 0.065) == 0.0   # 原地轉：左右抵消
+
+
+def test_openvins_wheel_override(tmp_path):
+    mo.write_config(gw.generate_world(tmp_path / "w"), tmp_path / "ov", overrides={"use_wheel": "true"})
+    assert "use_wheel: true # 覆蓋" in (tmp_path / "ov" / "estimator_config.yaml").read_text()
+
+
+def test_openvins_wheel_window_follows_encoder_window():
+    # run_openvins.sh 依測速視窗放寬 wheel_window；直接拿腳本裡那行 awk 來跑（20 格碼盤 0.5 s → 0.3，預設 0.1 s 不覆蓋）
+    import subprocess
+    script = (Path(__file__).resolve().parents[1] / "scripts" / "run_openvins.sh").read_text()
+    line = next(s for s in script.splitlines() if s.strip().startswith('ww="$(awk'))
+    def ww(w):
+        return subprocess.run(["bash", "-c", f"OV_WHEEL_WINDOW={w}; {line.strip()}; echo \"$ww\""],
+                              capture_output=True, text=True, check=True).stdout.strip()
+    assert float(ww(0.5)) == pytest.approx(0.3)
+    assert ww(0.1) == ""
+
+
 def test_vio_faults_reads_last_count(tmp_path):
     import summarize_nav_bench as snb
     assert snb.vio_faults(tmp_path) is None

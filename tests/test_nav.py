@@ -295,6 +295,16 @@ def test_slow_vio_detector():
             d.add_cmd(t, 0.12)
     assert not d.faulty()
 
+    # 到點後 Nav2 不再發指令、車子停了：視窗前段的指令不能拿來和停車後的 VIO 比（stereo057_stereo_s77 的誤判，058）
+    # 時間軸照 s77：2.4 s 前在動（0.12），2.4–4.4 s 沒有指令、車子停下，4.4 s 起收到停車的 0 指令
+    d = SlowVioDetector(window_s=4.0, min_cmd=0.06, ratio=0.6)
+    for i in range(100):
+        t = i * 0.05
+        d.add_vio(t, 0.12 if t < 2.4 else 0.0)
+        if t < 2.4 or t >= 4.4:
+            d.add_cmd(t, 0.12 if t < 2.4 else 0.0)
+    assert not d.faulty()
+
 
 def test_still_drift_latch():
     from nav.vio_guard import StillDriftLatch

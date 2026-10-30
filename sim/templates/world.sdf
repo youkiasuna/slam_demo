@@ -100,6 +100,12 @@
         <wheel link_name="rear_left_wheel"><slip_compliance_lateral>1.0</slip_compliance_lateral><slip_compliance_longitudinal>0.0</slip_compliance_longitudinal><wheel_normal_force>3.7</wheel_normal_force><wheel_radius>0.065</wheel_radius></wheel>
         <wheel link_name="rear_right_wheel"><slip_compliance_lateral>1.0</slip_compliance_lateral><slip_compliance_longitudinal>0.0</slip_compliance_longitudinal><wheel_normal_force>3.7</wheel_normal_force><wheel_radius>0.065</wheel_radius></wheel>
       </plugin>
+      <!-- 後輪關節角度：只給 tools/wheel_encoder.py 模擬編碼器（更新紀錄 058，選用，預設不進 SLAM / 導航） -->
+      <plugin filename="gz-sim-joint-state-publisher-system" name="gz::sim::systems::JointStatePublisher">
+        <topic>/model/rover/wheel_joint_state</topic>
+        <joint_name>rear_left_wheel_joint</joint_name><joint_name>rear_right_wheel_joint</joint_name>
+        <update_rate>100</update_rate>
+      </plugin>
       <!-- 真值：只給評估程式與資料收集用的駕駛，不可進入 SLAM / 導航 -->
       <plugin filename="gz-sim-odometry-publisher-system" name="gz::sim::systems::OdometryPublisher">
         <odom_frame>truth_origin</odom_frame>

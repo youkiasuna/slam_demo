@@ -97,8 +97,8 @@ class SlowVioDetector:
     低速時單目 VIO 常把車速低估（尺度塌縮），SpeedMismatchDetector 只抓「VIO 比指令快」抓不到：
     b6_gt4 真值 0.08 m/s、VIO 估 0.01–0.06，24 秒漂了 1.64 m 才因為最後暴衝被抓到，期間寫進地圖的牆是錯的（更新紀錄 021）。"""
 
-    def __init__(self, window_s: float = 4.0, min_cmd: float = 0.06, ratio: float = 0.6):
-        self.window_s, self.min_cmd, self.ratio = window_s, min_cmd, ratio
+    def __init__(self, window_s: float = 4.0, min_cmd: float = 0.06, ratio: float = 0.6, cmd_gap_s: float = 0.3):
+        self.window_s, self.min_cmd, self.ratio, self.cmd_gap_s = window_s, min_cmd, ratio, cmd_gap_s
         self.inner = SpeedMismatchDetector(window_s, 0.0, min_samples=20)
 
     def add_vio(self, t: float, speed: float) -> None:
@@ -116,7 +116,15 @@ class SlowVioDetector:
         # 對上前 4 s 大多靜止的 VIO，誤判失效）
         if len(cmd) < 10 or cmd[-1][0] - cmd[0][0] < 0.8 * self.window_s:
             return False
-        vio = [v for t, v in self.inner.vio if t >= cmd[0][0]]
+        # 也只取「指令還在進來」的那段：Nav2 到點、停車時會有一段沒有指令，那段的 VIO（≈ 0）不能拿來和之前的指令比
+        # （stereo057_stereo_s77：真值與 VIO 都 ≈ 0，判成尺度塌縮，更新紀錄 058）
+        cmd_t = [t for t, _ in cmd]
+        j, vio = 0, []
+        for t, v in self.inner.vio:
+            while j + 1 < len(cmd_t) and cmd_t[j + 1] <= t:
+                j += 1
+            if t >= cmd_t[0] and t - cmd_t[j] <= self.cmd_gap_s:
+                vio.append(v)
         if len(vio) < self.inner.min_samples:
             return False
         mean_vio = sum(vio) / len(vio)

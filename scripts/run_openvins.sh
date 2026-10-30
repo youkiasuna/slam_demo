@@ -4,6 +4,7 @@
 # run 目錄需含 bag/ 與 world.json（record_sim.sh 的輸出）。結果寫到 <run>/slam/<標籤>/。
 # 環境變數 OV_SET="key=value key=value" 可臨時覆蓋設定。
 # OV_STEREO=1：用錄影裡的雙目（cam0 + cam1，場景要用 STEREO_BASELINE 錄，更新紀錄 056）。
+# OV_WHEEL=1：加模擬輪速編碼器（更新紀錄 058）。
 # 同時跑多組時給每組不同的 SLAM_DOMAIN_ID（pixi 啟動時會把 ROS_DOMAIN_ID 設回 61，所以不能直接用它），
 # 否則每組會收到其他組播放的重複 IMU 資料，時間差為 0 而算出 NaN。
 set -euo pipefail
@@ -31,9 +32,20 @@ if [[ "$STEREO" == 1 ]]; then
 else
   ov_cams=(-p use_stereo:=false -p max_cameras:=1)
 fi
+# OV_WHEEL=1：模擬輪速編碼器（tools/wheel_encoder.py，錄影要有 /wheel/joint_states）當成車身速度量測（更新紀錄 058）。
+# OV_WHEEL_CPR 每圈脈衝數、OV_WHEEL_WINDOW 測速視窗（s）；量測雜訊用 OV_SET 的 wheel_sigma_*
+WHEEL="${OV_WHEEL:-0}"
+if [[ "$WHEEL" == 1 ]]; then
+  set_args+=(--set use_wheel=true)
+  play_topics+=(/wheel/joint_states)
+  # 編碼器速度蓋在測速視窗中點，視窗大時比影像晚 W/2；濾波器配對容許（wheel_window，預設 0.05 s）要跟著放寬，
+  # 否則一筆都配不到（20 格碼盤、視窗 0.5 s 時完全沒有更新，更新紀錄 058）
+  ww="$(awk -v w="${OV_WHEEL_WINDOW:-0.1}" 'BEGIN { if (w > 0.1) print w / 2 + 0.05 }')"
+  [[ -n "$ww" ]] && set_args+=(--set "wheel_window=$ww")
+fi
 python "$ROOT/tools/make_openvins_config.py" --manifest "$RUN/world.json" --out "$OUT/config" "${set_args[@]}" \
   ${OV_ACCEL_SCALE:+--accel-scale $OV_ACCEL_SCALE} >/dev/null
-echo "${OV_SET:-} accel_scale=${OV_ACCEL_SCALE:-1 1 1} stereo=$STEREO" > "$OUT/overrides.txt"
+echo "${OV_SET:-} accel_scale=${OV_ACCEL_SCALE:-1 1 1} stereo=$STEREO wheel=$WHEEL cpr=${OV_WHEEL_CPR:-1320} window=${OV_WHEEL_WINDOW:-0.1}" > "$OUT/overrides.txt"
 [[ -f "$RUN/truth.tum" ]] || python "$ROOT/tools/export_truth.py" --bag "$RUN/bag" --out "$RUN/truth.tum"
 
 # 注意：非互動式 bash 放到背景的程式會忽略 SIGINT，所以一律用 SIGTERM 讓它們正常收尾
@@ -49,6 +61,11 @@ setsid ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
   -p use_sim_time:=true -p verbosity:=INFO "${ov_cams[@]}" \
   -p config_path:="$OUT/config/estimator_config.yaml" >"$OUT/openvins.log" 2>&1 &
 PIDS+=("$!")
+if [[ "$WHEEL" == 1 ]]; then
+  setsid python "$ROOT/tools/wheel_encoder.py" --ros-args -p use_sim_time:=true \
+    -p counts_per_rev:="${OV_WHEEL_CPR:-1320}" -p window_s:="${OV_WHEEL_WINDOW:-0.1}" >"$OUT/wheel_encoder.log" 2>&1 &
+  PIDS+=("$!")
+fi
 setsid python "$ROOT/tools/pose_logger.py" --topic /ov_msckf/poseimu --type pose_cov \
   --out "$OUT/estimate.tum" --stats "$OUT/logger_stats.json" >"$OUT/logger.log" 2>&1 &
 LOGGER="$!"

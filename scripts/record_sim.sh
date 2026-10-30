@@ -3,6 +3,7 @@
 # 在 pixi 環境內執行：pixi run record
 # 可用環境變數調整：SEED IMU_MOUNT IMU_RATE TEXTURE LAPS STYLE SPEED RECORD_DEPTH RUN_NAME FORCE_GPU
 #                   CAMERA_RATE STEREO_BASELINE（m，> 0 時多錄右相機 /camera_right/image_raw，更新紀錄 056）
+#                   CAMERA_HFOV（水平視角 rad，預設 1.2；1.40 ≈ WIT 相機 80°，059）
 set -euo pipefail
 # 同時跑多個模擬時，每個給不同的 REC_DOMAIN_ID；Gazebo 本身也要用不同的 partition，否則感測器話題會互串
 export ROS_DOMAIN_ID="${REC_DOMAIN_ID:-$ROS_DOMAIN_ID}"
@@ -22,6 +23,7 @@ SPEED="${SPEED:-0.05 0.32 3.0}"  # 最低 最高 週期
 RECORD_DEPTH="${RECORD_DEPTH:-0}"
 CAMERA_RATE="${CAMERA_RATE:-20}"
 STEREO_BASELINE="${STEREO_BASELINE:-0}"
+CAMERA_HFOV="${CAMERA_HFOV:-1.2}"
 is_stereo=$(python -c "print(int(float('$STEREO_BASELINE') > 0))")
 RUN_NAME="${RUN_NAME:-seed${SEED}_${IMU_MOUNT}_imu${IMU_RATE}_${STYLE}$([[ $TEXTURE == 1 ]] || echo _plain)$([[ $is_stereo == 0 ]] || echo _stereo)}"
 RUN="$ROOT/outputs/runs/${RUN_NAME}_$(date +%Y%m%d_%H%M%S)"
@@ -66,7 +68,7 @@ start() {  # start <log> <cmd...>：用新的 process group 啟動，方便整�
 }
 
 # --- 場景 -------------------------------------------------------------------
-world_args=(--seed "$SEED" --imu-mount "$IMU_MOUNT" --imu-rate "$IMU_RATE" --camera-rate "$CAMERA_RATE"
+world_args=(--seed "$SEED" --imu-mount "$IMU_MOUNT" --imu-rate "$IMU_RATE" --camera-rate "$CAMERA_RATE" --camera-hfov "$CAMERA_HFOV"
             --stereo-baseline "$STEREO_BASELINE" --output "$RUN/world")
 [[ "$TEXTURE" == 1 ]] || world_args+=(--no-texture)
 [[ "$RECORD_DEPTH" == 1 ]] || world_args+=(--no-depth)

@@ -1,4 +1,5 @@
-# Gazebo ↔ ROS 2 橋接。輪式里程計刻意不橋接（實車沒有編碼器）。
+# Gazebo ↔ ROS 2 橋接。輪式里程計（DiffDrive 的 odom）刻意不橋接（實車沒有編碼器）；
+# 後輪關節角度只給 tools/wheel_encoder.py 模擬編碼器（更新紀錄 058，選用）。
 - ros_topic_name: /clock
   gz_topic_name: /clock
   ros_type_name: rosgraph_msgs/msg/Clock
@@ -47,4 +48,10 @@
   gz_topic_name: /model/rover/truth_odometry
   ros_type_name: nav_msgs/msg/Odometry
   gz_type_name: gz.msgs.Odometry
+  direction: GZ_TO_ROS
+
+- ros_topic_name: /wheel/joint_states
+  gz_topic_name: /model/rover/wheel_joint_state
+  ros_type_name: sensor_msgs/msg/JointState
+  gz_type_name: gz.msgs.Model
   direction: GZ_TO_ROS

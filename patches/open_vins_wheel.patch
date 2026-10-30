@@ -1,0 +1,197 @@
+--- a/ov_msckf/src/core/VioManager.h
++++ b/ov_msckf/src/core/VioManager.h
+@@ -26,6 +26,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
++#include <deque>
+ #include <boost/filesystem.hpp>
+ #include <fstream>
+ #include <memory>
+@@ -120,6 +121,14 @@
+     return now < stationary_hint_until.load();
+   }
+ 
++  /// slam_demo: wheel-encoder forward speed of the base (m/s) at sensor time `timestamp`; used only when use_wheel is set
++  void feed_measurement_wheel(double timestamp, double v_forward) {
++    std::lock_guard<std::mutex> lck(wheel_mtx);
++    wheel_queue.emplace_back(timestamp, v_forward);
++    while (!wheel_queue.empty() && wheel_queue.front().first < timestamp - 2.0)
++      wheel_queue.pop_front();
++  }
++
+   /// Timestamp that the system was initialized at
+   double initialized_time() { return startup_time; }
+ 
+@@ -234,6 +243,13 @@
+   /// slam_demo: see set_rotating_hint()
+   std::atomic<double> rotating_hint_until{-1.0};
+ 
++  /// slam_demo: wheel speed queue (timestamp, v_forward), see feed_measurement_wheel()
++  std::deque<std::pair<double, double>> wheel_queue;
++  std::mutex wheel_mtx;
++
++  /// slam_demo: body-velocity update from the wheel speed (forward = encoder, lateral / vertical = 0, non-holonomic)
++  void do_wheel_update(double timestamp);
++
+   /// This is the queue of measurement times that have come in since we starting doing initialization
+   /// After we initialize, we will want to prop & update to the latest timestamp quickly
+   std::vector<double> camera_queue_init;
+--- a/ov_msckf/src/core/VioManager.cpp
++++ b/ov_msckf/src/core/VioManager.cpp
+@@ -36,6 +36,7 @@
+ #include "types/LandmarkRepresentation.h"
+ #include "utils/opencv_lambda_body.h"
+ #include "utils/print.h"
++#include "utils/quat_ops.h"
+ #include "utils/sensor_data.h"
+ 
+ #include "init/InertialInitializer.h"
+@@ -369,6 +370,11 @@
+   }
+   has_moved_since_zupt = true;
+ 
++  // slam_demo: wheel-encoder body velocity update at the new clone time
++  if (params.use_wheel) {
++    do_wheel_update(message.timestamp);
++  }
++
+   //===================================================================================
+   // MSCKF features and KLT tracks that are SLAM features
+   //===================================================================================
+@@ -741,3 +747,67 @@
+                state->_calib_imu_tg->value()(7), state->_calib_imu_tg->value()(8));
+   }
+ }
++
++void VioManager::do_wheel_update(double timestamp) {
++
++  // Average the wheel speeds near the update time (sensor time = camera time + t_d is ignored, it is small here)
++  double sum = 0.0;
++  int count = 0;
++  {
++    std::lock_guard<std::mutex> lck(wheel_mtx);
++    for (const auto &w : wheel_queue) {
++      if (std::abs(w.first - timestamp) <= params.wheel_window) {
++        sum += w.second;
++        count++;
++      }
++    }
++  }
++  if (count == 0) {
++    PRINT_DEBUG(YELLOW "[WHEEL]: no wheel speed within %.3f s of %.3f\n" RESET, params.wheel_window, timestamp);
++    return;
++  }
++
++  // Measurement: velocity of the base expressed in the base (= IMU) frame is [v_wheel, 0, 0]
++  // h(x) = R_GtoI * v_IinG, with R_GtoI = (I - [dtheta]x) * R_hat  =>  dh/dtheta = [R_hat * v]x, dh/dv = R_hat
++  Eigen::Matrix3d R_GtoI = state->_imu->Rot();
++  Eigen::Vector3d v_inI = R_GtoI * state->_imu->vel();
++  Eigen::Vector3d z(sum / count, 0.0, 0.0);
++  Eigen::VectorXd res = z - v_inI;
++
++  std::vector<std::shared_ptr<Type>> Hx_order;
++  Hx_order.push_back(state->_imu->q());
++  Hx_order.push_back(state->_imu->v());
++  Eigen::Matrix3d R_GtoI_jacob = (state->_options.do_fej) ? state->_imu->Rot_fej() : R_GtoI;
++  Eigen::MatrixXd H = Eigen::MatrixXd::Zero(3, 6);
++  H.block(0, 0, 3, 3) = skew_x(R_GtoI_jacob * state->_imu->vel());
++  H.block(0, 3, 3, 3) = R_GtoI_jacob;
++
++  Eigen::MatrixXd R = Eigen::MatrixXd::Zero(3, 3);
++  R(0, 0) = std::pow(params.wheel_sigma_forward, 2);
++  R(1, 1) = std::pow(params.wheel_sigma_lateral, 2);
++  R(2, 2) = std::pow(params.wheel_sigma_vertical, 2);
++
++  // Chi2 gate (3 dof, 95%: 7.815): skids / wheel slip / bumps give large residuals
++  Eigen::MatrixXd P_marg = StateHelper::get_marginal_covariance(state, Hx_order);
++  Eigen::MatrixXd S = H * P_marg * H.transpose() + R;
++  double chi2 = res.dot(S.llt().solve(res));
++  // Running statistics, printed every 200 updates so the acceptance rate and bias show up in the log
++  static int n_accept = 0, n_reject = 0;
++  static double sum_res_fwd = 0.0, sum_v_wheel = 0.0, sum_v_est = 0.0;
++  bool reject = chi2 > params.wheel_chi2_multiplier * 7.815;
++  (reject ? n_reject : n_accept)++;
++  sum_res_fwd += res(0);
++  sum_v_wheel += z(0);
++  sum_v_est += v_inI(0);
++  if ((n_accept + n_reject) % 200 == 0) {
++    int n = n_accept + n_reject;
++    PRINT_INFO("[WHEEL]: %d updates, %d rejected, mean v_wheel %.3f v_est %.3f residual %.4f\n", n, n_reject, sum_v_wheel / n,
++               sum_v_est / n, sum_res_fwd / n);
++  }
++  if (reject) {
++    PRINT_DEBUG(YELLOW "[WHEEL]: rejected v_wheel %.3f, v_est %.3f %.3f %.3f (chi2 %.2f)\n" RESET, z(0), v_inI(0), v_inI(1), v_inI(2),
++                chi2);
++    return;
++  }
++  StateHelper::EKFUpdate(state, Hx_order, H, res, R);
++}
+--- a/ov_msckf/src/core/VioManagerOptions.h
++++ b/ov_msckf/src/core/VioManagerOptions.h
+@@ -94,6 +94,19 @@
+   /// If we should only use the zupt at the very beginning static initialization phase
+   bool zupt_only_at_beginning = false;
+ 
++  /// slam_demo: use the wheel-encoder forward speed as a body-velocity measurement (IMU frame assumed = base frame,
++  /// IMU near the base origin so the lever arm is ignored)
++  bool use_wheel = false;
++
++  /// slam_demo: wheel velocity noise (m/s): forward (encoder), lateral and vertical (non-holonomic constraint)
++  double wheel_sigma_forward = 0.03;
++  double wheel_sigma_lateral = 0.05;
++  double wheel_sigma_vertical = 0.05;
++
++  /// slam_demo: chi2 multiplier for the wheel update, and how far (s) wheel samples may be from the update time
++  double wheel_chi2_multiplier = 5.0;
++  double wheel_window = 0.05;
++
+   /// If we should record the timing performance to file
+   bool record_timing_information = false;
+ 
+@@ -117,6 +130,12 @@
+       parser->parse_config("zupt_noise_multiplier", zupt_noise_multiplier);
+       parser->parse_config("zupt_max_disparity", zupt_max_disparity);
+       parser->parse_config("zupt_only_at_beginning", zupt_only_at_beginning);
++      parser->parse_config("use_wheel", use_wheel, false);
++      parser->parse_config("wheel_sigma_forward", wheel_sigma_forward, false);
++      parser->parse_config("wheel_sigma_lateral", wheel_sigma_lateral, false);
++      parser->parse_config("wheel_sigma_vertical", wheel_sigma_vertical, false);
++      parser->parse_config("wheel_chi2_multiplier", wheel_chi2_multiplier, false);
++      parser->parse_config("wheel_window", wheel_window, false);
+       parser->parse_config("record_timing_information", record_timing_information);
+       parser->parse_config("record_timing_filepath", record_timing_filepath);
+     }
+@@ -126,6 +145,8 @@
+     PRINT_DEBUG("  - zupt_noise_multiplier: %.2f\n", zupt_noise_multiplier);
+     PRINT_DEBUG("  - zupt_max_disparity: %.4f\n", zupt_max_disparity);
+     PRINT_DEBUG("  - zupt_only_at_beginning?: %d\n", zupt_only_at_beginning);
++    PRINT_DEBUG("  - use_wheel: %d (sigma %.3f / %.3f / %.3f m/s)\n", (int)use_wheel, wheel_sigma_forward, wheel_sigma_lateral,
++                wheel_sigma_vertical);
+     PRINT_DEBUG("  - record timing?: %d\n", (int)record_timing_information);
+     PRINT_DEBUG("  - record timing filepath: %s\n", record_timing_filepath.c_str());
+   }
+--- a/ov_msckf/src/ros/ROS2Visualizer.h
++++ b/ov_msckf/src/ros/ROS2Visualizer.h
+@@ -160,6 +160,7 @@
+   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sub_imu;
+   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr sub_stationary;
+   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr sub_rotating;
++  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr sub_wheel;
+   std::vector<rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr> subs_cam;
+   typedef message_filters::sync_policies::ApproximateTime<sensor_msgs::msg::Image, sensor_msgs::msg::Image> sync_pol;
+   std::vector<std::shared_ptr<message_filters::Synchronizer<sync_pol>>> sync_cam;
+--- a/ov_msckf/src/ros/ROS2Visualizer.cpp
++++ b/ov_msckf/src/ros/ROS2Visualizer.cpp
+@@ -180,6 +180,11 @@
+   // slam_demo: "platform is rotating in place" hint -> velocity-only update
+   sub_rotating = _node->create_subscription<std_msgs::msg::Bool>(
+       "rotating_hint", 10, [this](const std_msgs::msg::Bool::SharedPtr msg) { _app->set_rotating_hint(msg->data); });
++  // slam_demo: wheel-encoder forward speed (twist.linear.x, base frame); only used when use_wheel is set
++  sub_wheel = _node->create_subscription<nav_msgs::msg::Odometry>(
++      "/wheel/odom", rclcpp::SensorDataQoS(), [this](const nav_msgs::msg::Odometry::SharedPtr msg) {
++        _app->feed_measurement_wheel(rclcpp::Time(msg->header.stamp).seconds(), msg->twist.twist.linear.x);
++      });
+ 
+   // Logic for sync stereo subscriber
+   // https://answers.ros.org/question/96346/subscribe-to-two-image_raws-with-one-function/?answer=96491#post-id-96491

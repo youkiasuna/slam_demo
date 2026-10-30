@@ -24,6 +24,8 @@ if git diff --quiet; then
   git apply "$ROOT/patches/open_vins_bias_prior.patch"
   # 外部「原地轉」提示：只約束 IMU 線速度為 0（恢復掃描時剛重啟的 VIO 會漂，更新紀錄 034）
   git apply "$ROOT/patches/open_vins_rotation_hint.patch"
+  # 輪速編碼器的車身速度量測（use_wheel，預設關；只給比較實驗用，更新紀錄 058）
+  git apply "$ROOT/patches/open_vins_wheel.patch"
 fi
 
 cd "$WS"
