@@ -124,6 +124,14 @@ def test_segment_scale_finds_collapse():
     assert eval_slam.segment_scale(t, ref, 3 * est)["blowup_windows"] == 4   # 塌縮那段 × 3 = 1.2，不算暴衝
 
 
+def test_vio_faults_reads_last_count(tmp_path):
+    import summarize_nav_bench as snb
+    assert snb.vio_faults(tmp_path) is None
+    (tmp_path / "vio_guard.log").write_text("[INFO] [1.0] [vio_guard]: 失效次數 1，正常導航中…\n"
+                                            "[INFO] [2.0] [vio_guard]: 失效次數 3，正常導航中啟用靜止提示 0 次\n")
+    assert snb.vio_faults(tmp_path) == 3
+
+
 def test_driver_helpers():
     assert cd.wrap(3 * math.pi) == pytest.approx(math.pi)
     assert cd.world_to_frame((1, 1), (1, 1, 0)) == pytest.approx((0, 0))

@@ -42,7 +42,7 @@
 | --- | --- | --- |
 | 0 | 專案骨架、pixi 環境 | 完成 |
 | 1 | Gazebo 場景：紋理、MPU6050 噪聲 IMU、資料收集路線、錄影 | 完成 |
-| 2 | SLAM 比較：ORB-SLAM3 vs OpenVINS（ATE / RPE / 尺度 / 延遲 / 跟丟） | 完成：選定 OpenVINS；雙目（65 mm）離線比較：強激勵 ATE 0.21 → 0.04 m，弱激勵單目 3/3 發散、雙目 0.06–0.12 m（056），閉環導航未測 |
+| 2 | SLAM 比較：ORB-SLAM3 vs OpenVINS（ATE / RPE / 尺度 / 延遲 / 跟丟） | 完成：選定 OpenVINS；雙目（65 mm）離線比較：強激勵 ATE 0.21 → 0.04 m，弱激勵單目 3/3 發散、雙目 0.06–0.12 m（056）；閉環導航 7 種子雙目 28/28、0.2 m 內 27/28、0 接觸（同批單目 26/28、21/28、2 次接觸，057） |
 | 3 | 建圖：SLAM 位姿 + 深度 → occupancy grid，與真值比較 | 進行中：DA3 + VIO 尺度校正；蒸餾學生模型（精度勝老師、延遲 1/3） |
 | 4 | 導航：RViz 點目標 → Nav2 → 到達，5 個目標來回無碰撞 | 進行中：外圈走廊真值深度 5/5；VIO 失效恢復（靜止提示、原地掃描、多視角重新定位）；房間內部真值深度 seed 42 31/32、0 碰撞；6 個沒測過的場景加 seed 42：b33 28/28、到達點 0.2 m 內 21/28、0 接觸（b27 32/32、17/32；b25 28/32、10/32）；純相機在內部還不行，外圈到達率約 45% |
 | 5 | 故障注入：IMU 時間偏移與抖動、掉幀、WiFi 延遲 | 完成：抖動需 ≤ 5 ms；IMU 方案依實機量到的手機抖動決定 |
@@ -75,8 +75,9 @@ pixi run test                     # 單元測試
 | `pixi run matrix` | 階段 2 測試矩陣：多份錄影 × OpenVINS / ORB-SLAM3，彙整到 `outputs/reports/` |
 | `bash scripts/run_openvins.sh <run>` | 對一份錄影跑 OpenVINS 並評估（`OV_SET` 可臨時覆蓋參數；`OV_STEREO=1` 用雙目錄影的左右相機） |
 | `pixi run bash scripts/run_stereo_compare.sh` | 單目 vs 雙目 OpenVINS：錄雙目（65 mm、15 Hz），同一份錄影跑單目（左相機）與雙目，強 / 弱激勵各 3 個種子（056） |
+| `pixi run bash scripts/run_stereo_nav.sh` | 閉環導航單目 vs 雙目：每個種子依序跑單目、雙目（b59 設定、房間內部目標、7 種子），彙整到 `outputs/nav_bench/`（057） |
 | `bash scripts/run_orbslam3.sh <run>` | 對一份錄影跑 ORB-SLAM3 並評估 |
-| `pixi run nav-sim` | 閉環：建圖圈 → Nav2 導航到 5 個目標 → 評估（`RELOC`、`EXCITE`、`GUARD`、`LOOP`、`DEPTH_TOPIC`；`TEST_FAULT_S` / `TEST_MAP_FAULT_S` 在導航 / 建圖圈中強制觸發一次 VIO 失效；`ALLOW_UNKNOWN=1` 可規劃穿過未知區，搭配 `GOALS=nav/config/goals_interior.json` 走房間內部；`FREEZE_MAP` 預設 2（只鎖建圖圈已知的格子），1 全部凍結、0 不凍結；`CORNER_SPIN=1` 建圖圈在角落原地轉一圈；`SCAN_MATCH=2` 深度和建圖圈地圖比對（修正、掃描恢復、確認錨點，1 只記錄）、`EXPLORE=1` 建圖圈後探索房間內部（兩者一起開效果最好，047），`LAP_SCAN=1` 建圖圈中也比對（沒有效果），`LOOP_PG=1` 迴環修正用位姿圖優化（和 `SCAN_MATCH=2` 一起開目前最準，050）、`SCAN_PARTIAL=1` 掃描比對只修可觀分量，都還在驗證、預設關；`SCAN_MATCH=2` 時導航中的柵格圖預設先對準再寫、比對也用對準過的導航層（`MAP_WRITE`、`SCAN_NAV_LAYER`，055）；`CONTROLLER=mppi`、`STATIC_LAYER=0`、`WARMUP=1` 為實驗選項）。手動中止過模擬後先跑 `scripts/clean_sim_leftovers.sh`（會清掉殘留的 `/clock` 轉發；執行目錄有 `clock_publishers.txt` 表示 `/clock` 不只一個發布者，結果不可採用） |
+| `pixi run nav-sim` | 閉環：建圖圈 → Nav2 導航到 5 個目標 → 評估（`RELOC`、`EXCITE`、`GUARD`、`LOOP`、`DEPTH_TOPIC`；`TEST_FAULT_S` / `TEST_MAP_FAULT_S` 在導航 / 建圖圈中強制觸發一次 VIO 失效；`ALLOW_UNKNOWN=1` 可規劃穿過未知區，搭配 `GOALS=nav/config/goals_interior.json` 走房間內部；`FREEZE_MAP` 預設 2（只鎖建圖圈已知的格子），1 全部凍結、0 不凍結；`CORNER_SPIN=1` 建圖圈在角落原地轉一圈；`SCAN_MATCH=2` 深度和建圖圈地圖比對（修正、掃描恢復、確認錨點，1 只記錄）、`EXPLORE=1` 建圖圈後探索房間內部（兩者一起開效果最好，047），`LAP_SCAN=1` 建圖圈中也比對（沒有效果），`LOOP_PG=1` 迴環修正用位姿圖優化（和 `SCAN_MATCH=2` 一起開目前最準，050）、`SCAN_PARTIAL=1` 掃描比對只修可觀分量，都還在驗證、預設關；`SCAN_MATCH=2` 時導航中的柵格圖預設先對準再寫、比對也用對準過的導航層（`MAP_WRITE`、`SCAN_NAV_LAYER`，055）；`STEREO_BASELINE=0.065` OpenVINS 用雙目（057）；`CONTROLLER=mppi`、`STATIC_LAYER=0`、`WARMUP=1` 為實驗選項）。手動中止過模擬後先跑 `scripts/clean_sim_leftovers.sh`（會清掉殘留的 `/clock` 轉發；執行目錄有 `clock_publishers.txt` 表示 `/clock` 不只一個發布者，結果不可採用） |
 | `INTERACTIVE=1 VIEW=1 LOOP_PG=1 SCAN_MATCH=2 LOOP=1 RELOC=1 EXCITE=1 ALLOW_UNKNOWN=1 pixi run bash scripts/run_nav_sim.sh` | 互動模式：主機桌面開 Gazebo 和 RViz，車子先自己繞建圖圈；終端出現「互動模式」後，在 Gazebo 的地面上按住左鍵、往車頭方向拖、放開（目標箭頭外掛，第一次會自動編譯），或在 RViz 用 2D Goal Pose，車子自己規劃路線過去、到點後轉到箭頭方向；Ctrl+C 結束（051、053） |
 | `pixi run bash scripts/view_sim.sh` | 在主機桌面開 Gazebo 畫面與 RViz，觀看正在跑的閉環模擬 |
 | `bash scripts/nav_benchmark.sh` | 同一設定連續跑 N 次閉環並彙整（`REPEATS`、`LABEL`） |
