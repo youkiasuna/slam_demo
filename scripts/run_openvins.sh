@@ -2,9 +2,10 @@
 # 對一份錄影跑 OpenVINS 並評估。用法（pixi 環境內）：
 #   bash scripts/run_openvins.sh <run 目錄> [標籤]
 # run 目錄需含 bag/ 與 world.json（record_sim.sh 的輸出）。結果寫到 <run>/slam/<標籤>/。
+# 實車錄影（run_real.sh RECORD_ONLY=1，更新紀錄 060）：MANIFEST=<run>/car/car.json（沒有 world.json 時自動用它）。
+#   沒有真值：不算 ATE，改報路程與終點離出發點的距離（建圖圈回到出發點時就是漂移）；OV_WHEEL=1 直接用錄到的 /wheel/odom（ESP32）。
 # 環境變數 OV_SET="key=value key=value" 可臨時覆蓋設定。
 # OV_STEREO=1：用錄影裡的雙目（cam0 + cam1，場景要用 STEREO_BASELINE 錄，更新紀錄 056）。
-# OV_WHEEL=1：加模擬輪速編碼器（更新紀錄 058）。
 # 同時跑多組時給每組不同的 SLAM_DOMAIN_ID（pixi 啟動時會把 ROS_DOMAIN_ID 設回 61，所以不能直接用它），
 # 否則每組會收到其他組播放的重複 IMU 資料，時間差為 0 而算出 NaN。
 set -euo pipefail
@@ -16,6 +17,9 @@ LABEL="${2:-openvins}"
 OUT="$RUN/slam/$LABEL"
 RATE="${PLAY_RATE:-1.0}"
 mkdir -p "$OUT"
+MANIFEST="${MANIFEST:-$RUN/world.json}"
+[[ -f "$MANIFEST" || ! -f "$RUN/car/car.json" ]] || MANIFEST="$RUN/car/car.json"
+REAL="$(python -c 'import json, sys; print(int(bool(json.load(open(sys.argv[1])).get("real"))))' "$MANIFEST")"
 
 # colcon 產生的 setup 腳本會讀未設定的變數，暫時關掉 nounset
 set +u
@@ -24,7 +28,8 @@ set -u
 set_args=()
 for kv in ${OV_SET:-}; do set_args+=(--set "$kv"); done
 STEREO="${OV_STEREO:-0}"
-play_topics=(/clock /camera/image_raw /imu/data)
+play_topics=(/camera/image_raw /imu/data)
+[[ "$REAL" == 1 ]] || play_topics+=(/clock)
 if [[ "$STEREO" == 1 ]]; then
   set_args+=(--stereo)
   play_topics+=(/camera_right/image_raw)
@@ -32,21 +37,22 @@ if [[ "$STEREO" == 1 ]]; then
 else
   ov_cams=(-p use_stereo:=false -p max_cameras:=1)
 fi
-# OV_WHEEL=1：模擬輪速編碼器（tools/wheel_encoder.py，錄影要有 /wheel/joint_states）當成車身速度量測（更新紀錄 058）。
+# OV_WHEEL=1：輪速編碼器當成車身速度量測（更新紀錄 058）。模擬：tools/wheel_encoder.py（錄影要有 /wheel/joint_states）；
+# 實車：錄影裡 esp32_bridge 發的 /wheel/odom（同一種算法，060）。
 # OV_WHEEL_CPR 每圈脈衝數、OV_WHEEL_WINDOW 測速視窗（s）；量測雜訊用 OV_SET 的 wheel_sigma_*
 WHEEL="${OV_WHEEL:-0}"
 if [[ "$WHEEL" == 1 ]]; then
   set_args+=(--set use_wheel=true)
-  play_topics+=(/wheel/joint_states)
+  if [[ "$REAL" == 1 ]]; then play_topics+=(/wheel/odom); else play_topics+=(/wheel/joint_states); fi
   # 編碼器速度蓋在測速視窗中點，視窗大時比影像晚 W/2；濾波器配對容許（wheel_window，預設 0.05 s）要跟著放寬，
   # 否則一筆都配不到（20 格碼盤、視窗 0.5 s 時完全沒有更新，更新紀錄 058）
   ww="$(awk -v w="${OV_WHEEL_WINDOW:-0.1}" 'BEGIN { if (w > 0.1) print w / 2 + 0.05 }')"
   [[ -n "$ww" ]] && set_args+=(--set "wheel_window=$ww")
 fi
-python "$ROOT/tools/make_openvins_config.py" --manifest "$RUN/world.json" --out "$OUT/config" "${set_args[@]}" \
+python "$ROOT/tools/make_openvins_config.py" --manifest "$MANIFEST" --out "$OUT/config" "${set_args[@]}" \
   ${OV_ACCEL_SCALE:+--accel-scale $OV_ACCEL_SCALE} >/dev/null
 echo "${OV_SET:-} accel_scale=${OV_ACCEL_SCALE:-1 1 1} stereo=$STEREO wheel=$WHEEL cpr=${OV_WHEEL_CPR:-1320} window=${OV_WHEEL_WINDOW:-0.1}" > "$OUT/overrides.txt"
-[[ -f "$RUN/truth.tum" ]] || python "$ROOT/tools/export_truth.py" --bag "$RUN/bag" --out "$RUN/truth.tum"
+[[ "$REAL" == 1 || -f "$RUN/truth.tum" ]] || python "$ROOT/tools/export_truth.py" --bag "$RUN/bag" --out "$RUN/truth.tum"
 
 # 注意：非互動式 bash 放到背景的程式會忽略 SIGINT，所以一律用 SIGTERM 讓它們正常收尾
 PIDS=()
@@ -61,7 +67,7 @@ setsid ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
   -p use_sim_time:=true -p verbosity:=INFO "${ov_cams[@]}" \
   -p config_path:="$OUT/config/estimator_config.yaml" >"$OUT/openvins.log" 2>&1 &
 PIDS+=("$!")
-if [[ "$WHEEL" == 1 ]]; then
+if [[ "$WHEEL" == 1 && "$REAL" == 0 ]]; then
   setsid python "$ROOT/tools/wheel_encoder.py" --ros-args -p use_sim_time:=true \
     -p counts_per_rev:="${OV_WHEEL_CPR:-1320}" -p window_s:="${OV_WHEEL_WINDOW:-0.1}" >"$OUT/wheel_encoder.log" 2>&1 &
   PIDS+=("$!")
@@ -91,14 +97,27 @@ if [[ ! -s "$OUT/estimate.tum" ]]; then
   exit 1
 fi
 
-python "$ROOT/tools/eval_slam.py" --truth "$RUN/truth.tum" --est "$OUT/estimate.tum" \
-  --manifest "$RUN/world.json" --sensor imu --label "$LABEL" --out-dir "$OUT" > "$OUT/eval.log"
-python - "$OUT" "$start_wall" "$end_wall" "$RATE" <<'EOF'
+if [[ "$REAL" == 0 ]]; then
+  python "$ROOT/tools/eval_slam.py" --truth "$RUN/truth.tum" --est "$OUT/estimate.tum" \
+    --manifest "$MANIFEST" --sensor imu --label "$LABEL" --out-dir "$OUT" > "$OUT/eval.log"
+fi
+python - "$OUT" "$start_wall" "$end_wall" "$RATE" "$REAL" <<'EOF'
 import json, sys
 from pathlib import Path
+import numpy as np
 out, t0, t1, rate = Path(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4])
 label = out.name
-report = json.loads((out / f"eval_{label}.json").read_text())
+if sys.argv[5] == "1":
+    # 實車沒有真值：路程、終點離出發點（繞一圈回到出發點時 = 漂移）、時間長度
+    est = np.loadtxt(out / "estimate.tum", ndmin=2)
+    xy = est[:, 1:3]
+    path = float(np.sum(np.linalg.norm(np.diff(xy, axis=0), axis=1)))
+    end = float(np.linalg.norm(xy[-1] - xy[0]))
+    report = {"label": label, "real": True, "duration_s": round(float(est[-1, 0] - est[0, 0]), 2), "poses": len(est),
+              "path_length_m": round(path, 3), "end_to_start_m": round(end, 3),
+              "end_to_start_pct_of_path": round(100 * end / path, 2) if path > 0 else None}
+else:
+    report = json.loads((out / f"eval_{label}.json").read_text())
 report["play_wall_s"] = round(t1 - t0, 2)
 report["play_rate"] = rate
 timing = out / "config" / "timing.txt"
@@ -114,7 +133,7 @@ logger = out / "logger_stats.json"
 if logger.exists():
     report["pose_latency"] = json.loads(logger.read_text())["latency_sim_s"]
 (out / f"eval_{label}.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
-keys = ["ate_se3_m", "ate_posyaw_m", "scale", "rpe_1m_m", "rot_ate_deg", "end_error_m",
+keys = ["path_length_m", "end_to_start_m", "end_to_start_pct_of_path", "duration_s"] if report.get("real") else ["ate_se3_m", "ate_posyaw_m", "scale", "rpe_1m_m", "rot_ate_deg", "end_error_m",
         "end_error_pct_of_path", "init_delay_s", "gaps", "availability", "frame_time_ms"]
 print(json.dumps({k: report.get(k) for k in keys}, indent=2, ensure_ascii=False))
 EOF

@@ -41,8 +41,8 @@ def yaw_of(q) -> float:
 
 
 class GoalMarker(Node):
-    def __init__(self, out: Path, topic: str, world: str | None = None):
-        super().__init__("goal_marker", parameter_overrides=[Parameter("use_sim_time", value=True)])
+    def __init__(self, out: Path, topic: str, world: str | None = None, sim_time: bool = True):
+        super().__init__("goal_marker", parameter_overrides=[Parameter("use_sim_time", value=sim_time)])
         self.out, self.world = out, world
         self.client = ActionClient(self, NavigateToPose, "navigate_to_pose")
         self.goal_handle = None
@@ -143,9 +143,10 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True, help="目標結果（run_goals.py 的格式）")
     parser.add_argument("--topic", default="/sim/goal_arrow", help="目標箭頭（PoseStamped，map 座標）")
     parser.add_argument("--world", default=None, help="Gazebo 世界名稱：給了就把 goal_marker 移到每個目標")
+    parser.add_argument("--wall-time", action="store_true", help="實車：用系統時間（不用 /clock，更新紀錄 060）")
     args = parser.parse_args()
     rclpy.init()
-    node = GoalMarker(args.out, args.topic, args.world)
+    node = GoalMarker(args.out, args.topic, args.world, sim_time=not args.wall_time)
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

@@ -3,7 +3,11 @@
 發布：
   /camera/image_raw    sensor_msgs/Image（bgr8）
   /camera/camera_info  sensor_msgs/CameraInfo（內參來自 phone_camera.yaml，校正前為估計值）
-  /imu/data            sensor_msgs/Imu（frame imu_link，手機座標：x 右、y 上、z 朝向使用者）
+  /imu/data            sensor_msgs/Imu（frame imu_link，手機座標：x 右、y 上、z 朝向使用者）；--imu-topic 可改。
+                       實車第一版 IMU 用 ESP32 的 MPU6050（hw/esp32_bridge.py 發布 /imu/data），手機 IMU 改發 /phone/imu 只錄不用
+
+去畸變：phone_camera.yaml 有校正（解析度相符、有 distortion）時，影像在這裡就去畸變，camera_info 給去畸變後的內參、畸變 0，
+之後所有節點都當無畸變針孔相機（phone/camera_model.py；hw/make_car_manifest.py 用同一個函式算 OpenVINS 的內參）。
 
 時間同步：手機每 500 ms 送一次往返量測，取最近 30 秒內往返最短的樣本估計「電腦時鐘 − 手機時鐘」。
 影像與 IMU 都用手機同一個時鐘標時間，所以兩者之間只剩固定延遲，可由 OpenVINS 的時間偏移估計吸收。
@@ -22,6 +26,7 @@ import socket
 import ssl
 import struct
 import subprocess
+import sys
 import time
 from collections import deque
 from pathlib import Path
@@ -34,6 +39,8 @@ from aiohttp import WSMsgType, web
 from sensor_msgs.msg import CameraInfo, Image, Imu
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from camera_model import CameraModel  # noqa: E402
 
 
 class ClockSync:
@@ -92,12 +99,13 @@ def local_ips() -> list[str]:
 
 
 class PhoneBridge:
-    def __init__(self, node, camera_cfg: dict):
+    def __init__(self, node, camera_cfg: dict, imu_topic: str = "/imu/data"):
         self.node = node
         self.cfg = camera_cfg
+        self.model = None   # 第一張影像決定解析度後建立
         self.image_pub = node.create_publisher(Image, "/camera/image_raw", 10)
         self.info_pub = node.create_publisher(CameraInfo, "/camera/camera_info", 10)
-        self.imu_pub = node.create_publisher(Imu, "/imu/data", 400)
+        self.imu_pub = node.create_publisher(Imu, imu_topic, 400)
         self.sync = ClockSync()
         self.last_imu_t = -math.inf
         self.last_frame_t = -math.inf
@@ -107,14 +115,13 @@ class PhoneBridge:
         info = CameraInfo()
         info.header.stamp, info.header.frame_id = stamp, "camera_optical_frame"
         info.width, info.height = width, height
-        if self.cfg.get("width") == width and self.cfg.get("height") == height and "fx" in self.cfg:
-            fx, fy, cx, cy = self.cfg["fx"], self.cfg["fy"], self.cfg["cx"], self.cfg["cy"]
-            dist = self.cfg.get("distortion", [0.0] * 5)
-        else:   # 尚未校正：用水平視角估計
-            fx = fy = width / 2 / math.tan(math.radians(self.cfg.get("hfov_deg_guess", 66.0)) / 2)
-            cx, cy, dist = width / 2, height / 2, [0.0] * 5
+        if self.model is None or (self.model.width, self.model.height) != (width, height):
+            self.model = CameraModel(self.cfg, width, height)
+            self.node.get_logger().info(f"相機 {width}×{height}：{'已校正、去畸變' if self.model.calibrated else '未校正，用視角估計'}，"
+                                        f"內參 {tuple(round(v, 1) for v in self.model.intrinsics)}")
+        fx, fy, cx, cy = self.model.intrinsics
         info.distortion_model = "plumb_bob"
-        info.d = [float(v) for v in dist]
+        info.d = [0.0] * 5   # 已去畸變
         info.k = [fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0]
         info.r = [1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0]
         info.p = [fx, 0.0, cx, 0.0, 0.0, fy, cy, 0.0, 0.0, 0.0, 1.0, 0.0]
@@ -132,6 +139,9 @@ class PhoneBridge:
         img = cv2.imdecode(np.frombuffer(data[16:], np.uint8), cv2.IMREAD_COLOR)
         if img is None:
             return
+        if self.model is None or (self.model.width, self.model.height) != (img.shape[1], img.shape[0]):
+            self.camera_info(img.shape[1], img.shape[0], ros_stamp(t))   # 建立相機模型
+        img = self.model.rectify(img)
         self.last_frame_t = t
         stamp = ros_stamp(t)
         msg = Image()
@@ -208,11 +218,12 @@ def main() -> int:
     parser.add_argument("--camera-config", type=Path, default=HERE / "phone_camera.yaml")
     parser.add_argument("--cert-dir", type=Path, default=HERE / "certs")
     parser.add_argument("--no-tls", action="store_true", help="只用於本機測試；手機瀏覽器需要 HTTPS 才能開相機")
+    parser.add_argument("--imu-topic", default="/imu/data", help="手機 IMU 的話題；IMU 用 ESP32 的 MPU6050 時給 /phone/imu")
     args = parser.parse_args()
     cfg = yaml.safe_load(args.camera_config.read_text(encoding="utf-8")) if args.camera_config.exists() else {}
     rclpy.init()
     node = rclpy.create_node("phone_bridge")
-    bridge = PhoneBridge(node, cfg or {})
+    bridge = PhoneBridge(node, cfg or {}, args.imu_topic)
     app = web.Application()
     app.router.add_get("/", lambda r: web.FileResponse(HERE / "static" / "index.html"))
     app.router.add_get("/ws", bridge.websocket)

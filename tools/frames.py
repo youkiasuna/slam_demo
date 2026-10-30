@@ -2,6 +2,8 @@
 
 base_link：x 前、y 左、z 上。IMU 軸向與 base_link 相同。
 相機光學座標（REP 103）：x 右、y 下、z 前；camera_pitch_deg 正值為朝下。
+實車清單（hw/make_car_manifest.py）另有 camera.rpy_in_base_deg：camera_link（x 前、y 左、z 上）相對 base_link 的
+roll / pitch / yaw（度，ZYX），有就用它、沒有就只用 pitch_deg（模擬）。
 """
 
 from __future__ import annotations
@@ -18,6 +20,14 @@ def rot_y(angle: float) -> np.ndarray:
     return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
 
 
+def rot_rpy(roll: float, pitch: float, yaw: float) -> np.ndarray:
+    """R = Rz(yaw) · Ry(pitch) · Rx(roll)（URDF 的 rpy）。"""
+    cr, sr, cp, sp, cy, sy = math.cos(roll), math.sin(roll), math.cos(pitch), math.sin(pitch), math.cos(yaw), math.sin(yaw)
+    return np.array([[cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+                     [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+                     [-sp, cp * sr, cp * cr]])
+
+
 def _se3(r: np.ndarray, p) -> np.ndarray:
     t = np.eye(4)
     t[:3, :3], t[:3, 3] = r, p
@@ -29,7 +39,9 @@ def t_base_imu(manifest: dict) -> np.ndarray:
 
 
 def t_base_camera(manifest: dict) -> np.ndarray:
-    r = rot_y(math.radians(manifest["camera"]["pitch_deg"])) @ R_BASE_OPTICAL
+    rpy = manifest["camera"].get("rpy_in_base_deg")
+    r_link = rot_rpy(*(math.radians(v) for v in rpy)) if rpy is not None else rot_y(math.radians(manifest["camera"]["pitch_deg"]))
+    r = r_link @ R_BASE_OPTICAL
     return _se3(r, manifest["camera_xyz_in_base"])
 
 

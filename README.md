@@ -46,7 +46,7 @@
 | 3 | 建圖：SLAM 位姿 + 深度 → occupancy grid，與真值比較 | 進行中：DA3 + VIO 尺度校正；蒸餾學生模型（精度勝老師、延遲 1/3） |
 | 4 | 導航：RViz 點目標 → Nav2 → 到達，5 個目標來回無碰撞 | 進行中：外圈走廊真值深度 5/5；VIO 失效恢復（靜止提示、原地掃描、多視角重新定位）；房間內部真值深度 seed 42 31/32、0 碰撞；6 個沒測過的場景加 seed 42：b33 28/28、到達點 0.2 m 內 21/28、0 接觸（b27 32/32、17/32；b25 28/32、10/32）；純相機在內部還不行，外圈到達率約 45% |
 | 5 | 故障注入：IMU 時間偏移與抖動、掉幀、WiFi 延遲 | 完成：抖動需 ≤ 5 ms；IMU 方案依實機量到的手機抖動決定 |
-| 6 | 實機：ESP32 IMU 韌體、手機串流、Kalibr 校正、監督下試車 | 手機串流、ESP32 韌體與橋接節點完成，待實機測試 |
+| 6 | 實機：ESP32 IMU 韌體、手機串流、Kalibr 校正、監督下試車 | 第一版硬體（手機單目 + ESP32：MPU6050、TT 馬達）的一鍵流程 `scripts/run_real.sh` 完成（只錄影 / 建圖圈 + 導航，空跑通過，060）；後輪霍爾編碼器韌體已接好；待實機測試 |
 
 ## 環境
 
@@ -84,6 +84,7 @@ pixi run test                     # 單元測試
 | `bash scripts/nav_benchmark.sh` | 同一設定連續跑 N 次閉環並彙整（`REPEATS`、`LABEL`） |
 | `pixi run bash depth/distill/prepare.sh`、`depth/distill/train.py` | 單目深度蒸餾：老師標註、訓練學生、`eval_student.sh` 在 seed 42 測試；即時節點用 `DEPTH_STUDENT_CKPT` 切換 |
 | `pixi run fault-matrix` | 階段 5：對錄影注入時間偏移、抖動、掉幀、延遲，離線跑 OpenVINS 並彙整 |
+| `ESP32_IP=<IP> [RECORD_ONLY=1] pixi run bash scripts/run_real.sh` | 實車：量測填 `hw/car.yaml` 後一鍵啟動。`RECORD_ONLY=1` 只錄感測器（之後 `run_openvins.sh outputs/real/<run>` 離線看漂移）；完整模式遙控建圖圈（`hw/teleop_key.py`）→ Enter → Nav2，RViz 指定目標。`FAKE_ESP32=1` 可空跑（見 [docs/HARDWARE.md](docs/HARDWARE.md)，060） |
 | `pixi run python hw/esp32_selftest.py --ip <IP>` | 實機：ESP32 上線自檢（見 [docs/HARDWARE.md](docs/HARDWARE.md)）；`hw/fake_esp32.py` 可在沒有硬體時試跑 |
 | `pixi run python tools/calibrate_camera.py` | 實機：棋盤格相機內參校正 |
 | `pixi run python hw/esp32_bridge.py` | 實機：ESP32 小車 UDP ↔ ROS（`-p esp32_ip:=...`），韌體見 `firmware/esp32_car/` |

@@ -5,6 +5,7 @@
 
 行為與 firmware/esp32_car/esp32_car.ino 相同：回覆 SYNC、以 200 Hz 產生 IMU（靜止：重力 + 白噪聲 + 小 bias），
 每 10 筆送一包給最後一個傳封包來的位址；超過 300 ms 沒收到指令時旗標 bit0 = 1。
+--wheels：像 USE_ENCODERS 1 的韌體一樣每 20 ms 送 'W' 封包，輪子照收到的 duty 轉（duty 1 = max_wheel_speed m/s，不模擬慣性）。
 時鐘：ESP32 的 µs 時間 = (主機時間 − 開機時間) × (1 + drift_ppm × 1e-6)。
 """
 
@@ -21,12 +22,13 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from hw.esp32_bridge import (ACCEL_LSB_PER_G, CMD, GRAVITY, GYRO_LSB_PER_DPS, IMU_HEADER, IMU_SAMPLE,  # noqa: E402
-                             SYNC_REPLY, SYNC_REQ)
+                             SYNC_REPLY, SYNC_REQ, WHEEL)
 
 
 class FakeEsp32:
     def __init__(self, port: int = 9870, drift_ppm: float = 20.0, accel_noise: float = 0.03,
-                 gyro_noise: float = 0.0007, seed: int = 0):
+                 gyro_noise: float = 0.0007, seed: int = 0, wheels: bool = False, counts_per_rev: int = 1320,
+                 wheel_radius: float = 0.0325, max_wheel_speed: float = 0.5):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", port))
         self.sock.settimeout(0.001)
@@ -38,12 +40,17 @@ class FakeEsp32:
         self.last_cmd = -1.0
         self.wheels = (0.0, 0.0)
         self.running = True
+        self.send_wheels = wheels
+        self.ticks_per_m = counts_per_rev / (2 * np.pi * wheel_radius)
+        self.max_wheel_speed = max_wheel_speed
+        self.ticks = [0.0, 0.0]
 
     def esp_us(self) -> int:
         return int((time.time() - self.boot) * (1 + self.drift) * 1e6)
 
     def run(self) -> None:
         batch, seq, next_sample = [], 0, time.time()
+        wheel_seq, next_wheel = 0, time.time()
         while self.running:
             try:
                 data, addr = self.sock.recvfrom(64)
@@ -59,6 +66,13 @@ class FakeEsp32:
             now = time.time()
             if time.time() - self.last_cmd > 0.3:
                 self.wheels = (0.0, 0.0)
+            while self.send_wheels and now >= next_wheel:
+                for k in range(2):
+                    self.ticks[k] += self.wheels[k] * self.max_wheel_speed * self.ticks_per_m * 0.02
+                if self.host is not None:
+                    self.sock.sendto(WHEEL.pack(b"W", wheel_seq, self.esp_us(), int(self.ticks[0]), int(self.ticks[1])), self.host)
+                wheel_seq += 1
+                next_wheel += 0.02
             while now >= next_sample:
                 a = np.array([0.0, 0.0, GRAVITY]) + self.rng.normal(0, self.accel_noise, 3)
                 g = np.array([0.002, -0.001, 0.0005]) + self.rng.normal(0, self.gyro_noise, 3)
@@ -84,8 +98,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", type=int, default=9870)
     parser.add_argument("--drift-ppm", type=float, default=20.0)
+    parser.add_argument("--wheels", action="store_true", help="也送輪速編碼器的 'W' 封包")
     args = parser.parse_args()
-    fake = FakeEsp32(args.port, args.drift_ppm).start()
+    fake = FakeEsp32(args.port, args.drift_ppm, wheels=args.wheels).start()
     print(f"假 ESP32 監聽 127.0.0.1:{args.port}，Ctrl+C 結束")
     try:
         while True:

@@ -127,9 +127,13 @@ def test_segment_scale_finds_collapse():
 def test_wheel_encoder_quantizes_ticks():
     import wheel_encoder as we
     assert we.ticks(2 * math.pi - 1e-9, 40) == 39 and we.ticks(-1e-9, 40) == -1
-    # 一圈 1320 脈衝、0.5 s 轉一圈：v = 2π r / 0.5
-    assert we.speed_from_ticks(1320, 1320, 0.5, 1320, 0.065) == pytest.approx(2 * math.pi * 0.065 / 0.5)
-    assert we.speed_from_ticks(10, -10, 0.1, 1320, 0.065) == 0.0   # 原地轉：左右抵消
+    # 脈衝 → 速度用實車的 TickSpeed（060）：一圈 1320 脈衝、0.5 s 轉一圈 → v = 2π r / 0.5；原地轉左右抵消
+    ts = we.TickSpeed(1320, 0.065, window_s=0.5, period_s=0.0)
+    ts.add(0.0, 0, 0)
+    assert ts.add(0.5, 1320, 1320) == pytest.approx((0.25, 2 * math.pi * 0.065 / 0.5))
+    ts = we.TickSpeed(1320, 0.065, window_s=0.1, period_s=0.0)
+    ts.add(0.0, 0, 0)
+    assert ts.add(0.1, 10, -10)[1] == 0.0
 
 
 def test_openvins_wheel_override(tmp_path):

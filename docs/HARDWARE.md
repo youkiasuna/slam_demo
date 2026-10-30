@@ -2,14 +2,21 @@
 
 照順序做，每一步都有檢查方法。前一步沒通過不要往下。
 
-## 0. 量測小車（填進設定前先記下來）
+## 0. 量測小車，填 `hw/car.yaml`
 
-| 項目 | 用途 | 預設（Gazebo 車模） |
+第一版硬體：手機單目（網頁串流）+ ESP32（MPU6050 IMU、L298N 驅動 TT 直流馬達）；之後後輪換 TT 霍爾編碼器馬達（見第 7 節）。
+量測值都填進 [hw/car.yaml](../hw/car.yaml)，`scripts/run_real.sh` 啟動時用 `hw/make_car_manifest.py` 產生 OpenVINS 設定、URDF、Nav2 車身。
+
+| 項目 | `hw/car.yaml` 的欄位 | 預設（Gazebo 車模） |
 | --- | --- | --- |
-| 左右輪距（輪胎中心到中心） | `hw/esp32_bridge.py` 的 `track_width` | 0.20 m |
-| base_link 離地高度（底盤中心） | `nav/slam_tf_bridge.py` 的 `base_height_m`（平面約束用） | 0.067 m |
-| 手機後鏡頭相對 base_link 的位置與朝向 | 相機外參初值 | — |
-| MPU6050 相對 base_link 的位置與軸向 | IMU 外參初值 | — |
+| 左右輪距（輪胎中心到中心） | `track_width` | 0.20 m |
+| base_link 離地高度（兩後輪軸中點正上方、底盤高度） | `base_height` | 0.067 m |
+| 後輪半徑 | `wheel_radius` | 0.0325 m |
+| 車身外框（含輪子） | `footprint` | 0.42 × 0.32 m |
+| 手機後鏡頭相對 base_link 的位置與朝向 | `camera.xyz_in_base`、`camera.rpy_in_base_deg` | (0.18, 0, 0.16)、朝正前方 |
+| MPU6050 相對 base_link 的位置、晶片軸向 | `imu.xyz_in_base`、`imu.axes` | (0, 0, 0.08)、`x,y,z` |
+
+手機和 MPU6050 都要**剛性固定**在車上（手機架不能晃）：相機–IMU 外參是固定值，晃動會直接變成 VIO 誤差。
 
 ## 1. ESP32 韌體
 
@@ -52,7 +59,45 @@
   轉動與前後移動，讓外參與時間差收斂；收斂後的值記下來更新初值。
 - 這台機器沒有 Docker，所以不用 Kalibr。若之後需要更精確的離線校正，再另外處理。
 
-## 5. 試車（有人在旁監督）
+## 5. 第一次上車：只錄影（不讓它自己開）
+
+```bash
+ESP32_IP=<IP> RECORD_ONLY=1 pixi run bash scripts/run_real.sh
+```
+
+- 手機 Chrome 開終端印出的 https 網址、按開始；`topic_check.json` 要通過（影像 ≥ 10 Hz、IMU ≥ 150 Hz）。
+- 另開終端遙控（`export ROS_DOMAIN_ID=70`；`pixi run python hw/teleop_key.py --topic /cmd_vel`）：先靜止 2 秒，
+  再繞房間一圈（低速，但一直加減速、轉彎，見第 6 步第 2 點）、回到出發點同一個方向停 3 秒。Ctrl+C 結束，資料在 `outputs/real/real_<時間>/bag`。
+- 回來後離線跑 OpenVINS（看到 `car/car.json` 就當實車錄影：沒有真值，改報路程和終點離出發點多遠）：
+  ```bash
+  pixi run bash scripts/run_openvins.sh outputs/real/real_<時間> try1
+  ```
+  `slam/try1/eval_try1.json` 的 `end_to_start_m`（繞一圈回到出發點時就是漂移）：模擬的單目有加減速時是路程的 0.5–3%（058），差不多在這個範圍、`estimate.tum` 沒有暴衝才往第 6 步。
+  路程要用捲尺量的實際距離比（尺度）。加了編碼器以後再加 `OV_WHEEL=1`（直接用錄到的 `/wheel/odom`）比較。
+
+沒有硬體時可以空跑整條流程：`FAKE_ESP32=1 RECORD_ONLY=1 PHONE_PORT=8444 pixi run bash scripts/run_real.sh`，
+另開終端 `ROS_DOMAIN_ID=70 pixi run python tools/phone_e2e_check.py --url wss://127.0.0.1:8444/ws --seconds 30` 模擬手機。
+
+## 6. 建圖圈 + 導航（有人在旁監督）
+
+```bash
+ESP32_IP=<IP> pixi run bash scripts/run_real.sh
+```
+
+1. 等終端出現「建圖圈」提示，車子靜止 2 秒讓 VIO 初始化。
+2. 另開終端遙控（`hw/teleop_key.py`，預設發到 `/cmd_vel_safe`，VIO 失效時 vio_guard 會停車）沿房間繞一圈，
+   回到出發點、朝出發方向停好，回到 `run_real.sh` 的終端按 Enter：迴環修正 → 開始重新定位 → 鎖住地圖 → 啟動 Nav2。
+   **沒有編碼器時（v1）要一直有加減速和轉彎**：起步先原地左右轉幾下、行進中每 1–2 m 改變速度或轉個彎，不要長時間等速直線。
+   模擬（更新紀錄 058）的單目在等速直線（weak）的三份錄影全部發散（尺度 → 0），有加減速與轉彎（strong）時 ATE 0.2–0.3 m。
+3. RViz 用「2D Goal Pose」（按住目標點、往車頭方向拖、放開）指定目標，車子自己規劃路線過去、到點轉到箭頭方向。
+4. 急停：直接切馬達電源；Ctrl+C 結束。
+
+## 7. 加裝後輪霍爾編碼器
+
+見 [firmware/esp32_car/README.md](../firmware/esp32_car/README.md) 的「霍爾編碼器」：接線、韌體 `USE_ENCODERS 1`、檢查方向，
+`hw/car.yaml` 的 `encoder.enabled: true`。模擬（更新紀錄 058）：單目在車速變化小時會發散，加編碼器可以救回來。
+
+## 8. 舊的逐步試車（手動）
 
 1. 架空輪子，用鍵盤或 RViz 送小的 `cmd_vel`，確認方向與速度大致對。
 2. 放到地上，低速直線 1 m，看 `/slam/odom` 的距離是否接近 1 m（尺度）。

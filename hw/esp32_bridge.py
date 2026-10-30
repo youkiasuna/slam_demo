@@ -3,12 +3,17 @@
 - 接收 IMU 批次封包，用往返量測把 ESP32 時間戳換成主機時間，發布 /imu/data（sensor_msgs/Imu）。
 - 訂閱 /cmd_vel，換算成左右輪 duty，以 cmd_rate_hz 持續送出（ESP32 超過 300 ms 沒收到就停車）。
   /cmd_vel 超過 cmd_timeout_s 沒更新就送 0。
+- IMU 軸向：imu_axes 把 MPU6050 的軸換成車身軸（base_link 的 x 前、y 左、z 上），例如晶片 x 朝左、y 朝後裝時給 "-y,x,z"
+  （車身 x = −晶片 y …）。之後的 OpenVINS 設定、slam_tf_bridge 都當 IMU 軸和車身對齊（和模擬一樣只差位置）。
+- 輪速編碼器（選用，韌體 USE_ENCODERS 1、更新紀錄 060）：收到 'W' 封包（兩個後輪的累計脈衝）就用最近 wheel_window_s 秒的脈衝差算前進速度，
+  發布 /wheel/odom（twist.linear.x，時間戳在視窗中點；和 tools/wheel_encoder.py 的模擬編碼器同一種算法），給 OpenVINS 的 use_wheel。
 
 封包格式（little-endian，與韌體的 struct 一致）：
   主機 → ESP32  'C' 指令：  type(c) pad(3x) seq(I) left(f) right(f)                 = 16 bytes
                 'S' 同步：  type(c) pad(3x) seq(I) host_ns(Q)                       = 16 bytes
   ESP32 → 主機  'Y' 同步回覆：type(c) pad(3x) seq(I) host_ns(Q) esp_us(Q)            = 24 bytes
                 'I' IMU：   type(c) count(B) flags(B) pad(x) seq(I)（8 bytes）+ count × (t_us(Q) ax ay az gx gy gz(6h))（各 20 bytes）
+                'W' 輪速：  type(c) pad(3x) seq(I) t_us(Q) left(i) right(i)                = 24 bytes（累計脈衝，前進為正）
 
 用法：pixi run python hw/esp32_bridge.py --ros-args -p esp32_ip:=192.168.x.x
 """
@@ -27,6 +32,7 @@ SYNC_REQ = struct.Struct("<c3xIQ")
 SYNC_REPLY = struct.Struct("<c3xIQQ")
 IMU_HEADER = struct.Struct("<cBBxI")
 IMU_SAMPLE = struct.Struct("<Q6h")
+WHEEL = struct.Struct("<c3xIQii")
 
 ACCEL_LSB_PER_G = 8192.0        # ±4 g
 GYRO_LSB_PER_DPS = 65.5         # ±500 °/s
@@ -46,6 +52,54 @@ def parse_imu_packet(data: bytes) -> tuple[int, int, list[tuple[int, tuple[float
         g = tuple(math.radians(v / GYRO_LSB_PER_DPS) for v in (gx, gy, gz))
         samples.append((t_us, a, g))
     return seq, flags, samples
+
+
+def parse_axes(spec: str) -> list[tuple[int, float]]:
+    """imu_axes 字串 → 每個車身軸取晶片的哪一軸、正負號。"x,y,z" 不變、"-y,x,z" 表示車身 x = −晶片 y、車身 y = 晶片 x。"""
+    out = []
+    for part in spec.replace(" ", "").split(","):
+        sign = -1.0 if part.startswith("-") else 1.0
+        axis = part.lstrip("+-")
+        if axis not in ("x", "y", "z"):
+            raise ValueError(f"imu_axes 只能用 x / y / z：{spec}")
+        out.append(("xyz".index(axis), sign))
+    if len(out) != 3 or sorted(i for i, _ in out) != [0, 1, 2]:
+        raise ValueError(f"imu_axes 要剛好用到 x、y、z 各一次：{spec}")
+    m = [[0.0] * 3 for _ in range(3)]
+    for row, (i, sign) in enumerate(out):
+        m[row][i] = sign
+    det = (m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+           + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]))
+    if det < 0:
+        raise ValueError(f"imu_axes 不是右手座標（行列式 −1），檢查正負號：{spec}")
+    return out
+
+
+def remap(v: tuple[float, float, float], axes: list[tuple[int, float]]) -> tuple[float, float, float]:
+    return tuple(sign * v[i] for i, sign in axes)
+
+
+class TickSpeed:
+    """累計脈衝 → 前進速度（左右平均），用最近 window_s 秒的脈衝差，時間戳放在視窗中點，每 period_s 最多一筆。
+    和 tools/wheel_encoder.py 的模擬編碼器同一種算法（模擬驗證過的設定：1320 脈衝/圈、視窗 0.1 s，更新紀錄 058）。"""
+
+    def __init__(self, counts_per_rev: int, radius_m: float, window_s: float = 0.1, period_s: float = 0.02):
+        self.cpr, self.radius, self.window, self.period = counts_per_rev, radius_m, window_s, period_s
+        self.history: deque[tuple[float, int, int]] = deque()
+        self.last_out = -math.inf
+
+    def add(self, t: float, left: int, right: int) -> tuple[float, float] | None:
+        if self.history and t <= self.history[-1][0]:
+            return None
+        self.history.append((t, left, right))
+        while len(self.history) > 2 and self.history[1][0] <= t - self.window:
+            self.history.popleft()
+        t0, l0, r0 = self.history[0]
+        if t - self.last_out < self.period or t - t0 < 0.5 * self.window:
+            return None
+        self.last_out = t
+        speed = 0.5 * ((left - l0) + (right - r0)) * 2 * math.pi / self.cpr * self.radius / (t - t0)
+        return 0.5 * (t0 + t), speed
 
 
 def wheel_duties(v: float, w: float, track_width: float, max_wheel_speed: float, min_duty: float) -> tuple[float, float]:
@@ -97,6 +151,7 @@ def main() -> int:
     import rclpy
     from geometry_msgs.msg import Twist
     from rclpy.node import Node
+    from nav_msgs.msg import Odometry
     from sensor_msgs.msg import Imu
 
     from phone.phone_bridge import ros_stamp
@@ -115,11 +170,17 @@ def main() -> int:
             p("cmd_rate_hz", 20.0)
             p("cmd_timeout_s", 0.5)
             p("sync_rate_hz", 10.0)
+            p("imu_axes", "x,y,z")        # MPU6050 晶片軸 → 車身軸（見檔頭），照實際安裝方向填
+            p("wheel_radius", 0.0325)     # 後輪半徑（m），TT 馬達常見 65 mm 輪，實測後填入
+            p("counts_per_rev", 1320)     # 輪子轉一圈的脈衝數（霍爾 11 PPR × 減速 30 × 4 倍頻），照馬達規格填
+            p("wheel_window_s", 0.1)
             g = lambda n: self.get_parameter(n).value
             if not g("esp32_ip"):
                 raise SystemExit("需要 -p esp32_ip:=<ESP32 的 IP>（韌體開機時會從序列埠印出）")
             self.esp = (g("esp32_ip"), g("esp32_port"))
             self.frame = g("imu_frame")
+            self.axes = parse_axes(g("imu_axes"))
+            self.ticks = TickSpeed(int(g("counts_per_rev")), float(g("wheel_radius")), float(g("wheel_window_s")))
             self.kin = (g("track_width"), g("max_wheel_speed"), g("min_duty"))
             self.cmd_timeout = g("cmd_timeout_s")
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -133,6 +194,7 @@ def main() -> int:
             self.last_imu_seq = None
             self.stats = {"imu": 0, "lost_packets": 0, "flags": 0}
             self.imu_pub = self.create_publisher(Imu, "/imu/data", 200)
+            self.wheel_pub = self.create_publisher(Odometry, "/wheel/odom", 20)
             self.create_subscription(Twist, "/cmd_vel", self.on_cmd, 10)
             self.create_timer(1.0 / g("cmd_rate_hz"), self.send_cmd)
             self.create_timer(1.0 / g("sync_rate_hz"), self.send_sync)
@@ -174,6 +236,20 @@ def main() -> int:
                         self.sync.add(sent, recv, esp_us * 1e-6)
                 elif data[:1] == b"I" and self.sync.ready:
                     self.publish_imu(data)
+                elif data[:1] == b"W" and len(data) == WHEEL.size and self.sync.ready:
+                    self.publish_wheel(data)
+
+        def publish_wheel(self, data: bytes) -> None:
+            _, _, t_us, left, right = WHEEL.unpack(data)
+            out = self.ticks.add(self.sync.to_host(t_us * 1e-6), left, right)
+            if out is None:
+                return
+            msg = Odometry()
+            msg.header.stamp = ros_stamp(out[0])
+            msg.header.frame_id, msg.child_frame_id = "odom", "base_link"
+            msg.twist.twist.linear.x = out[1]
+            self.wheel_pub.publish(msg)
+            self.stats["wheel"] = self.stats.get("wheel", 0) + 1
 
         def publish_imu(self, data: bytes) -> None:
             seq, flags, samples = parse_imu_packet(data)
@@ -186,8 +262,8 @@ def main() -> int:
                 msg = Imu()
                 msg.header.stamp = ros_stamp(self.sync.to_host(t_us * 1e-6))
                 msg.header.frame_id = self.frame
-                msg.linear_acceleration.x, msg.linear_acceleration.y, msg.linear_acceleration.z = a
-                msg.angular_velocity.x, msg.angular_velocity.y, msg.angular_velocity.z = w
+                msg.linear_acceleration.x, msg.linear_acceleration.y, msg.linear_acceleration.z = remap(a, self.axes)
+                msg.angular_velocity.x, msg.angular_velocity.y, msg.angular_velocity.z = remap(w, self.axes)
                 msg.orientation_covariance[0] = -1.0   # 不提供姿態
                 self.imu_pub.publish(msg)
                 self.stats["imu"] += 1
@@ -196,8 +272,9 @@ def main() -> int:
             if not self.sync.ready:
                 self.get_logger().warn(f"還沒收到 ESP32 的同步回覆（{self.esp[0]}:{self.esp[1]}）")
                 return
+            wheel = f"、輪速 {self.stats['wheel'] / 5.0:.0f} Hz" if self.stats.get("wheel") else ""
             self.get_logger().info(f"IMU {self.stats['imu'] / 5.0:.0f} Hz、遺失封包 {self.stats['lost_packets']}、"
-                                   f"異常旗標 {self.stats['flags']}、最短往返 {self.sync.min_rtt * 1e3:.1f} ms")
+                                   f"異常旗標 {self.stats['flags']}、最短往返 {self.sync.min_rtt * 1e3:.1f} ms{wheel}")
             self.stats = {"imu": 0, "lost_packets": 0, "flags": 0}
 
     rclpy.init()

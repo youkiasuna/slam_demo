@@ -1,0 +1,35 @@
+# 實車量測與設定（第一版：手機單目 + ESP32 的 MPU6050、TT 直流馬達；更新紀錄 060）。
+# 改完執行 pixi run python hw/make_car_manifest.py 產生 outputs/car/car.json（取代模擬的 world.json）與 car.urdf。
+# base_link：兩個後輪軸中點正上方、底盤高度；x 前、y 左、z 上。長度單位 m、角度單位度。
+
+track_width: 0.20        # 左右輪胎中心距（滑移轉向的 4 輪車，實際轉向時的等效輪距會更大，試車後再調 esp32_bridge）
+base_height: 0.067       # base_link 離地高度（slam_tf_bridge 的平面約束）
+wheel_radius: 0.0325     # 後輪半徑（TT 馬達常見 65 mm 輪）
+footprint: [[0.21, 0.16], [0.21, -0.16], [-0.21, -0.16], [-0.21, 0.16]]   # 含輪子的車身外框（Nav2）
+
+camera:                  # 手機後鏡頭
+  calibration: phone/phone_camera.yaml   # tools/calibrate_camera.py 的結果；未校正時用 hfov_deg_guess 估計
+  width: 640
+  height: 480
+  rate_hz: 20            # 手機網頁選的影像頻率
+  xyz_in_base: [0.18, 0.0, 0.16]         # 鏡頭（光學中心）相對 base_link
+  rpy_in_base_deg: [0.0, 0.0, 0.0]       # camera_link（x 前 y 左 z 上）相對 base_link；手機橫放、鏡頭朝前、略朝下 10° → [0, 10, 0]
+
+imu:                     # MPU6050（esp32_bridge 已用 axes 轉成車身軸向）
+  xyz_in_base: [0.0, 0.0, 0.08]          # 晶片相對 base_link
+  axes: "x,y,z"                          # 晶片軸 → 車身軸，見 hw/esp32_bridge.py；平放、晶片 x 朝前、y 朝左時是 "x,y,z"
+  rate_hz: 200
+  # 雜訊：規格書 gyro 0.005 °/s/√Hz、accel 400 µg/√Hz，乘 3 倍給馬達震動；random walk 比模擬大（實際 bias 會漂）
+  gyro_noise_density: 2.6e-4             # rad/s/√Hz
+  accel_noise_density: 1.2e-2            # m/s²/√Hz
+  gyro_random_walk: 4.0e-5               # rad/s²/√Hz
+  accel_random_walk: 2.0e-3              # m/s³/√Hz
+
+esp32:
+  max_wheel_speed: 0.50  # duty 1 時的輪速（m/s），架空量測後填
+  min_duty: 0.25         # 輪子剛開始轉的 duty
+
+encoder:                 # 後輪 TT 霍爾編碼器（零件到了、韌體 USE_ENCODERS 1 之後改 enabled: true）
+  enabled: false
+  counts_per_rev: 1320   # 輪子一圈的脈衝（11 PPR × 減速 30 × 4 倍頻），照馬達規格
+  window_s: 0.1

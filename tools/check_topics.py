@@ -11,7 +11,7 @@ import time
 import rclpy
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rclpy.serialization import deserialize_message
 from sensor_msgs.msg import CameraInfo, Image, Imu
 
@@ -42,7 +42,9 @@ class TopicProbe(Node):
             # 影像用 reliable、不反序列化只讀時間戳：雙目時兩路 640×480 影像用 best effort 訂閱，左相機會掉約 25%
             # （Gazebo 端完整、reliable 不掉，更新紀錄 056）
             raw = kind is Image
-            qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE) if raw else qos_profile_sensor_data
+            # IMU 200 Hz 用 sensor_data 的佇列（深度 5）在主機忙時會掉，頻率被低估（實車試跑 149 Hz、橋接本身 200 Hz，更新紀錄 060）
+            qos = (QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE) if raw
+                   else QoSProfile(depth=400, reliability=ReliabilityPolicy.BEST_EFFORT))
             self.create_subscription(kind, name, lambda msg, n=name, r=raw: self.on_msg(n, msg, r), qos, raw=raw)
 
     def on_msg(self, name, msg, raw: bool) -> None:
@@ -67,9 +69,15 @@ def main() -> int:
     parser.add_argument("--min-camera-hz", type=float, default=15.0)
     parser.add_argument("--min-imu-hz", type=float, default=150.0)
     parser.add_argument("--stereo", action="store_true", help="也等右相機 /camera_right/image_raw（更新紀錄 056）")
+    parser.add_argument("--real", action="store_true", help="實車：不等 Gazebo 真值 /sim/truth_odom（更新紀錄 060）")
+    parser.add_argument("--wheel", action="store_true", help="也等輪速編碼器 /wheel/odom（更新紀錄 060）")
     args = parser.parse_args()
 
-    topics = {**TOPICS, "/camera_right/image_raw": Image} if args.stereo else TOPICS
+    topics = {**TOPICS, "/camera_right/image_raw": Image} if args.stereo else dict(TOPICS)
+    if args.real:
+        topics.pop("/sim/truth_odom")
+    if args.wheel:
+        topics["/wheel/odom"] = Odometry
     rclpy.init()
     node = TopicProbe(topics)
     deadline = time.monotonic() + args.timeout

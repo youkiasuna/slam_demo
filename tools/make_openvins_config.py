@@ -83,9 +83,9 @@ imu0:
   T_i_b:
 {_matrix_yaml(np.eye(4), "    ")}
   accelerometer_noise_density: {imu["accel_noise_density"]:.6e}
-  accelerometer_random_walk: {ACCEL_RANDOM_WALK:.6e}
+  accelerometer_random_walk: {imu.get("accel_random_walk", ACCEL_RANDOM_WALK):.6e}
   gyroscope_noise_density: {imu["gyro_noise_density"]:.6e}
-  gyroscope_random_walk: {GYRO_RANDOM_WALK:.6e}
+  gyroscope_random_walk: {imu.get("gyro_random_walk", GYRO_RANDOM_WALK):.6e}
   rostopic: {imu_topic}
   time_offset: 0.0
   update_rate: {imu["rate_hz"]:.1f}

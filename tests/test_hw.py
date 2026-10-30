@@ -6,13 +6,13 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from hw.esp32_bridge import (CMD, IMU_HEADER, IMU_SAMPLE, SYNC_REPLY, SYNC_REQ, PingSync,  # noqa: E402
-                             parse_imu_packet, wheel_duties)
+from hw.esp32_bridge import (CMD, IMU_HEADER, IMU_SAMPLE, SYNC_REPLY, SYNC_REQ, WHEEL, PingSync,  # noqa: E402
+                             TickSpeed, parse_axes, parse_imu_packet, remap, wheel_duties)
 
 
 def test_packet_sizes_match_firmware():
     # 與 firmware/esp32_car/esp32_car.ino 的 #pragma pack(1) struct 一致
-    assert (CMD.size, SYNC_REQ.size, SYNC_REPLY.size, IMU_HEADER.size, IMU_SAMPLE.size) == (16, 16, 24, 8, 20)
+    assert (CMD.size, SYNC_REQ.size, SYNC_REPLY.size, IMU_HEADER.size, IMU_SAMPLE.size, WHEEL.size) == (16, 16, 24, 8, 20, 24)
 
 
 def test_parse_imu_packet_units():
@@ -76,3 +76,104 @@ def test_selftest_against_fake_esp32():
     assert sync["ok"], sync["problems"]
     # offset = 主機 − ESP32；ESP32 快 50 ppm → 斜率約 −50 ppm（本機往返很短，容許較大誤差）
     assert sync["clock_drift_ppm"] == pytest.approx(-50.0, abs=30.0)
+
+
+def test_imu_axes_remap():
+    """MPU6050 晶片軸 → 車身軸：晶片 x 朝左、y 朝後時給 "-y,x,z"，車身 x（前）= −晶片 y。左手座標要報錯。"""
+    assert remap((1.0, 2.0, 3.0), parse_axes("x,y,z")) == (1.0, 2.0, 3.0)
+    assert remap((1.0, 2.0, 3.0), parse_axes("-y,x,z")) == (-2.0, 1.0, 3.0)
+    assert remap((0.0, 0.0, 9.8), parse_axes("x,-y,-z")) == (0.0, -0.0, -9.8)   # 晶片倒裝：重力變成 −z（呼叫端要知道）
+    for bad in ("-y,-x,z", "x,x,z", "x,y", "x,y,w"):
+        with pytest.raises(ValueError):
+            parse_axes(bad)
+
+
+def test_tick_speed_matches_sim_encoder():
+    """模擬編碼器（tools/wheel_encoder.py）直接用實車的 TickSpeed；等速時速度對、時間戳在視窗中點、左右相反為 0。"""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import wheel_encoder as we
+    assert we.TickSpeed.add.__code__.co_filename == TickSpeed.add.__code__.co_filename   # 同一個檔案（模組名稱不同）
+    ts = TickSpeed(1320, 0.0325, window_s=0.1, period_s=0.02)
+    outs = [ts.add(0.01 * k, 10 * k, 10 * k) for k in range(40)]
+    t_mid, v = [o for o in outs if o is not None][-1]
+    assert v == pytest.approx(100 / 1320 * 2 * math.pi * 0.0325 / 0.1)
+    assert t_mid == pytest.approx(0.39 - 0.05)
+    spin = TickSpeed(1320, 0.0325)
+    assert [o for o in (spin.add(0.01 * k, 10 * k, -10 * k) for k in range(20)) if o][-1][1] == pytest.approx(0.0)
+
+
+def test_fake_esp32_wheel_packets():
+    """假 ESP32 加 --wheels：收到前進指令後送的 'W' 封包脈衝數遞增。"""
+    import socket
+    import time
+
+    from hw.fake_esp32 import FakeEsp32
+    fake = FakeEsp32(port=0, wheels=True).start()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.settimeout(0.05)
+    seen = []
+    try:
+        end = time.time() + 1.0
+        while time.time() < end:
+            sock.sendto(CMD.pack(b"C", 1, 0.5, 0.5), fake.sock.getsockname())
+            try:
+                data, _ = sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            if data[:1] == b"W":
+                seen.append(WHEEL.unpack(data)[3:])
+    finally:
+        fake.stop()
+    assert len(seen) >= 10
+    assert seen[-1][0] > seen[0][0] > -1 and seen[-1][1] > seen[0][1]
+
+
+def test_teleop_deadman_and_axes():
+    """鍵盤遙控：w 前進、再按 a 同時左轉；放開超過 deadman 自動停；空白鍵立刻停；調速度有上下限。"""
+    from hw.teleop_key import TeleopState
+    s = TeleopState(0.25, 0.8, deadman_s=0.6)
+    s.key("w", 0.0)
+    s.key("a", 0.1)
+    assert s.command(0.2) == (0.25, 0.8)
+    assert s.command(0.65) == (0.0, 0.8)       # w 已超過 0.6 s 沒按
+    assert s.command(0.75) == (0.0, 0.0)
+    s.key("\x1b[A", 1.0)                       # 方向鍵上
+    s.key(" ", 1.1)
+    assert s.command(1.2) == (0.0, 0.0)
+    for _ in range(20):
+        s.key("x", 2.0)
+    assert s.max_v == pytest.approx(0.5)
+
+
+def test_car_manifest_matches_urdf_and_openvins(tmp_path):
+    """實車清單（hw/make_car_manifest.py）：URDF 的相機光學座標和 tools/frames.py 算的（OpenVINS 的 T_imu_cam 用它）一致；
+    手機有校正時內參是去畸變後的；出發點是原點。"""
+    import math
+    import xml.etree.ElementTree as ET
+
+    import numpy as np
+    import yaml
+    sys.path.insert(0, str(ROOT / "tools"))
+    import frames
+    from hw.make_car_manifest import build_manifest, urdf
+    car = yaml.safe_load((ROOT / "hw" / "car.yaml").read_text(encoding="utf-8"))
+    car["camera"]["rpy_in_base_deg"] = [3.0, 12.0, -5.0]
+    calib = {"width": 640, "height": 480, "fx": 500.0, "fy": 500.0, "cx": 320.0, "cy": 240.0, "distortion": [-0.2, 0.05, 0, 0, 0]}
+    (tmp_path / "cam.yaml").write_text(yaml.safe_dump(calib))
+    car["camera"]["calibration"] = "cam.yaml"
+    m = build_manifest(car, root=tmp_path)
+    assert m["camera_calibrated"] and m["start_xy_yaw"] == [0.0, 0.0, 0.0]
+    assert m["camera"]["fx"] != 500.0                       # 去畸變後的內參
+    joints = {j.get("name"): j for j in ET.fromstring(urdf(m)).findall("joint")}
+
+    def tf(name):
+        o = joints[name].find("origin")
+        t = np.eye(4)
+        t[:3, :3] = frames.rot_rpy(*map(float, o.get("rpy").split()))
+        t[:3, 3] = list(map(float, o.get("xyz").split()))
+        return t
+    t_base_opt = tf("camera_joint") @ tf("camera_optical_joint")
+    assert np.allclose(t_base_opt, frames.t_base_camera(m), atol=1e-5)
+    assert np.allclose(tf("imu_joint"), frames.t_base_imu(m))
+    assert math.degrees(m["camera"]["horizontal_fov_rad"]) > 50

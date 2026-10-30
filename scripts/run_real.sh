@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# 實車啟動流程（第一版：手機單目 + ESP32 的 MPU6050 與 TT 馬達，更新紀錄 060）。對應模擬的 run_nav_sim.sh，差別：
+#   - 感測器：hw/esp32_bridge.py（/imu/data、/cmd_vel → 馬達、編碼器開時 /wheel/odom）+ phone/phone_bridge.py（/camera/image_raw，手機 IMU 改發 /phone/imu）
+#   - 車子尺寸、感測器位置、相機內參：hw/car.yaml → hw/make_car_manifest.py → car.json / car.urdf（取代 world.json）
+#   - 建圖圈：人工遙控（另開終端 pixi run python hw/teleop_key.py），繞回出發點、朝出發方向停好後在這裡按 Enter
+#   - 深度：DA3 即時單目深度（GPU），沒有 Gazebo 真值深度；沒有真值評估
+#   - 全部用系統時間（use_sim_time false）
+#
+# 用法（pixi 環境內）：
+#   ESP32_IP=192.168.x.x pixi run bash scripts/run_real.sh            # 完整：建圖圈 → 導航（RViz 2D Goal Pose 指定目標）
+#   ESP32_IP=192.168.x.x RECORD_ONLY=1 pixi run bash scripts/run_real.sh   # 只錄感測器（第一次上車先這樣，回來用 run_openvins.sh 離線跑）
+#   FAKE_ESP32=1 RECORD_ONLY=1 ...                                      # 沒有硬體：假 ESP32（手機那邊用 tools/phone_e2e_check.py 模擬）
+# 環境變數：ESP32_IP FAKE_ESP32 PHONE_PORT（8443）CAR（hw/car.yaml）RUN_NAME RECORD_ONLY VIEW（1：開 RViz，預設 1）
+#   RELOC LOOP LOOP_PG SCAN_MATCH EXCITE（預設都 1 / 2，和模擬的 b59 設定相同）TOPIC_TIMEOUT（等手機連線的秒數，預設 180）
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+export ROS_DOMAIN_ID="${REAL_DOMAIN_ID:-70}"   # 和模擬（66）分開，同一台主機也不會互串
+RUN="$ROOT/outputs/real/${RUN_NAME:-real}_$(date +%Y%m%d_%H%M%S)"
+mkdir -p "$RUN"
+echo "輸出目錄：$RUN"
+RECORD_ONLY="${RECORD_ONLY:-0}"
+RELOC="${RELOC:-1}"; LOOP="${LOOP:-1}"; LOOP_PG="${LOOP_PG:-1}"; SCAN_MATCH="${SCAN_MATCH:-2}"; EXCITE="${EXCITE:-1}"
+
+PIDS=()
+cleanup() {
+  for pid in "${PIDS[@]}"; do kill -TERM -- "-$pid" 2>/dev/null || true; done
+  sleep 3
+  for pid in "${PIDS[@]}"; do kill -KILL -- "-$pid" 2>/dev/null || true; done
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+start() { local log="$1"; shift; setsid "$@" >"$RUN/$log" 2>&1 & PIDS+=("$!"); }
+srv_call() {
+  local i
+  for i in 1 2 3; do
+    timeout 30 ros2 service call "$@" && return 0
+    echo "服務呼叫 $1 沒有回應（第 $i 次）" >&2
+  done
+  return 1
+}
+set +u
+source "$ROOT/third_party/ws/install/setup.bash"
+set -u
+
+# --- 車子設定 ---------------------------------------------------------------
+python hw/make_car_manifest.py --car "${CAR:-$ROOT/hw/car.yaml}" --out "$RUN/car"
+M="$RUN/car/car.json"
+jget() { python -c "import json,sys; m=json.load(open('$M')); v=eval(sys.argv[1], {}, {'m': m}); print(*v) if isinstance(v, list) else print(v)" "$1"; }
+WHEEL="$(jget "int(m['encoder'].get('enabled', False))")"
+
+# --- 感測器 -----------------------------------------------------------------
+if [[ "${FAKE_ESP32:-0}" == 1 ]]; then
+  FAKE_ARGS=(); [[ "$WHEEL" == 1 ]] && FAKE_ARGS=(--wheels)
+  start fake_esp32.log python hw/fake_esp32.py "${FAKE_ARGS[@]}"
+  ESP32_IP=127.0.0.1
+fi
+: "${ESP32_IP:?需要 ESP32_IP（韌體開機時序列埠會印出），或 FAKE_ESP32=1}"
+start esp32.log python hw/esp32_bridge.py --ros-args -p esp32_ip:="$ESP32_IP" \
+  -p track_width:="$(jget "m['track_width']")" -p imu_axes:="$(jget "m['imu']['axes']")" \
+  -p max_wheel_speed:="$(jget "m['esp32'].get('max_wheel_speed', 0.5)")" -p min_duty:="$(jget "m['esp32'].get('min_duty', 0.25)")" \
+  -p wheel_radius:="$(jget "m['wheel_radius']")" -p counts_per_rev:="$(jget "m['encoder'].get('counts_per_rev', 1320)")" \
+  -p wheel_window_s:="$(jget "m['encoder'].get('window_s', 0.1)")"
+start phone.log python phone/phone_bridge.py --port "${PHONE_PORT:-8443}" --imu-topic /phone/imu \
+  --camera-config "$ROOT/$(python -c "import yaml;print(yaml.safe_load(open('${CAR:-$ROOT/hw/car.yaml}'))['camera']['calibration'])")"
+start rsp.log ros2 run robot_state_publisher robot_state_publisher --ros-args -p robot_description:="$(< "$RUN/car/car.urdf")"
+echo "手機 Chrome 開 phone.log 裡的 https 網址（$(grep -m1 -o 'https://[^ ]*' "$RUN/phone.log" 2>/dev/null || echo "https://<這台主機 IP>:${PHONE_PORT:-8443}")），按開始"
+CHECK_ARGS=(--real --timeout "${TOPIC_TIMEOUT:-180}" --min-camera-hz 10); [[ "$WHEEL" == 1 ]] && CHECK_ARGS+=(--wheel)
+python tools/check_topics.py "${CHECK_ARGS[@]}" | tee "$RUN/topic_check.json"
+
+BAG_TOPICS=(/imu/data /phone/imu /camera/image_raw /camera/camera_info /cmd_vel /tf_static)
+[[ "$WHEEL" == 1 ]] && BAG_TOPICS+=(/wheel/odom)
+if [[ "$RECORD_ONLY" == 1 ]]; then
+  # 只錄感測器：遙控直接發 /cmd_vel（沒有 vio_guard）。回來後離線：MANIFEST=$RUN/car/car.json bash scripts/run_openvins.sh $RUN
+  start record.log ros2 bag record -s mcap --storage-preset-profile zstd_fast -o "$RUN/bag" "${BAG_TOPICS[@]}"
+  echo "錄影中。另開終端遙控：pixi run python hw/teleop_key.py --topic /cmd_vel （REAL_DOMAIN_ID 要一樣：export ROS_DOMAIN_ID=$ROS_DOMAIN_ID）"
+  echo "Ctrl+C 結束"
+  while true; do sleep 1; done
+fi
+
+# --- SLAM、TF、深度、建圖 ---------------------------------------------------
+OV_ARGS=(); [[ "$WHEEL" == 1 ]] && OV_ARGS=(--set use_wheel=true)
+python tools/make_openvins_config.py --manifest "$M" --out "$RUN/openvins" "${OV_ARGS[@]}" >/dev/null
+export OV_BIAS_FILE="$RUN/openvins/bias.txt"
+start openvins.log bash -c 'while true; do
+  ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
+    -p use_sim_time:=false -p verbosity:=WARNING -p use_stereo:=false -p max_cameras:=1 \
+    -p publish_global_to_imu_tf:=false -p publish_calibration_tf:=false -p config_path:="$0"
+  echo "OpenVINS 結束，1 秒後重啟"; sleep 1
+done' "$RUN/openvins/estimator_config.yaml"
+start tf_bridge.log python nav/slam_tf_bridge.py --ros-args -p use_sim_time:=false \
+  -p imu_xyz_in_base:="[$(jget "m['imu']['xyz_in_base']" | tr ' ' ',')]" -p start_xy_yaw:="[0.0, 0.0, 0.0]" \
+  -p base_height_m:="$(jget "m['base_height']")"
+PIXI="$(command -v pixi || echo "$HOME/.pixi/bin/pixi")"
+start depth_node.log env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE \
+  "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python depth/live_depth_node.py --ros-args -p use_sim_time:=false
+MAP_WRITE=verified; NAV_LAYER=false
+[[ "$SCAN_MATCH" == 2 ]] && { MAP_WRITE=registered_verified; NAV_LAYER=true; }
+start mapper.log python nav/live_mapper.py --ros-args -p use_sim_time:=false -p depth_topic:=/camera/depth_est \
+  -p freeze_mode:=known -p scan_match:="$SCAN_MATCH" -p map_write:="$MAP_WRITE" -p scan_nav_layer:="$NAV_LAYER" \
+  -p depth_dump:="$RUN/nav_depth.npz" -p lap_dump:="$RUN/lap_records.npz"
+if [[ "$RELOC" == 1 ]]; then
+  start reloc.log env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE \
+    "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python nav/relocalizer.py --ros-args -p use_sim_time:=false \
+    -p depth_topic:=/camera/depth_est -p scan_anchor:="$SCAN_MATCH" -p keyframe_dump:="$RUN/lap_keyframes.pkl" \
+    -p loop_posegraph:="$([[ "$LOOP_PG" == 1 ]] && echo true || echo false)"
+fi
+start pose_logger.log python tools/pose_logger.py --topic /slam/odom --type odometry --out "$RUN/slam_base.tum" --stats "$RUN/pose_logger.json"
+start vio_guard.log python nav/vio_guard.py --ros-args -p use_sim_time:=false \
+  -p openvins_match:="config_path:=$RUN/openvins/estimator_config.yaml"
+start record.log ros2 bag record -s mcap --storage-preset-profile zstd_fast -o "$RUN/bag" "${BAG_TOPICS[@]}" \
+  /slam/odom /cmd_vel_safe /cmd_vel_nav /map /reloc/correction /reloc/anchor /vio_guard/state /local_costmap/costmap /global_costmap/costmap /plan
+if [[ "${VIEW:-1}" == 1 ]]; then
+  start view.log env NO_GAZEBO=1 INTERACTIVE=1 USE_SIM_TIME=false NAV_DOMAIN_ID="$ROS_DOMAIN_ID" bash scripts/view_sim.sh
+fi
+
+# --- 建圖圈（人工遙控）-------------------------------------------------------
+echo
+echo "建圖圈：車子靜止 2 秒讓 VIO 初始化後，另開終端遙控（export ROS_DOMAIN_ID=$ROS_DOMAIN_ID; pixi run python hw/teleop_key.py）"
+echo "  慢慢沿房間繞一圈（不要原地快轉），回到出發點、朝出發時的方向停好，再回到這裡按 Enter"
+read -r _
+if [[ "$RELOC" == 1 && "$LOOP" == 1 ]]; then
+  srv_call /relocalizer/close_loop std_srvs/srv/Trigger | tail -1
+  sleep 5   # 迴環修正後 live_mapper 重建地圖
+fi
+[[ "$RELOC" == 1 ]] && srv_call /relocalizer/localize std_srvs/srv/SetBool "{data: true}" | tail -1
+srv_call /live_mapper/freeze std_srvs/srv/SetBool "{data: true}" | tail -1
+
+# --- Nav2 -------------------------------------------------------------------
+sed -e "s|__BT_XML__|$ROOT/nav/config/navigate_to_pose.xml|" -e "s|use_sim_time: true|use_sim_time: false|" \
+    "$ROOT/nav/config/nav2_params.yaml" > "$RUN/nav2_params.yaml"
+FOOT="$(python -c "import json; print(json.load(open('$M'))['footprint'])")"
+sed -i "s|      footprint: \".*\"\(.*\)$|      footprint: \"$FOOT\"\1|" "$RUN/nav2_params.yaml"
+sed -i "s|      allow_unknown: false|      allow_unknown: true|" "$RUN/nav2_params.yaml"
+sed -i "s|      yaw_goal_tolerance: 6.28 .*$|      yaw_goal_tolerance: ${GOAL_YAW_TOL:-0.15}|" "$RUN/nav2_params.yaml"
+sed -i "s|    cmd_vel_out_topic: cmd_vel$|    cmd_vel_out_topic: cmd_vel_safe|" "$RUN/nav2_params.yaml"
+if [[ "$EXCITE" == 1 ]]; then
+  sed -i "s|    cmd_vel_in_topic: cmd_vel_nav|    cmd_vel_in_topic: cmd_vel_exc|" "$RUN/nav2_params.yaml"
+  start excitation.log python nav/excitation.py --ros-args -p use_sim_time:=false
+fi
+grep -q "use_sim_time: true" "$RUN/nav2_params.yaml" && { echo "nav2_params 還有 use_sim_time: true" >&2; exit 1; }
+start nav2.log ros2 launch "$ROOT/nav/launch/nav.launch.py" params_file:="$RUN/nav2_params.yaml" use_sim_time:=false
+for _ in $(seq 1 60); do
+  timeout 10 ros2 lifecycle get /bt_navigator 2>/dev/null | grep -q "^active" && break
+  sleep 1
+done
+timeout 20 ros2 topic pub --once /vio_guard/nav_started std_msgs/msg/Empty "{}" > /dev/null 2>&1 || true
+echo "導航：在 RViz 用 2D Goal Pose（按住目標點、往車頭方向拖、放開）指定目標；Ctrl+C 結束（急停：直接切馬達電源）"
+python nav/goal_marker.py --out "$RUN/goals_log.json" --wall-time &
+GOAL_PID=$!
+trap 'kill -INT "$GOAL_PID" 2>/dev/null' INT
+wait "$GOAL_PID"; wait "$GOAL_PID" 2>/dev/null || true
+trap - INT
+echo "結束，輸出在 $RUN"

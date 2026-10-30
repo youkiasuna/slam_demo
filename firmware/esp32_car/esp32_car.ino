@@ -10,6 +10,8 @@
 // 接線（與舊版 car/esp32_motor_control.ino 相同的馬達腳位）：
 //   L298N：ENA=14 IN1=27 IN2=26（左）  IN3=25 IN4=33 ENB=32（右）
 //   MPU6050：SDA=21 SCL=22 INT=19，VCC 3.3V
+//   後輪霍爾編碼器（選用，USE_ENCODERS 1，更新紀錄 060）：左 A=16 B=17、右 A=18 B=23，編碼器 VCC 3.3V（5V 供電時
+//   A/B 輸出要確認是開集極或已經是 3.3V 準位，ESP32 腳位不耐 5V）。用硬體脈衝計數器（PCNT）4 倍頻計數，每 20 ms 送一包 'W'
 //
 // WiFi 帳密放在 secrets.h（不進 git），複製 secrets.example.h 修改。
 
@@ -18,6 +20,12 @@
 #include <WiFiUdp.h>
 #include <Wire.h>
 #include <esp_timer.h>
+
+// 後輪霍爾編碼器：零件到了、接好線再改成 1（沒接時保持 0，不會送 'W' 封包）
+#define USE_ENCODERS 0
+#if USE_ENCODERS
+#include <driver/pulse_cnt.h>
+#endif
 
 #include "secrets.h"
 
@@ -33,6 +41,10 @@ const uint32_t WATCHDOG_MS = 300;
 const uint32_t PWM_FREQ = 20000;
 const uint8_t PWM_BITS = 10;
 const uint8_t IMU_BATCH = 10;
+const uint8_t ENC_L_A = 16, ENC_L_B = 17, ENC_R_A = 18, ENC_R_B = 23;
+// 前進時脈衝數要變大：左右馬達鏡像安裝，通常一邊要反向。架空輪子、esp32_selftest.py --wheels-lifted 檢查後改這裡
+const int ENC_L_SIGN = 1, ENC_R_SIGN = -1;
+const uint32_t WHEEL_PERIOD_MS = 20;
 
 const uint8_t MPU_ADDR = 0x68;
 
@@ -71,6 +83,14 @@ struct SyncReply {        // 'Y'
   uint64_t host_ns;
   uint64_t esp_us;
 };
+struct WheelPacket {      // 'W'：兩個後輪的累計脈衝（前進為正）
+  char type;
+  uint8_t reserved[3];
+  uint32_t seq;
+  uint64_t t_us;
+  int32_t left;
+  int32_t right;
+};
 #pragma pack(pop)
 
 WiFiUDP udp;
@@ -85,6 +105,54 @@ bool i2c_error = false;
 
 uint32_t last_cmd_ms = 0;
 bool stopped_by_watchdog = true;
+
+// ---- 輪速編碼器 -------------------------------------------------------------
+#if USE_ENCODERS
+pcnt_unit_handle_t enc_unit[2];
+uint32_t wheel_seq = 0, last_wheel_ms = 0;
+
+// 4 倍頻正交計數（ESP-IDF 的 rotary encoder 範例），計數到 ±30000 時由驅動累加（accum_count），讀出來是累計值
+bool encoder_init(pcnt_unit_handle_t *unit, int pin_a, int pin_b) {
+  pcnt_unit_config_t cfg = {};
+  cfg.low_limit = -30000;
+  cfg.high_limit = 30000;
+  cfg.flags.accum_count = 1;
+  if (pcnt_new_unit(&cfg, unit) != ESP_OK) return false;
+  pcnt_glitch_filter_config_t filter = {.max_glitch_ns = 1000};
+  pcnt_unit_set_glitch_filter(*unit, &filter);
+  pcnt_chan_config_t ca = {}, cb = {};
+  ca.edge_gpio_num = pin_a; ca.level_gpio_num = pin_b;
+  cb.edge_gpio_num = pin_b; cb.level_gpio_num = pin_a;
+  pcnt_channel_handle_t chan_a, chan_b;
+  pcnt_new_channel(*unit, &ca, &chan_a);
+  pcnt_new_channel(*unit, &cb, &chan_b);
+  pcnt_channel_set_edge_action(chan_a, PCNT_CHANNEL_EDGE_ACTION_DECREASE, PCNT_CHANNEL_EDGE_ACTION_INCREASE);
+  pcnt_channel_set_level_action(chan_a, PCNT_CHANNEL_LEVEL_ACTION_KEEP, PCNT_CHANNEL_LEVEL_ACTION_INVERSE);
+  pcnt_channel_set_edge_action(chan_b, PCNT_CHANNEL_EDGE_ACTION_INCREASE, PCNT_CHANNEL_EDGE_ACTION_DECREASE);
+  pcnt_channel_set_level_action(chan_b, PCNT_CHANNEL_LEVEL_ACTION_KEEP, PCNT_CHANNEL_LEVEL_ACTION_INVERSE);
+  pcnt_unit_add_watch_point(*unit, cfg.high_limit);
+  pcnt_unit_add_watch_point(*unit, cfg.low_limit);
+  pinMode(pin_a, INPUT_PULLUP);
+  pinMode(pin_b, INPUT_PULLUP);
+  return pcnt_unit_enable(*unit) == ESP_OK && pcnt_unit_clear_count(*unit) == ESP_OK && pcnt_unit_start(*unit) == ESP_OK;
+}
+
+void send_wheel() {
+  if (host_port == 0) return;
+  int left = 0, right = 0;
+  WheelPacket w = {};
+  w.t_us = esp_timer_get_time();
+  pcnt_unit_get_count(enc_unit[0], &left);
+  pcnt_unit_get_count(enc_unit[1], &right);
+  w.type = 'W';
+  w.seq = wheel_seq++;
+  w.left = ENC_L_SIGN * left;
+  w.right = ENC_R_SIGN * right;
+  udp.beginPacket(host_ip, host_port);
+  udp.write((const uint8_t *)&w, sizeof(w));
+  udp.endPacket();
+}
+#endif
 
 // ---- MPU6050 ----------------------------------------------------------------
 void IRAM_ATTR on_mpu_int() {
@@ -223,6 +291,11 @@ void setup() {
   }
   pinMode(MPU_INT, INPUT);
   attachInterrupt(digitalPinToInterrupt(MPU_INT), on_mpu_int, RISING);
+#if USE_ENCODERS
+  if (!encoder_init(&enc_unit[0], ENC_L_A, ENC_L_B) || !encoder_init(&enc_unit[1], ENC_R_A, ENC_R_B)) {
+    Serial.println("編碼器（PCNT）初始化失敗");
+  }
+#endif
 
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);   // 省電模式會讓封包延遲到 100 ms 以上
@@ -252,6 +325,12 @@ void loop() {
     }
   }
   handle_udp();
+#if USE_ENCODERS
+  if (millis() - last_wheel_ms >= WHEEL_PERIOD_MS) {
+    last_wheel_ms = millis();
+    send_wheel();
+  }
+#endif
   if (!stopped_by_watchdog && (millis() - last_cmd_ms > WATCHDOG_MS || estop_active())) {
     stop_motors();
     stopped_by_watchdog = true;
