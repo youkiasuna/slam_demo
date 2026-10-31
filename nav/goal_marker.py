@@ -10,6 +10,8 @@
 車子還在走時換目標：新目標取代舊的，舊的記成 replaced（不算失敗）。每個目標也把 Gazebo 的 goal_marker 移過去，畫面上看得到目前的目標。
 
 目標只當「使用者要去哪裡」，不進定位。實機沒有 Gazebo，用 RViz 指定目標。
+目標檢查（更新紀錄 061，使用者實測的待修第 4 項）：箭頭落在 global costmap 的障礙或膨脹核心（≥ 99）時，
+移到 0.6 m 內最近、成本 < 90 的格子（朝向不變），附近沒有就不送並說明；VIO 正常時規劃中止重送一次。
 每個目標的結果照 run_goals.py 的格式寫進 --out（另加 goal_yaw），結束後 tools/eval_nav.py 可以評估。
 """
 
@@ -21,9 +23,11 @@ import math
 import subprocess
 from pathlib import Path
 
+import numpy as np
 import rclpy
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseStamped
+from nav_msgs.msg import OccupancyGrid
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 from rclpy.node import Node
@@ -33,6 +37,32 @@ from std_msgs.msg import String
 
 STATUS = {GoalStatus.STATUS_SUCCEEDED: "succeeded", GoalStatus.STATUS_ABORTED: "aborted",
           GoalStatus.STATUS_CANCELED: "canceled"}
+
+
+BLOCKED = 99        # OccupancyGrid：膨脹核心 99、障礙 100（未知 −1 不算，ALLOW_UNKNOWN 時可以規劃穿過）
+FREE_ENOUGH = 90    # 移過去的目標要離膨脹核心有一點距離
+SNAP_RADIUS_M = 0.6
+
+
+def snap_goal(grid: np.ndarray, origin_xy: tuple[float, float], res: float, x: float, y: float,
+              max_r: float = SNAP_RADIUS_M) -> tuple[float, float, float] | None:
+    """目標 (x, y) 在 costmap（H×W，列 = y）上可停就原樣回傳 (x, y, 0)（未知、地圖外也算可以）；
+    被擋就回傳 max_r 內最近的已知可通行格子中心與移動距離；沒有就 None。"""
+    h, w = grid.shape
+    col, row = int((x - origin_xy[0]) / res), int((y - origin_xy[1]) / res)
+    if not (0 <= row < h and 0 <= col < w) or grid[row, col] < BLOCKED:
+        return x, y, 0.0
+    r = int(np.ceil(max_r / res))
+    r0, r1, c0, c1 = max(0, row - r), min(h, row + r + 1), max(0, col - r), min(w, col + r + 1)
+    sub = grid[r0:r1, c0:c1]
+    rows, cols = np.nonzero((sub >= 0) & (sub < FREE_ENOUGH))     # 只移到已知可通行的格子（未知格可能藏著障礙物）
+    if len(rows) == 0:
+        return None
+    cx = origin_xy[0] + (cols + c0 + 0.5) * res
+    cy = origin_xy[1] + (rows + r0 + 0.5) * res
+    d = np.hypot(cx - x, cy - y)
+    i = int(np.argmin(d))
+    return (float(cx[i]), float(cy[i]), float(d[i])) if d[i] <= max_r else None
 
 
 def yaw_of(q) -> float:
@@ -51,9 +81,11 @@ class GoalMarker(Node):
         self.results = []
         self.guard_state = "ok"
         self.gz_procs = []
+        self.costmap = None      # (grid, origin_xy, res)
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
         self.create_subscription(String, "/vio_guard/state", self.on_guard, latched)
         self.create_subscription(PoseStamped, topic, self.on_arrow, 10)
+        self.create_subscription(OccupancyGrid, "/global_costmap/costmap", self.on_costmap, latched)
         self.out.write_text(json.dumps({"results": []}) + "\n", encoding="utf-8")   # 沒送任何目標時評估也讀得到
         self.get_logger().info("互動模式：在 Gazebo 地面上按住左鍵往車頭方向拖、放開（或用 RViz 的 2D Goal Pose）指定目標位置與朝向")
 
@@ -68,11 +100,23 @@ class GoalMarker(Node):
             self.get_logger().info("VIO 已恢復，重送目標")
             self.send(x, y, yaw)
 
+    def on_costmap(self, msg: OccupancyGrid) -> None:
+        grid = np.asarray(msg.data, np.int8).reshape(msg.info.height, msg.info.width)
+        self.costmap = (grid, (msg.info.origin.position.x, msg.info.origin.position.y), msg.info.resolution)
+
     def on_arrow(self, msg: PoseStamped) -> None:
         p = msg.pose.position
-        yaw = yaw_of(msg.pose.orientation)
-        self.show_marker(p.x, p.y, yaw)
-        self.send(p.x, p.y, yaw)
+        x, y, yaw = p.x, p.y, yaw_of(msg.pose.orientation)
+        if self.costmap is not None:
+            snapped = snap_goal(self.costmap[0], self.costmap[1], self.costmap[2], x, y)
+            if snapped is None:
+                self.get_logger().warn(f"目標 ({x:.2f}, {y:.2f}) 在障礙物裡，{SNAP_RADIUS_M} m 內沒有可停的位置，沒有送出；換個地方拉箭頭")
+                return
+            if snapped[2] > 0:
+                self.get_logger().info(f"目標 ({x:.2f}, {y:.2f}) 太靠近障礙物，移到 ({snapped[0]:.2f}, {snapped[1]:.2f})（{snapped[2]:.2f} m）")
+                x, y = snapped[0], snapped[1]
+        self.show_marker(x, y, yaw)
+        self.send(x, y, yaw)
 
     def show_marker(self, x: float, y: float, yaw: float) -> None:
         """把 Gazebo 的 goal_marker 移到目標（RViz 指定的目標也看得到）；不等結果。"""
@@ -89,7 +133,7 @@ class GoalMarker(Node):
         except OSError as exc:
             self.get_logger().warn(f"移動 Gazebo 目標標記失敗：{exc}")
 
-    def send(self, x: float, y: float, yaw: float) -> None:
+    def send(self, x: float, y: float, yaw: float, retry: bool = False) -> None:
         if self.guard_state != "ok":
             # VIO 恢復中：global costmap 沒有新的障礙點、Nav2 會很快中止（interactive3_s33：1.5 s）。先記著，恢復後出發；
             # 這段時間又拉了箭頭就用最新的
@@ -111,7 +155,7 @@ class GoalMarker(Node):
         goal.pose.pose.position.x, goal.pose.pose.position.y = float(x), float(y)
         goal.pose.pose.orientation.z, goal.pose.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
         record = {"goal": [round(x, 3), round(y, 3)], "goal_yaw": round(yaw, 4), "start_s": self.now_s(),
-                  "source": "goal_arrow"}
+                  "source": "goal_arrow", "retry": retry}
         self.get_logger().info(f"前往 ({x:.2f}, {y:.2f})、朝向 {math.degrees(yaw):.0f}°")
         self.client.send_goal_async(goal).add_done_callback(lambda f: self.on_accepted(f, record, (x, y, yaw)))
 
@@ -132,6 +176,16 @@ class GoalMarker(Node):
             self.goal_handle = None
         if record["status"] == "aborted" and self.guard_state != "ok":
             self.resend = target   # VIO 恢復期間失敗：恢復後重送（同 run_goals.py）
+        elif record["status"] == "aborted" and not record["retry"] and self.goal_handle is None:
+            # VIO 正常時的中止常是暫時的（costmap 還沒更新、TF 太舊，同 run_goals.py）：2 秒後重送一次
+            self.get_logger().warn("目標中止，2 秒後重送一次")
+            timer = None
+
+            def again():
+                timer.cancel()
+                if self.goal_handle is None and self.resend is None:
+                    self.send(*target, retry=True)
+            timer = self.create_timer(2.0, again)
         text = "被新目標取代" if record["status"] == "replaced" else record["status"]
         self.get_logger().info(f"  → {text}（{record['end_s'] - record['start_s']:.1f} s）")
         self.results.append(record)

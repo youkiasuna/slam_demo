@@ -279,3 +279,21 @@ def test_interior_goals_avoid_obstacles_and_corridor():
         assert d.flat[np.argmin(np.hypot(xx - x, yy - y))] >= 0.6 - 1e-6
     a, b, c = (np.array(g) for g in goals[:3])
     assert min(np.linalg.norm(a - b), np.linalg.norm(a - c), np.linalg.norm(b - c)) >= 1.5
+
+
+def test_camera_degrade_rolling_shutter_and_blur():
+    """手機相機劣化（061）：不轉、關掉雜訊與 JPEG 時影像不變；左轉時上下兩端的列往相反方向偏（捲簾快門），
+    模糊只在橫向（垂直的邊不受影響）。"""
+    import numpy as np
+    import camera_degrade as cd
+    img = np.zeros((60, 80, 3), np.uint8)
+    img[:, 40:] = 255                                            # 一條垂直的邊
+    img[30:, :, 1] = 128                                         # 一條水平的邊（綠色通道）
+    p = dict(cd.PHONE, noise=0, jpeg=0, dt_s=0, jitter_s=0)
+    rng = np.random.default_rng(0)
+    assert np.array_equal(cd.degrade(img, 0.0, 0.0, 100.0, 100.0, p, rng), img)
+    rs = cd.degrade(img, 2.0, 0.0, 100.0, 100.0, dict(p, exposure_s=0.0), rng)
+    edge = lambda row: int(np.argmax(rs[row, :, 0] > 127))
+    assert edge(0) < 40 < edge(59)                              # 早曝光的上端偏左、晚曝光的下端偏右
+    bl = cd.degrade(img, 2.0, 0.0, 100.0, 100.0, dict(p, readout_s=0.0), rng)
+    assert 0 < bl[10, 40, 0] < 255 and np.array_equal(bl[:, 5, 1], img[:, 5, 1])

@@ -1056,3 +1056,19 @@ def test_live_mapper_registered_write():
         node.destroy_node()
     finally:
         rclpy.try_shutdown()
+
+
+def test_goal_marker_snaps_blocked_goal_to_nearest_free_cell():
+    """互動目標檢查（061）：可停的目標不動；落在障礙 / 膨脹核心就移到 0.6 m 內最近的已知可通行格子；附近都被擋就不送。"""
+    import numpy as np
+    from nav import goal_marker as gm
+    grid = np.zeros((40, 40), np.int8)            # 0.05 m/格，原點 (0, 0)：2 × 2 m
+    grid[:, 20:] = 100                            # x ≥ 1.0 m 是牆
+    grid[:, 17:20] = 99                           # 膨脹核心
+    assert gm.snap_goal(grid, (0.0, 0.0), 0.05, 0.5, 1.0) == (0.5, 1.0, 0.0)
+    x, y, d = gm.snap_goal(grid, (0.0, 0.0), 0.05, 1.2, 1.0)
+    assert x < 0.85 and abs(y - 1.0) < 0.05 and 0.3 < d <= 0.6
+    assert gm.snap_goal(grid, (0.0, 0.0), 0.05, 1.8, 1.0) is None          # 牆裡太深，0.6 m 內沒有可停的位置
+    grid[:, :17] = -1
+    assert gm.snap_goal(grid, (0.0, 0.0), 0.05, 1.2, 1.0) is None          # 旁邊只有未知格，不移過去
+    assert gm.snap_goal(grid, (0.0, 0.0), 0.05, 0.3, 1.0) == (0.3, 1.0, 0.0)   # 目標本身在未知區可以

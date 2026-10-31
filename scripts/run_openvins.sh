@@ -6,6 +6,8 @@
 #   沒有真值：不算 ATE，改報路程與終點離出發點的距離（建圖圈回到出發點時就是漂移）；OV_WHEEL=1 直接用錄到的 /wheel/odom（ESP32）。
 # 環境變數 OV_SET="key=value key=value" 可臨時覆蓋設定。
 # OV_STEREO=1：用錄影裡的雙目（cam0 + cam1，場景要用 STEREO_BASELINE 錄，更新紀錄 056）。
+# OV_DEGRADE=phone：影像先經過 tools/camera_degrade.py 變成像手機拍的（捲簾快門、動態模糊、雜訊、JPEG、時間偏移與抖動，
+#   更新紀錄 061）；可再加覆蓋，例如 OV_DEGRADE="phone readout_s=0 jpeg=0"。
 # 同時跑多組時給每組不同的 SLAM_DOMAIN_ID（pixi 啟動時會把 ROS_DOMAIN_ID 設回 61，所以不能直接用它），
 # 否則每組會收到其他組播放的重複 IMU 資料，時間差為 0 而算出 NaN。
 set -euo pipefail
@@ -44,6 +46,11 @@ WHEEL="${OV_WHEEL:-0}"
 if [[ "$WHEEL" == 1 ]]; then
   set_args+=(--set use_wheel=true)
   if [[ "$REAL" == 1 ]]; then play_topics+=(/wheel/odom); else play_topics+=(/wheel/joint_states); fi
+  # 錄影沒有輪速就停：不然 use_wheel 開著卻沒有量測，結果等於沒有編碼器（059 第一次的 80° 視角錄影就是這樣）
+  if ! ros2 bag info "$RUN/bag" 2>/dev/null | grep -q "Topic: ${play_topics[-1]} "; then
+    echo "錄影裡沒有 ${play_topics[-1]}，不能跑 OV_WHEEL=1" >&2
+    exit 2
+  fi
   # 編碼器速度蓋在測速視窗中點，視窗大時比影像晚 W/2；濾波器配對容許（wheel_window，預設 0.05 s）要跟著放寬，
   # 否則一筆都配不到（20 格碼盤、視窗 0.5 s 時完全沒有更新，更新紀錄 058）
   ww="$(awk -v w="${OV_WHEEL_WINDOW:-0.1}" 'BEGIN { if (w > 0.1) print w / 2 + 0.05 }')"
@@ -51,7 +58,15 @@ if [[ "$WHEEL" == 1 ]]; then
 fi
 python "$ROOT/tools/make_openvins_config.py" --manifest "$MANIFEST" --out "$OUT/config" "${set_args[@]}" \
   ${OV_ACCEL_SCALE:+--accel-scale $OV_ACCEL_SCALE} >/dev/null
-echo "${OV_SET:-} accel_scale=${OV_ACCEL_SCALE:-1 1 1} stereo=$STEREO wheel=$WHEEL cpr=${OV_WHEEL_CPR:-1320} window=${OV_WHEEL_WINDOW:-0.1}" > "$OUT/overrides.txt"
+play_remap=()
+degrade_args=()
+if [[ -n "${OV_DEGRADE:-}" ]]; then
+  play_remap=(--remap /camera/image_raw:=/camera/image_clean)
+  [[ "$STEREO" == 1 ]] && play_remap+=(/camera_right/image_raw:=/camera_right/image_clean)
+  degrade_args=(-p fx:="$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["camera"]["fx"])' "$MANIFEST")")
+  for kv in $OV_DEGRADE; do [[ "$kv" == phone ]] || degrade_args+=(-p "${kv/=/:=}"); done
+fi
+echo "${OV_SET:-} accel_scale=${OV_ACCEL_SCALE:-1 1 1} stereo=$STEREO wheel=$WHEEL cpr=${OV_WHEEL_CPR:-1320} window=${OV_WHEEL_WINDOW:-0.1} degrade=${OV_DEGRADE:-none}" > "$OUT/overrides.txt"
 [[ "$REAL" == 1 || -f "$RUN/truth.tum" ]] || python "$ROOT/tools/export_truth.py" --bag "$RUN/bag" --out "$RUN/truth.tum"
 
 # 注意：非互動式 bash 放到背景的程式會忽略 SIGINT，所以一律用 SIGTERM 讓它們正常收尾
@@ -72,6 +87,10 @@ if [[ "$WHEEL" == 1 && "$REAL" == 0 ]]; then
     -p counts_per_rev:="${OV_WHEEL_CPR:-1320}" -p window_s:="${OV_WHEEL_WINDOW:-0.1}" >"$OUT/wheel_encoder.log" 2>&1 &
   PIDS+=("$!")
 fi
+if [[ -n "${OV_DEGRADE:-}" ]]; then
+  setsid python "$ROOT/tools/camera_degrade.py" --ros-args -p use_sim_time:=true "${degrade_args[@]}" >"$OUT/camera_degrade.log" 2>&1 &
+  PIDS+=("$!")
+fi
 setsid python "$ROOT/tools/pose_logger.py" --topic /ov_msckf/poseimu --type pose_cov \
   --out "$OUT/estimate.tum" --stats "$OUT/logger_stats.json" >"$OUT/logger.log" 2>&1 &
 LOGGER="$!"
@@ -85,7 +104,7 @@ sleep 3
 
 start_wall=$(date +%s.%N)
 ros2 bag play "$RUN/bag" --clock "${PLAY_CLOCK_HZ:-200}" --rate "$RATE" \
-  --topics "${play_topics[@]}" >"$OUT/play.log" 2>&1
+  --topics "${play_topics[@]}" "${play_remap[@]}" >"$OUT/play.log" 2>&1
 end_wall=$(date +%s.%N)
 sleep 2
 kill -TERM -- "-$LOGGER" "-$SLAMBAG" 2>/dev/null || true

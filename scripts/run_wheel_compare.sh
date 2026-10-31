@@ -8,6 +8,7 @@
 #   stereo_wheel   雙目 + 霍爾編碼器
 # 編碼器的輪徑都故意差 2%（沒校準），打滑與滑移轉向的側滑來自 Gazebo 物理。行駛方式同 056（strong / weak）。
 # 已完成的錄影與評估會跳過，可以中斷後重跑。在 default 環境執行：pixi run bash scripts/run_wheel_compare.sh
+# 標籤加 _phone（例：mono_phone、mono_wheel_phone）：影像先經過手機相機劣化（OV_DEGRADE=phone，更新紀錄 061）
 # PREFIX 改錄影名稱前綴，搭配 record_sim.sh 的 TEXTURE / CAMERA_HFOV 跑特殊場景（例：PREFIX=special059_plain TEXTURE=0）
 set -euo pipefail
 
@@ -42,11 +43,12 @@ latest_completed() {  # 回傳某名稱最新一次駕駛完成、錄影完整�
 }
 
 run_label() {  # 參數：錄影目錄、標籤、ROS domain
-  local run="$1" label="$2" stereo=0 wheel=0 set="" cpr=1320 window=0.1
+  local run="$1" label="$2" stereo=0 wheel=0 set="" cpr=1320 window=0.1 degrade="" label_base=""
+  [[ "$label" == *_phone ]] && { degrade=phone; label_base="${label%_phone}"; } || label_base="$label"
   [[ "$label" == stereo* ]] && { stereo=1; set="calib_cam_extrinsics=false"; }
   [[ "$label" == *wheel* ]] && wheel=1
-  [[ "$label" == *wheel40 ]] && { cpr=40; window=0.5; set="$set wheel_sigma_forward=0.04"; }
-  SLAM_DOMAIN_ID="$3" OV_STEREO="$stereo" OV_WHEEL="$wheel" OV_WHEEL_CPR="$cpr" OV_WHEEL_WINDOW="$window" OV_SET="$set" \
+  [[ "$label_base" == *wheel40 ]] && { cpr=40; window=0.5; set="$set wheel_sigma_forward=0.04"; }
+  SLAM_DOMAIN_ID="$3" OV_STEREO="$stereo" OV_WHEEL="$wheel" OV_WHEEL_CPR="$cpr" OV_WHEEL_WINDOW="$window" OV_SET="$set" OV_DEGRADE="$degrade" \
     bash "$ROOT/scripts/run_openvins.sh" "$run" "$label" > "$run/run_$label.log" 2>&1
 }
 

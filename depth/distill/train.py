@@ -11,6 +11,8 @@
   pixi run -e depth python depth/distill/train.py predict --ckpt <dir>/best.pt --frames <影格資料夾> --out <npy 資料夾>
   pixi run -e depth python depth/distill/train.py bench --ckpt <dir>/best.pt
 
+--phone-aug P：每張以機率 P 換成手機式劣化（JPEG、動態模糊、雜訊、gamma，phone_aug.py，更新紀錄 061）。
+
 閉環中的純相機基準也要用 GPU：訓練每 20 步檢查一次，有 live_depth_node 在跑就暫停，避免影響量測。
 """
 
@@ -27,6 +29,8 @@ import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
+
+import phone_aug
 
 ROOT = Path(__file__).resolve().parents[2]
 STUDENTS = {"small": "depth-anything/Depth-Anything-V2-Small-hf", "base": "depth-anything/Depth-Anything-V2-Base-hf"}
@@ -60,10 +64,13 @@ def load_config(ckpt: Path | None) -> dict:
     return cfg
 
 
+def cache_dir(teacher_dirs: list[Path], hw: tuple[int, int]) -> Path:
+    return ROOT / "outputs/distill/cache" / f"{'_'.join(d.name.split('_')[0] for d in teacher_dirs)}_{teacher_dirs[0].parent.name}_{hw[0]}x{hw[1]}"
+
+
 def load_split(frame_dirs: list[Path], teacher_dirs: list[Path], hw: tuple[int, int], device) -> tuple[torch.Tensor, torch.Tensor]:
     """讀影格與老師深度並縮到訓練解析度。第一次解碼後存成快取，之後直接讀（解碼 4000 張 PNG 很吃 CPU，會拖慢同時跑的模擬）。"""
-    key = f"{'_'.join(d.name.split('_')[0] for d in teacher_dirs)}_{teacher_dirs[0].parent.name}_{hw[0]}x{hw[1]}"
-    cache = ROOT / "outputs/distill/cache" / key
+    cache = cache_dir(teacher_dirs, hw)
     if (cache / "x.npy").exists():
         x, y = np.load(cache / "x.npy"), np.load(cache / "y.npy")
         return torch.from_numpy(x).to(device), torch.from_numpy(y).to(device)
@@ -138,6 +145,14 @@ def train(args) -> int:
     # 每 10 張取 1 張當驗證（與老師比較，用來選模型；真值測試只在最後做一次）
     val = torch.arange(n, device=dev) % 10 == 0
     xt, yt, xv, yv = x[~val], y[~val], x[val], y[val]
+    if args.phone_aug > 0:
+        # 每張事先壓一份 JPEG（CPU 做一次、存快取），訓練時以機率 phone_aug 換成這份再加模糊、雜訊（驗證集保持乾淨，和之前可比）
+        jcache = cache_dir([teacher_root / r for r in runs], hw) / "x_jpeg.npy"
+        if not jcache.exists():
+            np.save(jcache, phone_aug.jpeg_copies(x.cpu().numpy(), np.random.default_rng(0)))
+        # 留在 CPU（pinned），每批再搬：整份放上 GPU 會超過 24 GB
+        xjt = torch.from_numpy(np.load(jcache)[~val.cpu().numpy()]).pin_memory()
+    del x, y   # 切出訓練 / 驗證後原本那份不再用（約 5 GB）
     print(f"訓練 {len(xt)} 張、驗證 {len(xv)} 張，GPU 已用 {torch.cuda.memory_allocated() / 1e9:.1f} GB")
     model = build_model(args.model).to(dev)
     backbone = [p for n_, p in model.named_parameters() if n_.startswith("backbone")]
@@ -165,9 +180,16 @@ def train(args) -> int:
                 print(f"繼續訓練（暫停 {time.time() - t0:.0f} s）", flush=True)
             idx = perm[b * args.batch:(b + 1) * args.batch]
             xb, yb = xt[idx], yt[idx]
+            if args.phone_aug > 0:
+                use_j = (torch.rand(len(idx), device=dev) < args.phone_aug).view(-1, 1, 1, 1)
+                xb = torch.where(use_j, xjt[idx.cpu()].to(dev, non_blocking=True), xb)
             if torch.rand(1).item() < 0.5:   # 左右翻轉
                 xb, yb = xb.flip(-1), yb.flip(-1)
-            xb = normalize(xb)
+            if args.phone_aug > 0:
+                x01 = phone_aug.degrade_batch(xb.float() / 255.0, args.phone_aug)
+                xb = (x01 - MEAN.to(dev)) / STD.to(dev)
+            else:
+                xb = normalize(xb)
             # 亮度、對比擾動（每張不同）
             gain = 1 + 0.2 * (torch.rand(len(xb), 1, 1, 1, device=dev) - 0.5)
             bias = 0.2 * (torch.rand(len(xb), 1, 1, 1, device=dev) - 0.5)
@@ -256,6 +278,7 @@ def main() -> int:
     t.add_argument("--lam", type=float, default=0.85, help="SILog 的 λ；1 = 完全尺度不變")
     t.add_argument("--batch-scale", action="store_true", help="結構逐張尺度不變、尺度只約束 batch 平均（見 silog_batch_scale）")
     t.add_argument("--teacher", default="outputs/distill/teacher", help="老師深度的資料夾（相對專案根目錄）")
+    t.add_argument("--phone-aug", type=float, default=0.0, help="手機式劣化的機率（0 = 關，更新紀錄 061）")
     p = sub.add_parser("predict")
     p.add_argument("--ckpt", required=True)
     p.add_argument("--frames", required=True)

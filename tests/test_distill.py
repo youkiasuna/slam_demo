@@ -59,3 +59,18 @@ def test_load_config_follows_symlink(tmp_path):
     (sel / "best.pt").symlink_to(run / "best.pt")
     assert load_config(sel / "best.pt") == {"model": "base", "hw": [392, 518]}
     assert load_config(None) == {"model": "small", "hw": list(DEFAULT_HW)}
+
+
+def test_phone_aug_kernel_and_batch():
+    """手機式劣化（061）：模糊核總和 1、方向對；機率 0 不動影像；機率 1 改變影像但形狀與範圍不變；測試劣化固定。"""
+    import numpy as np
+    import phone_aug as pa
+    k = pa.line_kernel(5.0, 0.0, 7)
+    assert abs(k.sum() - 1) < 1e-6 and k[3].sum() > 0.99          # 水平拖影只在中間那一列
+    x = torch.rand(4, 3, 20, 28)
+    assert torch.equal(pa.degrade_batch(x, 0.0), x)
+    y = pa.degrade_batch(x, 1.0)
+    assert y.shape == x.shape and float(y.min()) >= 0 and float(y.max()) <= 1 and not torch.allclose(y, x)
+    img = (np.random.default_rng(0).random((48, 64, 3)) * 255).astype(np.uint8)
+    a = pa.degrade_image(img, np.random.default_rng(7))
+    assert a.shape == img.shape and np.array_equal(a, pa.degrade_image(img, np.random.default_rng(7)))
