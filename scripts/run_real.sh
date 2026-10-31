@@ -71,7 +71,7 @@ CHECK_ARGS=(--real --timeout "${TOPIC_TIMEOUT:-180}" --min-camera-hz 10); [[ "$W
 python tools/check_topics.py "${CHECK_ARGS[@]}" | tee "$RUN/topic_check.json"
 
 BAG_TOPICS=(/imu/data /phone/imu /camera/image_raw /camera/camera_info /cmd_vel /tf_static)
-[[ "$WHEEL" == 1 ]] && BAG_TOPICS+=(/wheel/odom)
+[[ "$WHEEL" == 1 ]] && BAG_TOPICS+=(/wheel/odom /wheel/ticks)
 if [[ "$RECORD_ONLY" == 1 ]]; then
   # 只錄感測器：遙控直接發 /cmd_vel（沒有 vio_guard）。回來後離線：MANIFEST=$RUN/car/car.json bash scripts/run_openvins.sh $RUN
   start record.log ros2 bag record -s mcap --storage-preset-profile zstd_fast -o "$RUN/bag" "${BAG_TOPICS[@]}"

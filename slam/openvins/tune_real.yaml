@@ -1,0 +1,21 @@
+# tools/tune_openvins.py 的預設參數組（更新紀錄 062）：每組是 OV_SET 的覆蓋，一次只改一類，和 base 比。
+# 模擬調好的值不一定適合手機：影像有 JPEG / 模糊 / 雜訊、MPU6050 比模擬吵、靜止時影像也會抖。
+# 找到有效的再組合成新的組別（例如把最好的兩項寫在同一行）重跑確認。
+base: ""
+# 影像雜訊：JPEG、捲簾快門讓特徵位置誤差變大
+sigma_px_1.5: "up_msckf_sigma_px=1.5 up_slam_sigma_px=1.5"
+sigma_px_2: "up_msckf_sigma_px=2 up_slam_sigma_px=2"
+# 特徵數量與門檻：低紋理場地多抓一點、雜訊多時門檻提高
+num_pts_300: "num_pts=300"
+fast_15: "fast_threshold=15"
+fast_30: "fast_threshold=30"
+clahe: "histogram_method=\"CLAHE\""
+# 初始化：MPU6050 靜止雜訊比模擬大，起步判定門檻要跟著調（log 出現 "no accel jerk detected"）
+init_imu_0.4: "init_imu_thresh=0.4"
+init_imu_0.15: "init_imu_thresh=0.15"
+init_disp_2: "init_max_disparity=2.0"
+# 靜止偵測（ZUPT）：模擬值 0.05 px 是無雜訊影像用的，手機靜止時影像抖動會比這大
+zupt_disp_0.3: "zupt_max_disparity=0.3"
+zupt_disp_1: "zupt_max_disparity=1.0"
+# 滑動視窗
+clones_15: "max_clones=15"

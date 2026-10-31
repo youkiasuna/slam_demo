@@ -1,6 +1,7 @@
 # 實機上線步驟
 
 照順序做，每一步都有檢查方法。前一步沒通過不要往下。
+第 3 步之後的參數校正（IMU 軸向、馬達、IMU 雜訊、相機–IMU 角度與時間差、編碼器、VIO 參數）見 [TUNING.md](TUNING.md)。
 
 ## 0. 量測小車，填 `hw/car.yaml`
 
@@ -54,10 +55,9 @@
 
 ## 4. 相機與 IMU 外參、時間差
 
-- 先用第 0 步量的位置與朝向當初值（`phone/phone_camera.yaml` 的 `T_imu_cam`，或 MPU6050 版的外參）。
-- OpenVINS 已開線上校正（`calib_cam_extrinsics`、`calib_cam_timeoffset`），開機後先拿著車（或推著車）做幾次
-  轉動與前後移動，讓外參與時間差收斂；收斂後的值記下來更新初值。
-- 這台機器沒有 Docker，所以不用 Kalibr。若之後需要更精確的離線校正，再另外處理。
+- 先用第 0 步量的位置與朝向當初值（`hw/car.yaml` 的 `camera.xyz_in_base`、`camera.rpy_in_base_deg`）。
+- 相機角度與時間差用 `hw/calib_cam_imu.py` 從一段錄影算（影像轉速對陀螺儀，不需要棋盤格或 Kalibr），步驟見 [TUNING.md](TUNING.md) 第 4 步。
+- OpenVINS 仍開著線上校正（`calib_cam_extrinsics`、`calib_cam_timeoffset`），上面算的值是它的初值。
 
 ## 5. 第一次上車：只錄影（不讓它自己開）
 

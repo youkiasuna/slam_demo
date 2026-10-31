@@ -48,6 +48,7 @@ def _camera_yaml(name: str, t_imu_cam: np.ndarray, overlaps: list[int], cam: dic
   intrinsics: [{cam["fx"]:.6f}, {cam["fy"]:.6f}, {cam["cx"]:.6f}, {cam["cy"]:.6f}]
   resolution: [{cam["width"]}, {cam["height"]}]
   rostopic: {topic}
+  timeshift_cam_imu: {float(cam.get("time_offset_s", 0.0)):.6f}
 """
 
 
@@ -61,6 +62,9 @@ def write_config(manifest: dict, out_dir: Path, image_topic: str = "/camera/imag
     imu, cam = manifest["imu"], manifest["camera"]
     if accel_scale is None:
         accel_scale = tuple(imu.get("accel_scale", (1.0, 1.0, 1.0)))
+    # 實車清單的 openvins_set（car.yaml 調好的參數，更新紀錄 062）當底，命令列 --set / OV_SET 再蓋上去
+    base = dict(item.split("=", 1) for item in manifest.get("openvins_set", "").split())
+    overrides = {**base, **(overrides or {})} or None
     if stereo:
         if not manifest.get("stereo"):
             raise ValueError("場景清單沒有雙目（generate_world.py --stereo-baseline）")

@@ -2,7 +2,7 @@
 # 改完執行 pixi run python hw/make_car_manifest.py 產生 outputs/car/car.json（取代模擬的 world.json）與 car.urdf。
 # base_link：兩個後輪軸中點正上方、底盤高度；x 前、y 左、z 上。長度單位 m、角度單位度。
 
-track_width: 0.20        # 左右輪胎中心距（滑移轉向的 4 輪車，實際轉向時的等效輪距會更大，試車後再調 esp32_bridge）
+track_width: 0.20        # 左右輪胎中心距；4 輪滑移轉向原地轉時的等效輪距更大，hw/calib_motor.py / calib_wheels.py 量到後填等效值（只用在 duty 換算）
 base_height: 0.067       # base_link 離地高度（slam_tf_bridge 的平面約束）
 wheel_radius: 0.0325     # 後輪半徑（TT 馬達常見 65 mm 輪）
 footprint: [[0.21, 0.16], [0.21, -0.16], [-0.21, -0.16], [-0.21, 0.16]]   # 含輪子的車身外框（Nav2）
@@ -14,6 +14,7 @@ camera:                  # 手機後鏡頭
   rate_hz: 20            # 手機網頁選的影像頻率
   xyz_in_base: [0.18, 0.0, 0.16]         # 鏡頭（光學中心）相對 base_link
   rpy_in_base_deg: [0.0, 0.0, 0.0]       # camera_link（x 前 y 左 z 上）相對 base_link；手機橫放、鏡頭朝前、略朝下 10° → [0, 10, 0]
+  time_offset_s: 0.0                     # 相機與 IMU 時間差 td（t_imu = t_cam + td），hw/calib_cam_imu.py 量；OpenVINS 的初值，執行中再微調
 
 imu:                     # MPU6050（esp32_bridge 已用 axes 轉成車身軸向）
   xyz_in_base: [0.0, 0.0, 0.08]          # 晶片相對 base_link
@@ -33,3 +34,7 @@ encoder:                 # 後輪 TT 霍爾編碼器（零件到了、韌體 USE
   enabled: false
   counts_per_rev: 1320   # 輪子一圈的脈衝（11 PPR × 減速 30 × 4 倍頻），照馬達規格
   window_s: 0.1
+
+# OpenVINS 參數覆蓋（OV_SET 的格式 "key=value key=value"）：tools/tune_openvins.py 在實車錄影上找到比較好的組合後填這裡，
+# run_real.sh 與離線 run_openvins.sh 都會套用（模擬不受影響）。更新紀錄 062
+openvins_set: ""

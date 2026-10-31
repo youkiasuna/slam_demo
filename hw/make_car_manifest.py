@@ -36,7 +36,7 @@ def build_manifest(car: dict, root: Path = ROOT) -> dict:
         "camera": {"width": int(cam["width"]), "height": int(cam["height"]), "rate_hz": float(cam["rate_hz"]),
                    "fx": fx, "fy": fy, "cx": cx, "cy": cy,
                    "horizontal_fov_rad": 2 * math.atan(cam["width"] / 2 / fx),
-                   "pitch_deg": rpy[1], "rpy_in_base_deg": rpy},
+                   "pitch_deg": rpy[1], "rpy_in_base_deg": rpy, "time_offset_s": float(cam.get("time_offset_s", 0.0))},
         "camera_xyz_in_base": [float(v) for v in cam["xyz_in_base"]],
         "imu": {"xyz_in_base": [float(v) for v in imu["xyz_in_base"]], "rate_hz": float(imu["rate_hz"]),
                 "gyro_noise_density": float(imu["gyro_noise_density"]),
@@ -50,6 +50,7 @@ def build_manifest(car: dict, root: Path = ROOT) -> dict:
         "footprint": car.get("footprint"),
         "esp32": car.get("esp32", {}),
         "encoder": car.get("encoder", {"enabled": False}),
+        "openvins_set": car.get("openvins_set") or "",
     }
 
 

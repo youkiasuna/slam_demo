@@ -6,7 +6,8 @@
 - IMU 軸向：imu_axes 把 MPU6050 的軸換成車身軸（base_link 的 x 前、y 左、z 上），例如晶片 x 朝左、y 朝後裝時給 "-y,x,z"
   （車身 x = −晶片 y …）。之後的 OpenVINS 設定、slam_tf_bridge 都當 IMU 軸和車身對齊（和模擬一樣只差位置）。
 - 輪速編碼器（選用，韌體 USE_ENCODERS 1、更新紀錄 060）：收到 'W' 封包（兩個後輪的累計脈衝）就用最近 wheel_window_s 秒的脈衝差算前進速度，
-  發布 /wheel/odom（twist.linear.x，時間戳在視窗中點；和 tools/wheel_encoder.py 的模擬編碼器同一種算法），給 OpenVINS 的 use_wheel。
+  發布 /wheel/odom（twist.linear.x，時間戳在視窗中點；和 tools/wheel_encoder.py 的模擬編碼器同一種算法），給 OpenVINS 的 use_wheel；
+  原始累計脈衝另外發布 /wheel/ticks（JointState，position = [左, 右]），給 hw/calib_wheels.py 校正輪徑與等效輪距（062）。
 
 封包格式（little-endian，與韌體的 struct 一致）：
   主機 → ESP32  'C' 指令：  type(c) pad(3x) seq(I) left(f) right(f)                 = 16 bytes
@@ -152,7 +153,7 @@ def main() -> int:
     from geometry_msgs.msg import Twist
     from rclpy.node import Node
     from nav_msgs.msg import Odometry
-    from sensor_msgs.msg import Imu
+    from sensor_msgs.msg import Imu, JointState
 
     from phone.phone_bridge import ros_stamp
 
@@ -195,6 +196,7 @@ def main() -> int:
             self.stats = {"imu": 0, "lost_packets": 0, "flags": 0}
             self.imu_pub = self.create_publisher(Imu, "/imu/data", 200)
             self.wheel_pub = self.create_publisher(Odometry, "/wheel/odom", 20)
+            self.ticks_pub = self.create_publisher(JointState, "/wheel/ticks", 20)   # 原始累計脈衝，給 hw/calib_wheels.py（062）
             self.create_subscription(Twist, "/cmd_vel", self.on_cmd, 10)
             self.create_timer(1.0 / g("cmd_rate_hz"), self.send_cmd)
             self.create_timer(1.0 / g("sync_rate_hz"), self.send_sync)
@@ -241,7 +243,12 @@ def main() -> int:
 
         def publish_wheel(self, data: bytes) -> None:
             _, _, t_us, left, right = WHEEL.unpack(data)
-            out = self.ticks.add(self.sync.to_host(t_us * 1e-6), left, right)
+            t_host = self.sync.to_host(t_us * 1e-6)
+            raw = JointState()
+            raw.header.stamp = ros_stamp(t_host)
+            raw.name, raw.position = ["rear_left", "rear_right"], [float(left), float(right)]
+            self.ticks_pub.publish(raw)
+            out = self.ticks.add(t_host, left, right)
             if out is None:
                 return
             msg = Odometry()
