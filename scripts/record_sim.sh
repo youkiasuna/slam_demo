@@ -4,6 +4,7 @@
 # 可用環境變數調整：SEED IMU_MOUNT IMU_RATE TEXTURE LAPS STYLE SPEED RECORD_DEPTH RUN_NAME FORCE_GPU
 #                   CAMERA_RATE STEREO_BASELINE（m，> 0 時多錄右相機 /camera_right/image_raw，更新紀錄 056）
 #                   CAMERA_HFOV（水平視角 rad，預設 1.2；1.40 ≈ WIT 相機 80°，059）
+#                   TEXTURE_DENSITY（紋理色塊保留比例 0–1，預設 1；0.2 ≈ 素面房間加少量家具，059）
 set -euo pipefail
 # 同時跑多個模擬時，每個給不同的 REC_DOMAIN_ID；Gazebo 本身也要用不同的 partition，否則感測器話題會互串
 export ROS_DOMAIN_ID="${REC_DOMAIN_ID:-$ROS_DOMAIN_ID}"
@@ -16,6 +17,7 @@ SEED="${SEED:-42}"
 IMU_MOUNT="${IMU_MOUNT:-chassis}"
 IMU_RATE="${IMU_RATE:-200}"
 TEXTURE="${TEXTURE:-1}"
+TEXTURE_DENSITY="${TEXTURE_DENSITY:-1}"
 LAPS="${LAPS:-2}"
 # 預設：轉角走圓弧、強加減速激勵（加速度振幅約 0.28 m/s²，約為加速度計噪聲的 2.5 倍）
 STYLE="${STYLE:-smooth}"
@@ -71,6 +73,7 @@ start() {  # start <log> <cmd...>：用新的 process group 啟動，方便整�
 world_args=(--seed "$SEED" --imu-mount "$IMU_MOUNT" --imu-rate "$IMU_RATE" --camera-rate "$CAMERA_RATE" --camera-hfov "$CAMERA_HFOV"
             --stereo-baseline "$STEREO_BASELINE" --output "$RUN/world")
 [[ "$TEXTURE" == 1 ]] || world_args+=(--no-texture)
+[[ "$TEXTURE_DENSITY" == 1 ]] || world_args+=(--texture-density "$TEXTURE_DENSITY")
 [[ "$RECORD_DEPTH" == 1 ]] || world_args+=(--no-depth)
 python sim/generate_world.py "${world_args[@]}"
 gz sdf -k "$RUN/world.sdf" >/dev/null 2>&1
@@ -86,7 +89,9 @@ check_args=(--min-imu-hz "$(python -c "print(0.9 * $IMU_RATE)")" --min-camera-hz
 python tools/check_topics.py --timeout 90 "${check_args[@]}" | tee "$RUN/topic_check.json"
 
 # --- 錄影 -------------------------------------------------------------------
-topics=(/clock /camera/image_raw /camera/camera_info /imu/data /sim/truth_odom /tf_static)
+# /wheel/joint_states：後輪角度，給 run_openvins.sh OV_WHEEL=1 的模擬編碼器（更新紀錄 058；058 提交時漏了這個話題，
+# 059 第一次錄的 80° 視角 / 低紋理因此沒有輪速、mono_wheel 等於 mono，更新紀錄 059）
+topics=(/clock /camera/image_raw /camera/camera_info /imu/data /sim/truth_odom /tf_static /wheel/joint_states)
 [[ "$RECORD_DEPTH" == 1 ]] && topics+=(/sim/depth)
 QOS="$ROOT/sim/config/rosbag_qos.yaml"
 if [[ "$is_stereo" == 1 ]]; then

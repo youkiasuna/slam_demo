@@ -188,9 +188,12 @@ def _random_color(rng: random.Random) -> tuple[float, float, float]:
     return tuple(rng.uniform(0.05, 0.95) for _ in range(3))
 
 
-def _add_texture(world: ET.Element, rng: random.Random) -> int:
-    """在牆面與地板貼上不碰撞的色塊。素面場景會讓特徵點式 SLAM 跟丟。"""
+def _add_texture(world: ET.Element, rng: random.Random, density: float = 1.0, keep_rng: random.Random | None = None) -> int:
+    """在牆面與地板貼上不碰撞的色塊。素面場景會讓特徵點式 SLAM 跟丟。
+
+    density < 1：每塊再以這個機率保留（用另一個亂數，位置和 density 1 完全相同，稀疏場景是密的子集；更新紀錄 059）。"""
     count = 0
+    keep = (lambda: True) if density >= 1 else (lambda: keep_rng.random() < density)
     floor = world.find("./model[@name='floor']/link")
     step = 0.55
     cells = int(2 * WALL_INNER_M / step)
@@ -201,8 +204,10 @@ def _add_texture(world: ET.Element, rng: random.Random) -> int:
             x = -WALL_INNER_M + (col + 0.5) * step + rng.uniform(-0.15, 0.15)
             y = -WALL_INNER_M + (row + 0.5) * step + rng.uniform(-0.15, 0.15)
             size = (rng.uniform(0.06, 0.30), rng.uniform(0.06, 0.30), 0.004)
-            _add_patch(floor, f"tex_{count:04d}", (x, y, 0.002), size, _random_color(rng))
-            count += 1
+            color = _random_color(rng)
+            if keep():
+                _add_patch(floor, f"tex_{count:04d}", (x, y, 0.002), size, color)
+                count += 1
 
     walls = (("wall_north", 1, -1), ("wall_south", 1, 1), ("wall_east", 0, -1), ("wall_west", 0, 1))
     for wall_name, normal_axis, inward in walls:
@@ -218,8 +223,10 @@ def _add_texture(world: ET.Element, rng: random.Random) -> int:
                     pose, size = (along, inward * 0.103, height), (width, 0.006, tall)
                 else:
                     pose, size = (inward * 0.103, along, height), (0.006, width, tall)
-                _add_patch(link, f"tex_{count:04d}", pose, size, _random_color(rng))
-                count += 1
+                color = _random_color(rng)
+                if keep():
+                    _add_patch(link, f"tex_{count:04d}", pose, size, color)
+                    count += 1
     return count
 
 
@@ -306,7 +313,7 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
                    camera_hfov_rad: float = 1.2, camera_pitch_deg: float = 0.0,
                    with_depth: bool = True, depth_rate_hz: float = 5.0,
                    start_xy_yaw: tuple[float, float, float] = (-LOOP_HALF_M, -LOOP_HALF_M, math.pi / 2),
-                   goal_marker: bool = False, stereo_baseline_m: float = 0.0) -> dict:
+                   goal_marker: bool = False, stereo_baseline_m: float = 0.0, texture_density: float = 1.0) -> dict:
     if layout not in ("loop", "random"):
         raise ValueError("layout 必須是 loop 或 random")
     if imu_mount not in IMU_MOUNTS:
@@ -330,7 +337,9 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
     if stereo_baseline_m > 0:
         _add_right_camera(world, stereo_baseline_m)
     placed =_place_obstacles(world, rng, obstacles, layout, (start_x, start_y))
-    texture_count = _add_texture(world, random.Random(seed ^ 0x7E57)) if texture else 0
+    if not 0 < texture_density <= 1:
+        raise ValueError("texture_density 需介於 0（不含）到 1")
+    texture_count = (_add_texture(world, random.Random(seed ^ 0x7E57), texture_density, random.Random(seed ^ 0xD3)) if texture else 0)
     world.find("./model[@name='rover']/pose").text = _fmt((start_x, start_y, 0.067, 0, 0, start_yaw))
     marker_xy = (start_x + 0.8 * math.cos(start_yaw), start_y + 0.8 * math.sin(start_yaw))   # 出生點正前方 0.8 m
     if goal_marker:
@@ -351,6 +360,7 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
         "layout": layout,
         "obstacles": placed,
         "texture_patches": texture_count,
+        "texture_density": texture_density,
         "start_xy_yaw": [start_x, start_y, start_yaw],
         "loop_route_world": [[-r, -r], [-r, r], [r, r], [r, -r], [-r, -r]] if layout == "loop" else None,
         "camera": camera,
@@ -378,6 +388,8 @@ def main() -> int:
     parser.add_argument("--layout", choices=("loop", "random"), default="loop",
                         help="loop：保留繞牆一圈的走廊給資料收集；random：障礙物可放在任何地方")
     parser.add_argument("--no-texture", action="store_true", help="素面牆與地板（對照組）")
+    parser.add_argument("--texture-density", type=float, default=1.0,
+                        help="紋理色塊保留比例（0–1，預設 1；0.2 約是素面房間加少量家具的程度，更新紀錄 059）")
     parser.add_argument("--imu-mount", choices=sorted(IMU_MOUNTS), default="chassis")
     parser.add_argument("--imu-rate", type=float, default=200.0)
     parser.add_argument("--camera-width", type=int, default=640)
@@ -397,7 +409,7 @@ def main() -> int:
         camera_width=args.camera_width, camera_height=args.camera_height,
         camera_rate_hz=args.camera_rate, camera_hfov_rad=args.camera_hfov,
         camera_pitch_deg=args.camera_pitch_deg, with_depth=not args.no_depth, depth_rate_hz=args.depth_rate,
-        goal_marker=args.goal_marker, stereo_baseline_m=args.stereo_baseline)
+        goal_marker=args.goal_marker, stereo_baseline_m=args.stereo_baseline, texture_density=args.texture_density)
     print(f"已產生 {manifest['files']['sdf']}：{len(manifest['obstacles'])} 個障礙物、"
           f"{manifest['texture_patches']} 塊紋理（seed={args.seed}）")
     return 0

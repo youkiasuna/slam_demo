@@ -113,3 +113,15 @@ def test_goal_marker_hidden_from_robot_cameras(tmp_path):
     assert names == {"disk", "shaft", "head_l", "head_r"}   # 圓盤是位置、箭頭是朝向（更新紀錄 053）
     plain = gw.generate_world(tmp_path / "plain", seed=3)
     assert ET.parse(plain["files"]["sdf"]).getroot().find(".//model[@name='goal_marker']") is None
+
+
+def test_texture_density_keeps_subset_of_same_patches(tmp_path):
+    """稀疏紋理（059）：保留比例約等於 density，留下的色塊位置與大小和 density 1 的完全相同；障礙物不變。"""
+    full, wf = _generate(tmp_path / "full", seed=3)
+    sparse, ws = _generate(tmp_path / "sparse", seed=3, texture_density=0.2)
+    assert sparse["obstacles"] == full["obstacles"]
+    assert 0.12 < sparse["texture_patches"] / full["texture_patches"] < 0.28
+    poses = lambda w: {(v.find("pose").text, v.find("geometry/box/size").text) for v in w.iter("visual") if v.get("name", "").startswith("tex_")}
+    assert poses(ws) and poses(ws) <= poses(wf)
+    with pytest.raises(ValueError):
+        _generate(tmp_path / "bad", texture_density=0.0)
