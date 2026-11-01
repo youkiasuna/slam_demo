@@ -28,8 +28,11 @@ set +u
 source "$ROOT/third_party/ws/install/setup.bash"
 set -u
 set_args=()
-for kv in ${OV_SET:-}; do set_args+=(--set "$kv"); done
 STEREO="${OV_STEREO:-0}"
+# 雙目一律關外參線上校正（056：開著時基線變自由變數、尺度錯 8–20%）；放在 OV_SET 前面，要開可以用 OV_SET 覆蓋。
+# 065 重跑時直接呼叫本腳本漏了這個設定，雙目結果全部作廢，所以改成這裡預設
+[[ "$STEREO" == 1 ]] && set_args+=(--set calib_cam_extrinsics=false)
+for kv in ${OV_SET:-}; do set_args+=(--set "$kv"); done
 play_topics=(/camera/image_raw /imu/data)
 [[ "$REAL" == 1 ]] || play_topics+=(/clock)
 if [[ "$STEREO" == 1 ]]; then
