@@ -442,6 +442,9 @@ class Relocalizer(Node):
         p = self.declare_parameter
         p("image_topic", "/camera/image_raw")
         p("depth_topic", "/sim/depth")
+        # 深度到了但同時間戳的影像還沒到時，最多等這麼久（秒）。預設 0：不等（模擬的影像通常比深度先到；實車深度由影像算出、一定比較晚）。
+        # 模擬加手機劣化（run_nav_sim.sh DEGRADE）時影像多經過一個節點、晚 20–50 ms，不等的話每一張都配不到（更新紀錄 063）
+        p("image_wait_s", 0.0)
         p("camera_info_topic", "/camera/camera_info")
         p("camera_frame", "camera_optical_frame")
         p("keyframe_dist_m", 0.3)
@@ -574,6 +577,8 @@ class Relocalizer(Node):
         self.localizing = False
         self.intr = None
         self.images: dict[int, np.ndarray] = {}
+        self.image_wait_ns = int(1e9 * g("image_wait_s"))
+        self.pending_depth: dict[int, Image] = {}
         self.depth_stats = Counter()   # 每 20 s 記錄一次深度影像的去向（診斷重新定位實際嘗試頻率）
         self.depth_stats_t = None
         self.last_kf_pose = None
@@ -1019,6 +1024,9 @@ class Relocalizer(Node):
         self.images[t] = msg
         for old in [k for k in self.images if k < t - 2_000_000_000]:
             del self.images[old]
+        depth = self.pending_depth.pop(t, None)
+        if depth is not None:
+            self.on_depth(depth, waited=True)
 
     def log_depth_stats(self, msg) -> None:
         now = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
@@ -1038,12 +1046,20 @@ class Relocalizer(Node):
             return None
         return transform_to_matrix(tf)
 
-    def on_depth(self, msg: Image) -> None:
+    def on_depth(self, msg: Image, waited: bool = False) -> None:
         if self.intr is None or msg.encoding != "32FC1":
             return
-        image = self.images.get(self.stamp_ns(msg))
-        self.log_depth_stats(msg)
+        t = self.stamp_ns(msg)
+        image = self.images.get(t)
+        if not waited:
+            self.log_depth_stats(msg)
         if image is None:
+            if self.image_wait_ns > 0:
+                self.pending_depth[t] = msg      # 等影像（on_image 收到同時間戳的影像時再處理）
+                for old in [k for k in self.pending_depth if k < t - self.image_wait_ns]:
+                    del self.pending_depth[old]
+                    self.depth_stats["找不到對應影像"] += 1
+                return
             self.depth_stats["找不到對應影像"] += 1
             return
         img = np.frombuffer(image.data, np.uint8).reshape(image.height, image.step)[:, : image.width * 3]

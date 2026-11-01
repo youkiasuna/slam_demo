@@ -42,6 +42,7 @@ fi
 # OV_WHEEL=1：輪速編碼器當成車身速度量測（更新紀錄 058）。模擬：tools/wheel_encoder.py（錄影要有 /wheel/joint_states）；
 # 實車：錄影裡 esp32_bridge 發的 /wheel/odom（同一種算法，060）。
 # OV_WHEEL_CPR 每圈脈衝數、OV_WHEEL_WINDOW 測速視窗（s）；量測雜訊用 OV_SET 的 wheel_sigma_*
+# OV_WHEEL_ARGS="radius_scale=1.05 stamp_offset_s=0.05 stamp_jitter_s=0.01 speed_noise=0.05"：模擬編碼器的實車誤差（更新紀錄 063）
 WHEEL="${OV_WHEEL:-0}"
 if [[ "$WHEEL" == 1 ]]; then
   set_args+=(--set use_wheel=true)
@@ -66,7 +67,7 @@ if [[ -n "${OV_DEGRADE:-}" ]]; then
   degrade_args=(-p fx:="$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["camera"]["fx"])' "$MANIFEST")")
   for kv in $OV_DEGRADE; do [[ "$kv" == phone ]] || degrade_args+=(-p "${kv/=/:=}"); done
 fi
-echo "${OV_SET:-} accel_scale=${OV_ACCEL_SCALE:-1 1 1} stereo=$STEREO wheel=$WHEEL cpr=${OV_WHEEL_CPR:-1320} window=${OV_WHEEL_WINDOW:-0.1} degrade=${OV_DEGRADE:-none}" > "$OUT/overrides.txt"
+echo "${OV_SET:-} accel_scale=${OV_ACCEL_SCALE:-1 1 1} stereo=$STEREO wheel=$WHEEL cpr=${OV_WHEEL_CPR:-1320} window=${OV_WHEEL_WINDOW:-0.1} wheel_args=${OV_WHEEL_ARGS:-none} degrade=${OV_DEGRADE:-none}" > "$OUT/overrides.txt"
 [[ "$REAL" == 1 || -f "$RUN/truth.tum" ]] || python "$ROOT/tools/export_truth.py" --bag "$RUN/bag" --out "$RUN/truth.tum"
 
 # 注意：非互動式 bash 放到背景的程式會忽略 SIGINT，所以一律用 SIGTERM 讓它們正常收尾
@@ -84,7 +85,8 @@ setsid ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
 PIDS+=("$!")
 if [[ "$WHEEL" == 1 && "$REAL" == 0 ]]; then
   setsid python "$ROOT/tools/wheel_encoder.py" --ros-args -p use_sim_time:=true \
-    -p counts_per_rev:="${OV_WHEEL_CPR:-1320}" -p window_s:="${OV_WHEEL_WINDOW:-0.1}" >"$OUT/wheel_encoder.log" 2>&1 &
+    -p counts_per_rev:="${OV_WHEEL_CPR:-1320}" -p window_s:="${OV_WHEEL_WINDOW:-0.1}" \
+    $(for kv in ${OV_WHEEL_ARGS:-}; do printf -- '-p %s ' "${kv/=/:=}"; done) >"$OUT/wheel_encoder.log" 2>&1 &
   PIDS+=("$!")
 fi
 if [[ -n "${OV_DEGRADE:-}" ]]; then
