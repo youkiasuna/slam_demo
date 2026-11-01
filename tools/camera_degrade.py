@@ -17,8 +17,10 @@
 from __future__ import annotations
 
 import sys
+import threading
 import zlib
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -64,9 +66,11 @@ def degrade(img: np.ndarray, wz: float, wy: float, fx: float, fy: float, p: dict
         size = (int(np.ceil(length)) | 1) + 2
         out = cv2.filter2D(out, -1, line_kernel(length, float(np.arctan2(dv, du)), size), borderType=cv2.BORDER_REFLECT)
     if p["noise"] > 0:
-        # 雜訊在 uint8 上加（float32 亂數、cv2.add 飽和），比整張轉 float64 快 4 倍
-        n = rng.standard_normal(out.shape, dtype=np.float32) * np.float32(p["noise"])
-        out = cv2.add(out.astype(np.float32), n).clip(0, 255).round().astype(np.uint8)
+        # cv2.randn（每張用 rng 給種子，重播結果固定）比 numpy 亂數快 3 倍（11.6 → 3.8 ms），整數雜訊加在 uint8 上、飽和截斷（更新紀錄 065）
+        cv2.setRNGSeed(int(rng.integers(0, 2**31 - 1)))
+        n = np.empty((out.shape[0], out.size // out.shape[0]), np.int16)   # 攤平成單通道：多通道時 randn 只給第一個通道雜訊
+        cv2.randn(n, 0, float(p["noise"]))
+        out = cv2.add(out, n.reshape(out.shape), dtype=cv2.CV_8U)
     return jpeg(out, int(p["jpeg"])) if p["jpeg"] > 0 else out
 
 
@@ -78,33 +82,58 @@ class CameraDegrade(Node):
         self.p = {k: float(self.declare_parameter(k, v, loose).value) for k, v in PHONE.items()}
         self.fx = float(self.declare_parameter("fx", 467.74, loose).value)
         self.gyro: deque[tuple[float, float, float]] = deque(maxlen=400)
-        best_effort = QoSProfile(depth=50, reliability=ReliabilityPolicy.BEST_EFFORT)
         reliable = QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE)   # OpenVINS 用 reliable 訂閱
         self.create_subscription(Imu, "/imu/data", self.on_imu, QoSProfile(depth=400, reliability=ReliabilityPolicy.BEST_EFFORT))
         self.pubs = {}
+        # 劣化丟給 2 條執行緒（OpenCV 運算會放開 GIL），回呼馬上返回：雙目 20 Hz 時單執行緒每對要 47 ms、模擬一忙就掉幀。
+        # rclpy 的 MultiThreadedExecutor 開銷太大（IMU 200 Hz 一起排程，4 分鐘只處理 320 張），所以不用它（更新紀錄 065）
+        self.pool = ThreadPoolExecutor(max_workers=int(self.declare_parameter("workers", 2, loose).value))
         for cam in ("/camera", "/camera_right"):
             self.pubs[cam] = self.create_publisher(Image, f"{cam}/image_raw", reliable)
-            self.create_subscription(Image, f"{cam}/image_clean", lambda m, c=cam: self.on_image(m, c), best_effort)
+            # reliable：錄影（056 起）與 Gazebo bridge 的影像都是 reliable；best effort 在主機忙時會丟大張影像（傍晚那批丟了 13–41%，更新紀錄 065）
+            self.create_subscription(Image, f"{cam}/image_clean", lambda m, c=cam: self.pool.submit(self.process, m, c), reliable)
         self.count = 0
+        self.lock = threading.Lock()
+        self.rate_cache: dict[int, tuple[float, float]] = {}
+        self.create_timer(30.0, lambda: self.get_logger().info(f"已劣化 {self.count} 張"))   # 被中途結束時也查得到張數
         self.get_logger().info(f"手機相機劣化：{self.p}，fx {self.fx:.1f}")
 
     def on_imu(self, msg: Imu) -> None:
         t = msg.header.stamp.sec + 1e-9 * msg.header.stamp.nanosec
         self.gyro.append((t, msg.angular_velocity.z, msg.angular_velocity.y))
 
-    def rates(self, t: float) -> tuple[float, float]:
-        """曝光時間內的平均角速度（IMU 和車身同向）。"""
-        half = max(self.p["exposure_s"], 0.01) / 2
-        near = [(z, y) for ti, z, y in self.gyro if abs(ti - t) <= half]
+    def rates(self, ns: int) -> tuple[float, float]:
+        """曝光時間內的平均角速度（IMU 和車身同向）。只用影像時間之前的 IMU（重播時一定已經收到，結果固定），
+        同一個時間戳的左右影像共用同一組（各自算時拿到的 IMU 不同，左右的捲簾 / 模糊不一致，雙目尺度會錯，更新紀錄 065）。"""
+        with self.lock:
+            if ns in self.rate_cache:
+                return self.rate_cache[ns]
+        t = ns * 1e-9
+        span = max(self.p["exposure_s"], 0.01)
+        gyro = list(self.gyro)    # IMU 回呼會同時 append，先複製一份
+        near = [(z, y) for ti, z, y in gyro if t - span <= ti <= t]
         if not near:
-            near = [min(self.gyro, key=lambda g: abs(g[0] - t))[1:]] if self.gyro else [(0.0, 0.0)]
+            before = [g for g in gyro if g[0] <= t]
+            near = [before[-1][1:]] if before else [(0.0, 0.0)]
         a = np.mean(near, axis=0)
-        return float(a[0]), float(a[1])
+        out = (float(a[0]), float(a[1]))
+        with self.lock:
+            self.rate_cache[ns] = out
+            if len(self.rate_cache) > 200:
+                for k in sorted(self.rate_cache)[:100]:
+                    del self.rate_cache[k]
+        return out
+
+    def process(self, msg: Image, cam: str) -> None:
+        try:
+            self.on_image(msg, cam)
+        except Exception as exc:   # 工作執行緒的例外不會自己印出來
+            self.get_logger().error(f"劣化失敗：{exc!r}")
 
     def on_image(self, msg: Image, cam: str) -> None:
         ns = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
         rng = np.random.default_rng(zlib.crc32(ns.to_bytes(8, "little")))     # 左右同一張影像時間 → 同一組抖動
-        wz, wy = self.rates(ns * 1e-9)
+        wz, wy = self.rates(ns)
         ch = 3 if msg.encoding in ("rgb8", "bgr8") else 1
         img = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.width, ch)
         if ch == 1:
@@ -117,7 +146,8 @@ class CameraDegrade(Node):
         msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp_ns, 1_000_000_000)
         msg.data = np.ascontiguousarray(out).tobytes()
         self.pubs[cam].publish(msg)
-        self.count += 1
+        with self.lock:
+            self.count += 1
 
 
 def main() -> int:

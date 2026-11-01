@@ -91,7 +91,8 @@ if [[ "$WHEEL" == 1 && "$REAL" == 0 ]]; then
 fi
 if [[ -n "${OV_DEGRADE:-}" ]]; then
   setsid python "$ROOT/tools/camera_degrade.py" --ros-args -p use_sim_time:=true "${degrade_args[@]}" >"$OUT/camera_degrade.log" 2>&1 &
-  PIDS+=("$!")
+  DEGRADE_PID="$!"
+  PIDS+=("$DEGRADE_PID")
 fi
 setsid python "$ROOT/tools/pose_logger.py" --topic /ov_msckf/poseimu --type pose_cov \
   --out "$OUT/estimate.tum" --stats "$OUT/logger_stats.json" >"$OUT/logger.log" 2>&1 &
@@ -111,6 +112,11 @@ end_wall=$(date +%s.%N)
 sleep 2
 kill -TERM -- "-$LOGGER" "-$SLAMBAG" 2>/dev/null || true
 for _ in $(seq 1 20); do kill -0 "$LOGGER" 2>/dev/null || kill -0 "$SLAMBAG" 2>/dev/null || break; sleep 0.5; done
+if [[ -n "${DEGRADE_PID:-}" ]]; then
+  # 劣化節點先結束，讓它印出總張數（報告的 degrade_frames_ratio 用，更新紀錄 065）
+  kill -INT -- "-$DEGRADE_PID" 2>/dev/null || true
+  for _ in $(seq 1 10); do kill -0 "$DEGRADE_PID" 2>/dev/null || break; sleep 0.5; done
+fi
 
 if [[ ! -s "$OUT/estimate.tum" ]]; then
   echo "OpenVINS 沒有輸出任何位姿，見 $OUT/openvins.log" >&2
@@ -150,11 +156,23 @@ if timing.exists():
         report["frame_time_ms"] = {"p50": 1000 * totals[len(totals) // 2],
                                    "p95": 1000 * totals[int(0.95 * (len(totals) - 1))],
                                    "max": 1000 * totals[-1], "frames": len(totals)}
+degrade_log = out / "camera_degrade.log"
+if degrade_log.exists():
+    # 劣化節點實際發出的張數 / 錄影裡的影像張數：低於 0.97 表示掉幀，結果混著掉幀的影響（更新紀錄 065）
+    import re, yaml
+    counts = re.findall(r"劣化 (\d+) 張", degrade_log.read_text(errors="replace"))
+    meta = yaml.safe_load((out.parents[1] / "bag" / "metadata.yaml").read_text())["rosbag2_bagfile_information"]
+    cams = {"/camera/image_raw", "/camera_right/image_raw"} if "stereo=1" in (out / "overrides.txt").read_text() else {"/camera/image_raw"}
+    total = sum(t["message_count"] for t in meta["topics_with_message_count"] if t["topic_metadata"]["name"] in cams)
+    if counts and total:
+        report["degrade_frames_ratio"] = round(int(counts[-1]) / total, 4)
+        if report["degrade_frames_ratio"] < 0.97:
+            print(f"警告：劣化節點只發出 {report['degrade_frames_ratio']:.1%} 的影像（掉幀），這組結果混著掉幀的影響", file=sys.stderr)
 logger = out / "logger_stats.json"
 if logger.exists():
     report["pose_latency"] = json.loads(logger.read_text())["latency_sim_s"]
 (out / f"eval_{label}.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
 keys = ["path_length_m", "end_to_start_m", "end_to_start_pct_of_path", "duration_s"] if report.get("real") else ["ate_se3_m", "ate_posyaw_m", "scale", "rpe_1m_m", "rot_ate_deg", "end_error_m",
-        "end_error_pct_of_path", "init_delay_s", "gaps", "availability", "frame_time_ms"]
+        "end_error_pct_of_path", "init_delay_s", "gaps", "availability", "frame_time_ms", "degrade_frames_ratio"]
 print(json.dumps({k: report.get(k) for k in keys}, indent=2, ensure_ascii=False))
 EOF

@@ -297,3 +297,19 @@ def test_camera_degrade_rolling_shutter_and_blur():
     assert edge(0) < 40 < edge(59)                              # 早曝光的上端偏左、晚曝光的下端偏右
     bl = cd.degrade(img, 2.0, 0.0, 100.0, 100.0, dict(p, readout_s=0.0), rng)
     assert 0 < bl[10, 40, 0] < 255 and np.array_equal(bl[:, 5, 1], img[:, 5, 1])
+
+
+def test_camera_degrade_noise_all_channels_and_saturation():
+    """065：雜訊改用 cv2.randn 後三個通道都要有雜訊（多通道時 randn 只給第一個通道），標準差約等於設定，飽和截斷，同種子結果相同。"""
+    import numpy as np
+    import camera_degrade as cd
+    img = np.full((120, 160, 3), 128, np.uint8)
+    img[:10] = 254
+    img[10:20] = 1
+    p = {**cd.PHONE, "readout_s": 0, "exposure_s": 0, "jpeg": 0, "noise": 2.5}
+    out = cd.degrade(img, 0.0, 0.0, 467.7, 467.7, p, np.random.default_rng(3)).astype(int)
+    d = out[20:] - 128
+    assert all(abs(d[..., c].std() - 2.5) < 0.15 for c in range(3))
+    assert out[:10].max() == 255 and out[10:20].min() == 0
+    again = cd.degrade(img, 0.0, 0.0, 467.7, 467.7, p, np.random.default_rng(3)).astype(int)
+    assert (out == again).all()
