@@ -36,7 +36,7 @@ def ticks(angle_rad: float, counts_per_rev: int) -> int:
 class WheelEncoder(Node):
     def __init__(self) -> None:
         super().__init__("wheel_encoder")
-        self.cpr = int(self.declare_parameter("counts_per_rev", 1320).value)     # 霍爾編碼器 11 PPR × 減速 30 × 4 倍頻
+        self.cpr = int(self.declare_parameter("counts_per_rev", 1320).value)     # 模擬用的值（每圈脈衝 × 減速比 × 4 倍頻）
         window = float(self.declare_parameter("window_s", 0.1).value)
         period = float(self.declare_parameter("period_s", 0.02).value)           # 50 Hz
         loose = ParameterDescriptor(dynamic_typing=True)    # 命令列給 0 會被當成整數，不放寬型別時節點直接當掉

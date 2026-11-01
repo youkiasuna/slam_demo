@@ -42,7 +42,7 @@ const uint32_t PWM_FREQ = 20000;
 const uint8_t PWM_BITS = 10;
 const uint8_t IMU_BATCH = 10;
 const uint8_t ENC_L_A = 16, ENC_L_B = 17, ENC_R_A = 18, ENC_R_B = 23;
-// 前進時脈衝數要變大：左右馬達鏡像安裝，通常一邊要反向。架空輪子、esp32_selftest.py --wheels-lifted 檢查後改這裡
+// 前進時脈衝數要變大：左右馬達鏡像安裝時一邊要反向。架空輪子、esp32_selftest.py --wheels-lifted 檢查後改這裡
 const int ENC_L_SIGN = 1, ENC_R_SIGN = -1;
 const uint32_t WHEEL_PERIOD_MS = 20;
 

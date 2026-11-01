@@ -172,8 +172,8 @@ def main() -> int:
             p("cmd_timeout_s", 0.5)
             p("sync_rate_hz", 10.0)
             p("imu_axes", "x,y,z")        # MPU6050 晶片軸 → 車身軸（見檔頭），照實際安裝方向填
-            p("wheel_radius", 0.0325)     # 後輪半徑（m），TT 馬達常見 65 mm 輪，實測後填入
-            p("counts_per_rev", 1320)     # 輪子轉一圈的脈衝數（霍爾 11 PPR × 減速 30 × 4 倍頻），照馬達規格填
+            p("wheel_radius", 0.0325)     # 後輪半徑（m），沒量過的初值，實測後填入
+            p("counts_per_rev", 1320)     # 輪子轉一圈的脈衝數（每圈脈衝 × 減速比 × 4 倍頻；1320 是模擬用的值），照買到的馬達填
             p("wheel_window_s", 0.1)
             g = lambda n: self.get_parameter(n).value
             if not g("esp32_ip"):

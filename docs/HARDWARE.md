@@ -41,7 +41,7 @@
 1. 電腦：`pixi run phone`；手機 Chrome 開 `https://<電腦 IP>:8443`（憑證警告選繼續），允許相機與動作感測器。
 2. 檢查：`pixi run phone` 的終端會定期印出「影像 Hz、IMU Hz、最小往返」；另開終端 `ros2 topic hz /imu/data`、
    `ros2 topic hz /camera/image_raw` 確認 ROS 端的頻率。（`tools/phone_e2e_check.py` 是不用手機的模擬測試，不是這一步。）
-3. 手機 IMU 若只有約 60 Hz 且時間戳不穩，就用 MPU6050（階段 5 的故障注入矩陣會給出能容忍的抖動與偏移）。
+3. 實車第一版 IMU 用 MPU6050；手機 IMU 只錄下來（`/phone/imu`）。
 
 ## 3. 相機內參
 

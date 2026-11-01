@@ -26,7 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from hw.esp32_bridge import CMD, FLAG_NAMES, SYNC_REPLY, SYNC_REQ, PingSync, parse_imu_packet  # noqa: E402
 
 GRAVITY = 9.80665
-# MPU6050 資料手冊的噪聲密度換算到 DLPF 44 Hz 的頻寬（等效噪聲頻寬約 1.57 × 44 Hz）
+# 靜止噪聲的檢查門檻：沒有量測依據的初值（0.005 °/s/√Hz、400 µg/√Hz 換算到 DLPF 44 Hz 的頻寬，1.57 × 44 Hz）；
+# 實車用 hw/calib_imu.py noise 量過後以那個為準（更新紀錄 062）
 ACCEL_NOISE_EXPECTED = 400e-6 * GRAVITY * math.sqrt(1.57 * 44)          # 約 0.033 m/s²
 GYRO_NOISE_EXPECTED = math.radians(0.005) * math.sqrt(1.57 * 44)        # 約 0.0007 rad/s
 
@@ -123,9 +124,9 @@ def imu_report(packets: list) -> dict:
     if abs(report["gravity_m_s2"] - GRAVITY) > 0.3:
         problems.append(f"重力 {report['gravity_m_s2']} m/s²（應約 9.81；量程設定或校正有問題）")
     if acc_std.max() > 3 * ACCEL_NOISE_EXPECTED:
-        problems.append(f"加速度噪聲 {acc_std.max():.3f} m/s²（手冊約 {ACCEL_NOISE_EXPECTED:.3f}；車子有在動或馬達振動？）")
+        problems.append(f"加速度噪聲 {acc_std.max():.3f} m/s²（預設門檻約 {ACCEL_NOISE_EXPECTED:.3f}；車子有在動或馬達振動？）")
     if gyro_std.max() > 5 * GYRO_NOISE_EXPECTED:
-        problems.append(f"陀螺儀噪聲 {gyro_std.max():.4f} rad/s（手冊約 {GYRO_NOISE_EXPECTED:.4f}）")
+        problems.append(f"陀螺儀噪聲 {gyro_std.max():.4f} rad/s（預設門檻約 {GYRO_NOISE_EXPECTED:.4f}）")
     if np.abs(g.mean(axis=0)).max() > math.radians(5):
         problems.append("陀螺儀 bias 超過 5 °/s")
     if flags & 4:

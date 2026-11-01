@@ -29,7 +29,7 @@ pixi run python hw/teleop_key.py --topic /cmd_vel
 
 ## 1. IMU 軸向
 
-`esp32_bridge` 用 `imu.axes` 把 MPU6050 的晶片軸換成車身軸（x 前、y 左、z 上）。設錯時 VIO 一定發散，所以第一個做。
+`esp32_bridge` 用 `imu.axes` 把 MPU6050 的晶片軸換成車身軸（x 前、y 左、z 上）。設錯時 VIO 拿到的加速度、角速度方向就是錯的，所以第一個做。
 
 1. 錄影：靜止 3 s → 按前進 1 s → 停 → 原地左轉約 3 s → 停。`/cmd_vel` 也會錄進去，工具用它切段。
 2. `pixi run python hw/calib_imu.py axes --run outputs/real/<run>`
@@ -40,7 +40,7 @@ pixi run python hw/teleop_key.py --topic /cmd_vel
 ## 2. 馬達與運動學
 
 `esp32_bridge` 把 `/cmd_vel` 換成左右輪 duty，要三個數：死區 `min_duty`、duty 1 時的輪速 `max_wheel_speed`、
-等效輪距 `track_width`（4 輪滑移轉向原地轉時輪子側滑，比捲尺量的輪距大）。
+等效輪距 `track_width`（用原地轉的實際轉速換算，可能和捲尺量的輪距不同）。
 
 ```bash
 pixi run python hw/calib_motor.py --ip <ESP32 IP>          # 先不寫，看結果
@@ -49,8 +49,8 @@ pixi run python hw/calib_motor.py --ip <ESP32 IP> --write
 
 - 車子放地上、四周 1 m 淨空、前方 1.5 m 可以直走。工具會：原地左右轉找死區 → 直線前進 2 s 再倒退回來 → 三種 duty 原地轉。
 - 沒有編碼器時，直線段結束會停下來問你走了多遠（從出發點量到車子同一個位置）；量好也可以直接給 `--distance`。
-- 直線段的 `straight_yaw_rate` 超過 0.1 rad/s：左右馬達快慢差很多（TT 馬達常見），先檢查接線與電池；閉環時 VIO 會修。
-- 電池電壓會改變 `max_wheel_speed`：滿電和快沒電各量一次，差很多就以中間值為準。
+- 直線段的 `straight_yaw_rate` 超過 0.1 rad/s：左右馬達快慢差很多，先檢查接線與電池；閉環時 VIO 會修。
+- 滿電和快沒電各量一次，看 `max_wheel_speed` 差多少（還沒量過）。
 
 ## 3. IMU 雜訊
 
@@ -61,7 +61,7 @@ pixi run python hw/calib_imu.py noise --run outputs/real/<run> --write
 ```
 
 - Allan 偏差：白雜訊密度很準（合成資料誤差 < 2%），random walk 20 分鐘的錄影約 ±20%。
-- 建議值 = 估計 × 3（`--inflate`）：靜止時量不到馬達震動。如果 VIO 在開動後常判定特徵點不合（log 大量 chi2 拒絕），試 5。
+- 建議值 = 估計 × 3（`--inflate`）。倍數沒有量測依據（靜止錄影量不到馬達震動），之後用實車錄影的 VIO 結果（第 6 步）再調。
 - `gravity_m_s2` 離 9.807 超過 0.15：加速度計零點偏，記下來告訴 Claude（OpenVINS 可以用 `OV_ACCEL_SCALE` 補比例）。
 
 ## 4. 相機與 IMU 的角度、時間差
@@ -71,7 +71,7 @@ pixi run python hw/calib_imu.py noise --run outputs/real/<run> --write
 1. 錄影：拿起整台車（手機和 ESP32 都在車上），對著有很多紋理的地方（書櫃、海報），慢慢繞左右、前後、上下三個軸各轉 3–5 次，共 60 s 左右。
    不要晃太快（模糊），也不要只轉一個軸。
 2. `pixi run python hw/calib_cam_imu.py --run outputs/real/<run>`
-   - `time_offset_s`：手機影像通常比 IMU 晚，會是負的（例如 −0.03）；OpenVINS 用它當初值，執行中再微調。
+   - `time_offset_s`：瀏覽器不支援 captureTime 時，影像用畫面到達時間（`phone/static/index.html`），這時 td 是負的；OpenVINS 用它當初值，執行中再微調。
    - `all_axes_observable: false`：只有一個軸在轉（例如是開車的錄影），只能定俯仰與側傾，yaw 沿用原本設定。
    - `change_from_prior_deg`：和 `car.yaml` 原本手量的角度差多少；超過 10° 先確認手機架有沒有鬆。
 3. 沒有警告就加 `--write`。

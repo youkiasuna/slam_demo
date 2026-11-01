@@ -3,7 +3,7 @@
 radius：地上貼兩條膠帶、捲尺量距離（建議 3 m 以上），車子從第一條遙控直線開到第二條、停住。錄影開頭與結尾都要靜止。
   輪半徑 = 量到的距離 / (左右平均圈數 × 2π)。順便報左右脈衝比（輪徑差）與航向變化（> 10° 表示沒開直，距離會偏長）。
 track：原地左轉、右轉各 3 圈以上（開頭靜止 2 s 給陀螺儀扣 bias）。等效輪距 = 左右輪走的弧長差 / 陀螺儀量到的轉角。
-  4 輪滑移轉向的車原地轉時輪子會側滑，等效輪距比實際輪距大（常見 1.2–2 倍）；控制（esp32_bridge 的 track_width）要用等效的。
+  原地轉的等效輪距可能和捲尺量的輪距不同（滑移轉向）；控制（esp32_bridge 的 track_width）用等效的。
 
   pixi run python hw/calib_wheels.py radius --run outputs/real/<run> --distance 3.00 [--write]
   pixi run python hw/calib_wheels.py track --run outputs/real/<run> [--write]

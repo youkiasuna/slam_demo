@@ -2,7 +2,7 @@
 
   min_duty         原地轉時輪子剛好轉得動的 duty（陀螺儀 |ω| > 0.2 rad/s）
   max_wheel_speed  duty 1 時的輪速：直線開一段，有編碼器用脈衝算，沒有就停下來請你量距離輸入
-  track_width      等效輪距：同一個 duty 原地轉，ω = 2 · 輪速 / 等效輪距（4 輪滑移轉向比實際輪距大）
+  track_width      等效輪距：同一個 duty 原地轉，ω = 2 · 輪速 / 等效輪距（可能和捲尺量的輪距不同）
 
 esp32_bridge 的模型：duty = min_duty + (1 − min_duty) · |輪速| / max_wheel_speed、左右輪速 = v ∓ ω · track_width / 2。
 校正完 /cmd_vel 給的速度與轉速才會接近實際。
@@ -232,7 +232,7 @@ def main() -> int:
     if res["spin_start_duty"] - res["min_duty_spin"] > 0.08:
         warn.append(f"起步 duty {res['spin_start_duty']} 比外插的死區 {res['min_duty_spin']} 大很多（靜摩擦）：很慢的指令可能動不了")
     if res.get("min_duty_spin", 0) > 0.5:
-        warn.append("原地轉要 duty > 0.5 才轉得動：地面摩擦大或電池不足；直線起步的死區通常比較小")
+        warn.append("原地轉要 duty > 0.5 才轉得動：地面摩擦大或電池不足")
     res["warnings"] = warn
     res["current_car_yaml"] = {"min_duty": car["esp32"]["min_duty"], "max_wheel_speed": car["esp32"]["max_wheel_speed"],
                                "track_width": car["track_width"]}

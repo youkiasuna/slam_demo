@@ -7,7 +7,7 @@
 4. 安裝角度：ω_c = R_cb · ω_b，用 Kabsch 解 R_cb，去掉殘差最大的 20% 後再解一次；
 5. 固定 R_cb 再細找 td（殘差最小）。
 
-時間差的定義和 OpenVINS / Kalibr 相同：t_imu = t_cam + td。td < 0 表示影像時間戳比實際曝光晚（手機常見，瀏覽器拿到影格才蓋時間）。
+時間差的定義和 OpenVINS / Kalibr 相同：t_imu = t_cam + td。td < 0 表示影像時間戳比實際曝光晚（瀏覽器不支援 captureTime 時，phone/static/index.html 用畫面到達時間）。
 寫進 car.yaml 的 camera.time_offset_s，make_openvins_config.py 會放進 timeshift_cam_imu 當初值，OpenVINS 仍會線上微調。
 
 激勵：平常開車幾乎只有繞 z 軸的轉動，這時只能定出「車身 z 軸在相機裡朝哪裡」，也就是相機的俯仰（pitch）與側傾（roll），
@@ -35,7 +35,7 @@ from frames import R_BASE_OPTICAL, rot_rpy  # noqa: E402
 
 MIN_TRACKS = 40
 MIN_FLOW_PX = 0.4        # 中位光流太小（停著）時本質矩陣不穩，跳過
-MAX_FRAME_ROT = 0.25     # 相鄰兩張轉超過 0.25 rad（20 Hz 時 5 rad/s）是本質矩陣分解錯解（往前直走時常見），丟掉
+MAX_FRAME_ROT = 0.25     # 相鄰兩張轉超過 0.25 rad（20 Hz 時 5 rad/s）是本質矩陣分解錯解（模擬錄影往前直走時出現過），丟掉
 TD_RANGE_S = 0.3
 
 
