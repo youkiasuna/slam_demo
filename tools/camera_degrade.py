@@ -10,8 +10,9 @@
 模糊與歪斜用 IMU 的角速度算（車子是平面運動：yaw 角速度 → 橫向、pitch → 縱向；相機朝前，和車身 x 軸同向）。
 雙目時左右相機用同一組參數，時間戳抖動由影像時間決定（左右同步不受影響）。
 
-  python tools/camera_degrade.py --ros-args -p use_sim_time:=true -p fx:=467.7 -p jpeg:=85 ...
-  （scripts/run_openvins.sh 的 OV_DEGRADE 會把錄影的影像改名成 *_clean 再由這裡發布原本的話題）
+  python tools/camera_degrade.py --ros-args -p use_sim_time:=true -p fx:=467.7 -p spec:="phone jpeg=85 noise=0"
+  （scripts/run_openvins.sh 的 OV_DEGRADE 會把錄影的影像改名成 *_clean 再由這裡發布原本的話題；
+  覆蓋參數用 spec 整串給，不要同一個鍵給兩次 -p，見 parse_spec）
 """
 
 from __future__ import annotations
@@ -35,6 +36,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "depth" / "distill"
 from phone_aug import jpeg, line_kernel  # noqa: E402
 
 PHONE = {"exposure_s": 0.02, "readout_s": 0.025, "jpeg": 85, "noise": 2.5, "dt_s": 0.03, "jitter_s": 0.002}
+
+
+def parse_spec(spec: str) -> dict[str, float]:
+    """OV_DEGRADE / DEGRADE 的字串（"phone noise=2.5 dt_s=0"）→ 要覆蓋的參數；同一個鍵出現多次取最後一個，值一律轉成 float。
+    腳本以前每個鍵各給一個 -p：同名參數給兩次、型別不同（先 0 再 2.5）時 ROS 保留第一個，
+    061–066 的逐項拆解因此只有 JPEG 生效（更新紀錄 067），所以改成整串交給這裡解析。"""
+    out = {}
+    for tok in spec.split():
+        if tok == "phone":
+            continue
+        k, sep, v = tok.partition("=")
+        if not sep or k not in PHONE:
+            raise ValueError(f"劣化參數看不懂：{tok!r}（可用 {', '.join(PHONE)}）")
+        out[k] = float(v)
+    return out
 
 
 _GRIDS: dict[tuple[int, int], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
@@ -80,6 +96,7 @@ class CameraDegrade(Node):
         # dynamic_typing：命令列給 exposure_s:=0 會被當成整數，不放寬型別時節點直接當掉
         loose = ParameterDescriptor(dynamic_typing=True)
         self.p = {k: float(self.declare_parameter(k, v, loose).value) for k, v in PHONE.items()}
+        self.p.update(parse_spec(str(self.declare_parameter("spec", "", loose).value)))   # 腳本用這個（更新紀錄 067）
         self.fx = float(self.declare_parameter("fx", 467.74, loose).value)
         self.gyro: deque[tuple[float, float, float]] = deque(maxlen=400)
         reliable = QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE)   # OpenVINS 用 reliable 訂閱

@@ -109,6 +109,8 @@ pixi run python hw/calib_wheels.py track --run outputs/real/<run> --write
    pixi run python tools/tune_openvins.py --runs ... --wheel                              # 有編碼器
    ```
    參數組在 [slam/openvins/tune_real.yaml](../slam/openvins/tune_real.yaml)，可以自己加。結果 `outputs/calib/tune_<時間>/summary.md`。
+   先比 `base` 和 `hist_none`（不做直方圖等化）：模擬的手機影像在預設等化下靜止視差 5 px、初始化很慢或失敗，關掉後和乾淨影像差不多（更新紀錄 067）。
+   車子停著時 `openvins.log` 一直出現「platform moving too much」、`disparity is` 大於 1，就是這個情況。
    同一組參數重跑結果就會差約 10%（模擬：同一份錄影 0.258 / 0.288 m），所以要用 2–3 份錄影的平均，差異小於 10% 的不算改善。
 4. 最好的組合填進 `car.yaml` 的 `openvins_set`（例如 `"up_msckf_sigma_px=2 zupt_max_disparity=1.0"`），實車與離線重播都會套用。
 

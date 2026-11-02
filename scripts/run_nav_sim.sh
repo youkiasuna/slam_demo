@@ -107,7 +107,7 @@ if [[ -n "${DEGRADE:-}" ]]; then
   sed -i 's|^- ros_topic_name: /camera/image_raw$|- ros_topic_name: /camera/image_clean|; s|^- ros_topic_name: /camera_right/image_raw$|- ros_topic_name: /camera_right/image_clean|' "$BRIDGE_CFG"
   grep -q "ros_topic_name: /camera/image_clean" "$BRIDGE_CFG" || { echo "bridge.yaml 找不到 /camera/image_raw" >&2; exit 1; }
   degrade_args=(-p fx:="$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["camera"]["fx"])' "$RUN/world.json")")
-  for kv in $DEGRADE; do [[ "$kv" == phone ]] || degrade_args+=(-p "${kv/=/:=}"); done
+  degrade_args+=(-p "spec:=$DEGRADE")   # 整串交給節點解析（067：同一個鍵給兩次 -p 時第二次可能不生效）
   start camera_degrade.log python tools/camera_degrade.py --ros-args -p use_sim_time:=true "${degrade_args[@]}"
   RELOC_EXTRA=(-p image_wait_s:=0.5)   # 影像比深度晚到 20–50 ms，重新定位要等（不然每一張深度都配不到影像）
 fi

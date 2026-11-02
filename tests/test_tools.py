@@ -313,3 +313,23 @@ def test_camera_degrade_noise_all_channels_and_saturation():
     assert out[:10].max() == 255 and out[10:20].min() == 0
     again = cd.degrade(img, 0.0, 0.0, 467.7, 467.7, p, np.random.default_rng(3)).astype(int)
     assert (out == again).all()
+
+
+def test_camera_degrade_spec_last_wins():
+    """067：覆蓋參數整串給 spec，同一個鍵出現兩次取最後一個（以前各給一個 -p，先 noise:=0 再 noise:=2.5 時 ROS 保留 0），
+    值一律是 float，打錯的鍵直接報錯；節點實際用到的就是解析結果。"""
+    import rclpy
+    import camera_degrade as cd
+    zero = "exposure_s=0 readout_s=0 jpeg=0 noise=0 dt_s=0 jitter_s=0"
+    assert cd.parse_spec(f"phone {zero} noise=2.5") == {"exposure_s": 0.0, "readout_s": 0.0, "jpeg": 0.0, "noise": 2.5, "dt_s": 0.0, "jitter_s": 0.0}
+    assert cd.parse_spec("phone") == {}
+    with pytest.raises(ValueError):
+        cd.parse_spec("phone nosie=1")
+    rclpy.init(args=["--ros-args", "-p", f"spec:=phone {zero} dt_s=0.03", "-p", "noise:=0", "-p", "noise:=2.5"])
+    try:
+        node = cd.CameraDegrade()
+        assert node.p["dt_s"] == 0.03 and node.p["exposure_s"] == 0.0 and node.p["noise"] == 0.0   # spec 蓋過個別的 -p
+        node.pool.shutdown()
+        node.destroy_node()
+    finally:
+        rclpy.try_shutdown()

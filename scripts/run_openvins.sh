@@ -68,7 +68,9 @@ if [[ -n "${OV_DEGRADE:-}" ]]; then
   play_remap=(--remap /camera/image_raw:=/camera/image_clean)
   [[ "$STEREO" == 1 ]] && play_remap+=(/camera_right/image_raw:=/camera_right/image_clean)
   degrade_args=(-p fx:="$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["camera"]["fx"])' "$MANIFEST")")
-  for kv in $OV_DEGRADE; do [[ "$kv" == phone ]] || degrade_args+=(-p "${kv/=/:=}"); done
+  # 覆蓋參數整串交給節點解析（同一個鍵各給一個 -p 時，型別不同的第二次不會生效，更新紀錄 067）
+  degrade_args+=(-p "spec:=$OV_DEGRADE")
+  python -c 'import sys; sys.path.insert(0, sys.argv[1]); from camera_degrade import parse_spec; parse_spec(sys.argv[2])' "$ROOT/tools" "$OV_DEGRADE"
 fi
 echo "${OV_SET:-} accel_scale=${OV_ACCEL_SCALE:-1 1 1} stereo=$STEREO wheel=$WHEEL cpr=${OV_WHEEL_CPR:-1320} window=${OV_WHEEL_WINDOW:-0.1} wheel_args=${OV_WHEEL_ARGS:-none} degrade=${OV_DEGRADE:-none}" > "$OUT/overrides.txt"
 [[ "$REAL" == 1 || -f "$RUN/truth.tum" ]] || python "$ROOT/tools/export_truth.py" --bag "$RUN/bag" --out "$RUN/truth.tum"
@@ -171,6 +173,11 @@ if degrade_log.exists():
         report["degrade_frames_ratio"] = round(int(counts[-1]) / total, 4)
         if report["degrade_frames_ratio"] < 0.97:
             print(f"警告：劣化節點只發出 {report['degrade_frames_ratio']:.1%} 的影像（掉幀），這組結果混著掉幀的影響", file=sys.stderr)
+    # 節點實際用的參數（067：以前的逐項拆解參數沒有生效，只看 overrides.txt 看不出來）
+    import ast
+    used = re.search(r"手機相機劣化：(\{.*?\})", degrade_log.read_text(errors="replace"))
+    if used:
+        report["degrade_params"] = ast.literal_eval(used.group(1))
 logger = out / "logger_stats.json"
 if logger.exists():
     report["pose_latency"] = json.loads(logger.read_text())["latency_sim_s"]

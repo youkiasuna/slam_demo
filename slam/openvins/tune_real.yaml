@@ -10,6 +10,8 @@ num_pts_300: "num_pts=300"
 fast_15: "fast_threshold=15"
 fast_30: "fast_threshold=30"
 clahe: "histogram_method=\"CLAHE\""
+# 不做直方圖等化：模擬手機影像（雜訊 σ 2.5）時等化把靜止視差從 0.04 放大到 5 px，靜態初始化一直判定在動；關掉後劣化結果接近乾淨影像（更新紀錄 067）
+hist_none: "histogram_method=\"NONE\""
 # 初始化：MPU6050 靜止雜訊比模擬大，起步判定門檻要跟著調（log 出現 "no accel jerk detected"）
 init_imu_0.4: "init_imu_thresh=0.4"
 init_imu_0.15: "init_imu_thresh=0.15"
