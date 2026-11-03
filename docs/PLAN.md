@@ -80,6 +80,7 @@
 5. 純相機地圖變厚：依深度信心或距離調整命中權重、多幀深度融合。
 6. 使用者準備實機：量測小車、ESP32 接線燒錄、手機串流實測（量 IMU 時間戳抖動）、列印棋盤格。
    實車錄影後先比 OpenVINS `histogram_method` 預設與 `NONE`（`tune_openvins.py --only base hist_none`，067）；閉環 + 手機劣化 + NONE 沒有變差（068）。
+   深度學生在模擬資料上已到頂，實車錄影後用 `prepare.sh outputs/real/<run>` 讓老師標註再重訓（069）。
 7. 推上 GitHub：需要使用者先執行 `gh auth login -h github.com`。
 
 ---

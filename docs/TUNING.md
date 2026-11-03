@@ -117,6 +117,21 @@ pixi run python hw/calib_wheels.py track --run outputs/real/<run> --write
 注意：掃描用的是**目前的** `car.yaml`（第 1–5 步的結果會套到舊錄影上），只有相機內參沿用錄影當時的。
 改了 `imu.axes` 的話舊錄影不能用，要重錄。
 
+### 深度模型（選用）
+
+`run_real.sh` 預設用 DA3（老師）估深度；設 `DEPTH_STUDENT_CKPT=outputs/distill/<名稱>/best.pt` 才用蒸餾的學生。
+學生只用模擬影像訓練過，在模擬資料上已經到頂（更多資料、更大模型、手機式增強都停在 AbsRel 0.089–0.090，更新紀錄 016、061），
+要讓它適應真的手機影像，用實車錄影讓老師標註再重訓：
+
+```bash
+pixi run bash depth/distill/prepare.sh outputs/real/<run1> outputs/real/<run2>        # 匯出影格（10 Hz）+ DA3 標註
+pixi run -e depth python depth/distill/train.py train --out outputs/distill/student_real  # 模擬 + 實車所有標好的錄影一起訓練
+DEPTH_STUDENT_CKPT=outputs/distill/student_real/best.pt ESP32_IP=<IP> pixi run bash scripts/run_real.sh
+```
+
+實車沒有真值：訓練時的驗證是每 10 張取 1 張和老師比（和訓練幀相鄰），只能看有沒有學起來；
+`depth/distill/eval_student.sh` 仍然只能在模擬的 seed 42 上測，實際效果看建圖與閉環。
+
 ## 7. 閉環
 
 照 [HARDWARE.md](HARDWARE.md) 第 6 步。第一次自主導航：目標 1–2 m、人在旁邊、手放在馬達電源開關上。

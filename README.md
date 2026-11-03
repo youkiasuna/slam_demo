@@ -82,7 +82,7 @@ pixi run test                     # 單元測試
 | `INTERACTIVE=1 VIEW=1 LOOP_PG=1 SCAN_MATCH=2 LOOP=1 RELOC=1 EXCITE=1 ALLOW_UNKNOWN=1 pixi run bash scripts/run_nav_sim.sh` | 互動模式：主機桌面開 Gazebo 和 RViz，車子先自己繞建圖圈；終端出現「互動模式」後，在 Gazebo 的地面上按住左鍵、往車頭方向拖、放開（目標箭頭外掛，第一次會自動編譯），或在 RViz 用 2D Goal Pose，車子自己規劃路線過去、到點後轉到箭頭方向；Ctrl+C 結束（051、053） |
 | `pixi run bash scripts/view_sim.sh` | 在主機桌面開 Gazebo 畫面與 RViz，觀看正在跑的閉環模擬 |
 | `bash scripts/nav_benchmark.sh` | 同一設定連續跑 N 次閉環並彙整（`REPEATS`、`LABEL`） |
-| `pixi run bash depth/distill/prepare.sh`、`depth/distill/train.py` | 單目深度蒸餾：老師標註、訓練學生、`eval_student.sh` 在 seed 42 測試；即時節點用 `DEPTH_STUDENT_CKPT` 切換 |
+| `pixi run bash depth/distill/prepare.sh`、`depth/distill/train.py` | 單目深度蒸餾：老師標註（模擬錄影名稱或實車 `outputs/real/<run>`，069）、訓練學生、`eval_student.sh` 在 seed 42 測試；即時節點用 `DEPTH_STUDENT_CKPT` 切換 |
 | `pixi run fault-matrix` | 階段 5：對錄影注入時間偏移、抖動、掉幀、延遲，離線跑 OpenVINS 並彙整 |
 | `ESP32_IP=<IP> [RECORD_ONLY=1] pixi run bash scripts/run_real.sh` | 實車：量測填 `hw/car.yaml` 後一鍵啟動。`RECORD_ONLY=1` 只錄感測器（之後 `run_openvins.sh outputs/real/<run>` 離線看漂移）；完整模式遙控建圖圈（`hw/teleop_key.py`）→ Enter → Nav2，RViz 指定目標。`FAKE_ESP32=1` 可空跑（見 [docs/HARDWARE.md](docs/HARDWARE.md)，060）；組好車後的參數校正見 [docs/TUNING.md](docs/TUNING.md)（062） |
 | `pixi run python hw/esp32_selftest.py --ip <IP>` | 實機：ESP32 上線自檢（見 [docs/HARDWARE.md](docs/HARDWARE.md)）；`hw/fake_esp32.py` 可在沒有硬體時試跑 |
