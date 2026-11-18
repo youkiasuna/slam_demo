@@ -122,7 +122,9 @@ def run(link: MotorLink, car: dict, args) -> dict:
         d += DEADBAND_STEP
     res["steps"]["deadband"] = sweep
     if start_duty is None:
-        raise RuntimeError(f"duty 到 {args.deadband_max} 還轉不動：檢查馬達電源、接線，或提高 --deadband-max")
+        last = ", ".join(f"{x['duty']}：{x['left_turn']}/{x['right_turn']}" for x in sweep[-4:])
+        raise RuntimeError(f"duty 到 {args.deadband_max} 還轉不動（最後幾格 duty：左轉/右轉 rad/s = {last}）："
+                           "檢查馬達電源、接線，或提高 --deadband-max")
     moving = [(x["duty"], 0.5 * (x["left_turn"] + x["right_turn"])) for x in sweep if x["duty"] >= start_duty]
     if len(moving) >= 2:
         slope, icpt = np.polyfit([m[0] for m in moving], [m[1] for m in moving], 1)

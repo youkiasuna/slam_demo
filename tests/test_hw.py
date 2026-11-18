@@ -146,6 +146,74 @@ def test_teleop_deadman_and_axes():
     assert s.max_v == pytest.approx(0.5)
 
 
+def test_teleop_web_clamp_and_deadman():
+    """網頁遙控：速度限制在最高值內，deadman 內沒有新指令就停。"""
+    from hw.teleop_web import DriveState
+    s = DriveState(0.25, 0.8, deadman_s=0.5)
+    s.set(1.0, -2.0, 0.0)
+    assert s.command(0.1) == (0.25, -0.8)
+    assert s.command(0.6) == (0.0, 0.0)
+
+
+def test_teleop_web_one_driver_and_stop_on_disconnect():
+    """網頁遙控的 WebSocket：收到指令就發布；別的 IP 正在開時拒絕；網頁斷線立刻發布 0。"""
+    import asyncio
+    import json
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from hw.teleop_web import TeleopWeb
+
+    class Pub:
+        def __init__(self):
+            self.msgs = []
+
+        def publish(self, m):
+            self.msgs.append((m.linear.x, m.angular.z))
+
+    class Log:
+        def info(self, s):
+            pass
+
+        warn = info
+
+    class Node:
+        def __init__(self):
+            self.pub = Pub()
+
+        def create_publisher(self, *a):
+            return self.pub
+
+        def create_subscription(self, *a):
+            pass
+
+        def get_logger(self):
+            return Log()
+
+    async def run():
+        node = Node()
+        t = TeleopWeb(node, "/cmd_vel", 0.25, 0.8)
+        app = web.Application()
+        app.router.add_get("/ws", t.websocket)
+        async with TestClient(TestServer(app)) as client:
+            ws = await client.ws_connect("/ws")
+            hello = json.loads((await ws.receive()).data)
+            assert hello["type"] == "hello" and hello["max_v"] == 0.25
+            await ws.send_str(json.dumps({"type": "cmd", "v": 0.1, "w": 0.3}))
+            await asyncio.sleep(0.05)
+            import time
+            assert t.publish(time.monotonic()) == (0.1, 0.3)
+            real_ip = t.active[1]
+            t.active = (t.active[0], "10.0.0.9")         # 假裝別台裝置正在開
+            ws2 = await client.ws_connect("/ws")
+            assert json.loads((await ws2.receive()).data) == {"type": "busy", "active": "10.0.0.9"}
+            t.active = (t.active[0], real_ip)
+            await ws.close()
+            await asyncio.sleep(0.05)
+            assert t.active is None and node.pub.msgs[-1] == (0.0, 0.0)
+
+    asyncio.run(run())
+
+
 def test_car_manifest_matches_urdf_and_openvins(tmp_path):
     """實車清單（hw/make_car_manifest.py）：URDF 的相機光學座標和 tools/frames.py 算的（OpenVINS 的 T_imu_cam 用它）一致；
     手機有校正時內參是去畸變後的；出發點是原點。"""

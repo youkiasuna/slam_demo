@@ -261,8 +261,16 @@ def test_calibrate_camera_recovers_synthetic_intrinsics():
     res = calibrate(corners, cols, rows, sq, (w, h))
     assert res["fx"] == pytest.approx(500.0, rel=0.01)
     assert res["cx"] == pytest.approx(322.0, abs=3.0)
-    assert res["rms_px"] < 0.5
+    assert res["rms_px"] < 0.5 and res["worst_view_px"] < 0.5   # 每張的誤差也要算對（曾經因為形狀廣播算成 ~100 px）
     assert board_points(cols, rows, sq)[-1, 0] == pytest.approx(8 * sq)
+    # 加一張偵測錯的視角（角點順序打亂）：calibrate_robust 剔除它，結果和乾淨的一樣
+    from calibrate_camera import calibrate_robust
+    bad = corners[0][rng.permutation(len(corners[0]))]
+    res_bad = calibrate(corners + [bad], cols, rows, sq, (w, h))
+    res_rob = calibrate_robust(corners + [bad], cols, rows, sq, (w, h))
+    assert res_bad["rms_px"] > 1.0
+    assert res_rob["dropped_views"] == [len(corners)]
+    assert res_rob["rms_px"] < 0.5 and res_rob["fx"] == pytest.approx(500.0, rel=0.01)
 
 
 def test_interior_goals_avoid_obstacles_and_corridor():
@@ -333,3 +341,13 @@ def test_camera_degrade_spec_last_wins():
         node.destroy_node()
     finally:
         rclpy.try_shutdown()
+
+
+def test_export_frames_driving_mask():
+    """實車錄影只取開車那段：影格前後 margin 內有非零 /cmd_vel 才留；中間停很久的那段也會被拿掉。"""
+    from export_frames import driving_mask
+    s = 1_000_000_000
+    cmd = np.array([10, 10.5, 11, 50, 51]) * s          # 兩段開車：10–11 s、50–51 s
+    frames = np.array([0, 6.5, 8, 12, 14.5, 30, 47, 52, 60]) * s
+    assert driving_mask(frames, cmd, 3.0).tolist() == [False, False, True, True, False, False, True, True, False]
+    assert not driving_mask(frames, np.array([], np.int64), 3.0).any()

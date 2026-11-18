@@ -32,6 +32,19 @@ def read_messages(bag: Path, topics: list[str]) -> Iterator[tuple[str, object]]:
         yield topic, deserialize_message(data, classes[topic])
 
 
+def read_timed(bag: Path, topics: list[str]) -> Iterator[tuple[str, int, object]]:
+    """和 read_messages 一樣，另外給錄影收到的時間（ns，主機時鐘）：沒有 header 的訊息（/cmd_vel 的 Twist）用這個。"""
+    reader = rosbag2_py.SequentialReader()
+    reader.open(rosbag2_py.StorageOptions(uri=str(bag), storage_id="mcap"),
+                rosbag2_py.ConverterOptions("cdr", "cdr"))
+    types = {t.name: t.type for t in reader.get_all_topics_and_types()}
+    reader.set_filter(rosbag2_py.StorageFilter(topics=[t for t in topics if t in types]))
+    classes = {t: get_message(types[t]) for t in topics if t in types}
+    while reader.has_next():
+        topic, data, t_ns = reader.read_next()
+        yield topic, t_ns, deserialize_message(data, classes[topic])
+
+
 def stamp_s(msg) -> float:
     return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
 

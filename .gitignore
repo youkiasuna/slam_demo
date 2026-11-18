@@ -10,3 +10,4 @@ __pycache__/
 *.mcap
 phone/certs/
 firmware/esp32_car/secrets.h
+hw/car.yaml.bak

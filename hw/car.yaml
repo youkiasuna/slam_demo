@@ -2,33 +2,43 @@
 # 改完執行 pixi run python hw/make_car_manifest.py 產生 outputs/car/car.json（取代模擬的 world.json）與 car.urdf。
 # base_link：兩個後輪軸中點正上方、底盤高度；x 前、y 左、z 上。長度單位 m、角度單位度。
 
-track_width: 0.20        # 左右輪胎中心距；4 輪滑移轉向原地轉時的等效輪距更大，hw/calib_motor.py / calib_wheels.py 量到後填等效值（只用在 duty 換算）
-base_height: 0.067       # base_link 離地高度（slam_tf_bridge 的平面約束）
-wheel_radius: 0.0325     # 後輪半徑（沒量過的初值；hw/calib_wheels.py radius 量）
-footprint: [[0.21, 0.16], [0.21, -0.16], [-0.21, -0.16], [-0.21, 0.16]]   # 含輪子的車身外框（Nav2）
+track_width: 0.2452      # 左右輪胎中心距；4 輪滑移轉向原地轉時的等效輪距更大，hw/calib_motor.py / calib_wheels.py 量到後填等效值（只用在 duty 換算）
+                         # 實車（2026-11-04 量）：左右輪中心距 0.13、前後軸距 0.115；0.2452 是 calib_motor 原地轉量到的等效值
+                         # 2026-11-05 車頭改到手機支架那端（後軸 = ESP32 那側的輪軸），L298N 輸入線重接；輪距、軸距不變
+base_height: 0.04        # base_link 離地高度（slam_tf_bridge 的平面約束；2026-11-04 量的底盤高度 4 cm，車頭改向後沒有重量）
+wheel_radius: 0.031      # 後輪半徑（2026-11-04 量輪子外徑 6.2 cm；裝編碼器後用 hw/calib_wheels.py radius 校正）
+# 含輪子的車身外框（Nav2）：寬 0.16；2026-11-05 量 後軸到車尾 0.07、後軸到最前端 0.19，
+# 但鏡頭比車身前緣（0.25 − 0.07 = 0.18）凸出 1.5 cm → 0.195，兩者差 5 mm，車頭取較大的 0.195
+footprint: [[0.195, 0.08], [0.195, -0.08], [-0.07, -0.08], [-0.07, 0.08]]
 
-camera:                  # 手機後鏡頭
+camera:                  # 手機後鏡頭（iPhone 11、iOS 的 Chrome，橫放夾在車頭支架）
   calibration: phone/phone_camera.yaml   # tools/calibrate_camera.py 的結果；未校正時用 hfov_deg_guess 估計
   width: 640
   height: 480
   rate_hz: 20            # 手機網頁選的影像頻率
-  xyz_in_base: [0.18, 0.0, 0.16]         # 鏡頭（光學中心）相對 base_link
-  rpy_in_base_deg: [0.0, 0.0, 0.0]       # camera_link（x 前 y 左 z 上）相對 base_link；手機橫放、鏡頭朝前、略朝下 10° → [0, 10, 0]
-  time_offset_s: 0.0                     # 相機與 IMU 時間差 td（t_imu = t_cam + td），hw/calib_cam_imu.py 量；OpenVINS 的初值，執行中再微調
+  xyz_in_base: [0.195, 0.065, 0.08]      # 鏡頭（光學中心）相對 base_link；2026-11-05 量：比車身前緣凸出 1.5 cm、偏左 6.5 cm、離地 12 cm
+  rpy_in_base_deg: [0.5, -7.3, 0.0]      # camera_link（x 前 y 左 z 上）相對 base_link；手機橫放、鏡頭朝前、略朝下 10° → [0, 10, 0]
+                                         # 2026-11-18 hw/calib_cam_imu.py：terrain_1105_1 [0.31, -6.5]、_2 [0.67, -8.1]（相關 0.984）取平均 → 往上仰約 7°；
+                                         # 只有繞 z 轉，yaw 量不到、沿用 0
+  time_offset_s: -0.043                  # 相機與 IMU 時間差 td（t_imu = t_cam + td），hw/calib_cam_imu.py 量；OpenVINS 的初值，執行中再微調
+                                         # 2026-11-18：terrain_1105_1 −40.5 ms、_2 −46 ms 取平均
 
 imu:                     # MPU6050（esp32_bridge 已用 axes 轉成車身軸向）
-  xyz_in_base: [0.0, 0.0, 0.08]          # 晶片相對 base_link
-  axes: "x,y,z"                          # 晶片軸 → 車身軸，見 hw/esp32_bridge.py；平放、晶片 x 朝前、y 朝左時是 "x,y,z"
+  xyz_in_base: [0.0, 0.0, 0.08]          # 晶片相對 base_link（還沒量，初值）
+  axes: "x,y,z"                          # 晶片軸 → 車身軸，見 hw/esp32_bridge.py；平放、晶片 x 朝前、y 朝左時是 "x,y,z"（2026-11-05 車頭改向後晶片也轉 180°，X 箭頭朝手機）
   rate_hz: 200
-  # 雜訊與 random walk：沒有量測依據的初值；hw/calib_imu.py noise（靜止錄 20 分鐘以上）量過後寫回
-  gyro_noise_density: 2.6e-4             # rad/s/√Hz
-  accel_noise_density: 1.2e-2            # m/s²/√Hz
-  gyro_random_walk: 4.0e-5               # rad/s²/√Hz
-  accel_random_walk: 2.0e-3              # m/s³/√Hz
+  # 雜訊與 random walk：2026-11-18 用 terrain_1105_2 開車時的 IMU 高頻標準差（扣 0.5 s 移動平均）換算：陀螺儀 0.0018–0.0056、
+  # 加速度 0.026–0.037（TT 馬達震動；原本的初值 2.6e-4 / 1.2e-2 小了 7–20 / 2–3 倍，兩段實車錄影 OpenVINS 都發散）。
+  # 改成下面的值後路程 705 → 17.6 m（terrain_1105_1，不做直方圖等化）；random walk 只是跟著放大 10 倍，沒有量測依據。
+  # 之後用 hw/calib_imu.py noise（靜止錄 20 分鐘以上）量靜止的值，再和開車震動比較
+  gyro_noise_density: 3.0e-3             # rad/s/√Hz
+  accel_noise_density: 3.0e-2            # m/s²/√Hz
+  gyro_random_walk: 4.0e-4               # rad/s²/√Hz
+  accel_random_walk: 2.0e-2              # m/s³/√Hz
 
 esp32:
-  max_wheel_speed: 0.50  # duty 1 時的輪速（m/s），架空量測後填
-  min_duty: 0.25         # 輪子剛開始轉的 duty
+  max_wheel_speed: 0.128 # duty 1 時的輪速（m/s），架空量測後填
+  min_duty: 0.687        # 輪子剛開始轉的 duty
 
 encoder:                 # 後輪 TT 霍爾編碼器（零件到了、韌體 USE_ENCODERS 1 之後改 enabled: true）
   enabled: false

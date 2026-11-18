@@ -46,6 +46,7 @@ let ws = null, stream = null, running = false;
 let imuBuf = [], frameCount = 0, imuCount = 0, lastStatT = performance.now(), minRtt = Infinity;
 let sensors = [];
 let lastGyro = [0, 0, 0];
+let motionHandler = null, imuTimer = null;   // devicemotion 的監聽；停止時要拿掉，否則每按一次開始就多一份重複的 IMU（2026-11-05 iPhone 11 實測）
 
 function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
 
@@ -60,7 +61,7 @@ function pushImu(t, ax, ay, az, gx, gy, gz) {
   imuCount++;
 }
 
-async function startImu(hz) {
+async function startImu(hz, motionPerm) {
   // 優先用 Generic Sensor API（可要求較高頻率），不支援時退回 devicemotion
   if ("Accelerometer" in window && "Gyroscope" in window) {
     try {
@@ -74,16 +75,14 @@ async function startImu(hz) {
       return "generic";
     } catch (e) { console.warn(e); }
   }
-  if (typeof DeviceMotionEvent !== "undefined" && typeof DeviceMotionEvent.requestPermission === "function") {
-    const r = await DeviceMotionEvent.requestPermission();
-    if (r !== "granted") throw new Error("沒有動作感測器權限");
-  }
-  window.addEventListener("devicemotion", (e) => {
+  if (motionPerm !== "granted") throw new Error("沒有動作感測器權限");
+  motionHandler = (e) => {
     const a = e.accelerationIncludingGravity, r = e.rotationRate;
     if (!a || !r) return;
     const k = Math.PI / 180;   // devicemotion 的角速度單位是 °/s
     pushImu(e.timeStamp, a.x, a.y, a.z, r.alpha * k, r.beta * k, r.gamma * k);
-  });
+  };
+  window.addEventListener("devicemotion", motionHandler);
   $("sImuSrc").textContent = "devicemotion（°/s → rad/s）";
   return "devicemotion";
 }
@@ -126,6 +125,10 @@ function stats() {
 }
 
 async function start() {
+  // 動作感測器權限要在按鈕的使用者手勢內要求，所以排在開相機前面（相機權限詢問會用掉手勢；iPhone 11 的 Chrome（iOS）會報
+  // 「Requesting device motion access requires a user gesture to prompt」）
+  const motionPerm = (typeof DeviceMotionEvent !== "undefined" && typeof DeviceMotionEvent.requestPermission === "function")
+    ? await DeviceMotionEvent.requestPermission() : "granted";
   const fps = +$("fps").value, hz = +$("imuHz").value;
   const [w, h] = $("res").value.split("x").map(Number);
   stream = await navigator.mediaDevices.getUserMedia({
@@ -133,7 +136,7 @@ async function start() {
     audio: false });
   const video = $("video");
   video.srcObject = stream; await video.play();
-  const imuSource = await startImu(hz);
+  const imuSource = await startImu(hz, motionPerm);
   ws = new WebSocket(`wss://${location.host}/ws`);
   ws.binaryType = "arraybuffer";
   ws.onopen = () => {
@@ -143,10 +146,11 @@ async function start() {
     send({ type: "hello", userAgent: navigator.userAgent, imuSource, video: { width: track.width, height: track.height, frameRate: track.frameRate },
            timeOrigin: performance.timeOrigin });
     startSync(); startFrames(video, fps); stats();
-    setInterval(() => { if (imuBuf.length) { send({ type: "imu", samples: imuBuf }); imuBuf = []; } }, 20);
+    imuTimer = setInterval(() => { if (imuBuf.length) { send({ type: "imu", samples: imuBuf }); imuBuf = []; } }, 20);
   };
   ws.onmessage = (e) => {
     const m = JSON.parse(e.data);
+    if (m.type === "busy") { alert(`已經有另一台手機（${m.active}）連著，同時只收一台：先在那台按停止`); return; }
     if (m.type === "pong") {
       const t1 = performance.now(), rtt = t1 - m.t0;
       minRtt = Math.min(minRtt, rtt);
@@ -160,6 +164,8 @@ async function start() {
 function stop() {
   running = false;
   sensors.forEach((s) => s.stop()); sensors = [];
+  if (motionHandler) { window.removeEventListener("devicemotion", motionHandler); motionHandler = null; }
+  clearInterval(imuTimer); imuTimer = null;
   if (stream) stream.getTracks().forEach((t) => t.stop());
   if (ws && ws.readyState === 1) ws.close();
   $("btn").textContent = "開始"; $("btn").classList.remove("stop");

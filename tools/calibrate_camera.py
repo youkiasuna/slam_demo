@@ -4,8 +4,11 @@
   pixi run python tools/calibrate_camera.py --images <資料夾>             # 已拍好的照片
   pixi run python tools/calibrate_camera.py --topic /camera/image_raw     # 手機串流中即時收集（phone_bridge 要在跑）
 
-即時收集時，偵測到棋盤格、且與已收集的姿態差夠多才收（避免收一堆幾乎相同的畫面）。
-拿著棋盤格（或拿手機對著螢幕上的棋盤格）在畫面各處、不同距離、不同傾斜角度慢慢移動。
+即時收集時，偵測到棋盤格、棋盤格靜止（和上一張的角點平均差 < --still-px）、且與已收集的姿態差夠多才收
+（避免收一堆幾乎相同的畫面；移動中的畫面有模糊與捲簾變形）。收到的畫面存在 --save-dir，可以用 --images 重算。
+拿著棋盤格（或拿手機對著螢幕上的棋盤格）在畫面各處、不同距離、不同傾斜角度移動，每個位置停 1 秒。
+計算時誤差特別大的視角（> 3 × 中位數且 > 1 px）一次剔除一張再重算，最多剔除 20%。
+2026-11-05 iPhone 11 第一次即時收集（沒有靜止條件）：40 張 rms 1.29 px（當時印的「最差一張 148 px」是每張誤差算錯，見 calibrate）。
 
 棋盤格：--cols / --rows 是「內角點」數（例如 10×7 格的棋盤是 9×6 內角點），--square 是格子邊長（公尺）。
 可以用 --make-board 產生一張 A4 棋盤格 PNG（300 dpi）列印；印好後實際量格子邊長再填 --square。
@@ -55,18 +58,36 @@ def calibrate(corners_list: list[np.ndarray], cols: int, rows: int, square: floa
     per_view = []
     for c, r, t in zip(corners_list, rvecs, tvecs):
         proj, _ = cv2.projectPoints(obj, r, t, k, dist)
-        per_view.append(float(np.sqrt(np.mean(np.sum((proj - c) ** 2, axis=2)))))
+        # 兩邊都攤平成 (N, 2)：cornerSubPix 回傳 (N, 2)、projectPoints 回傳 (N, 1, 2)，直接相減會廣播成 N×N（舊版 worst_view_px 因此錯）
+        per_view.append(float(np.sqrt(np.mean(np.sum((proj.reshape(-1, 2) - c.reshape(-1, 2)) ** 2, axis=1)))))
     return {"width": size[0], "height": size[1], "fx": float(k[0, 0]), "fy": float(k[1, 1]),
             "cx": float(k[0, 2]), "cy": float(k[1, 2]), "distortion": [float(v) for v in dist.ravel()[:5]],
-            "rms_px": float(rms), "views": len(corners_list), "worst_view_px": max(per_view)}
+            "rms_px": float(rms), "views": len(corners_list), "worst_view_px": max(per_view), "per_view_px": per_view}
+
+
+def calibrate_robust(corners_list: list[np.ndarray], cols: int, rows: int, square: float, size: tuple[int, int],
+                     max_drop: float = 0.2) -> dict:
+    """誤差特別大的視角（偵測錯、模糊、捲簾變形）一次剔除一張再重算：超過 max(3 × 中位數, 1 px) 才剔除，最多剔除 max_drop 比例。"""
+    keep = list(range(len(corners_list)))
+    while True:
+        res = calibrate([corners_list[i] for i in keep], cols, rows, square, size)
+        errs = np.array(res["per_view_px"])
+        worst = int(errs.argmax())
+        if errs[worst] <= max(3 * float(np.median(errs)), 1.0) or len(corners_list) - len(keep) + 1 > max_drop * len(corners_list):
+            break
+        keep.pop(worst)
+    res["dropped_views"] = sorted(set(range(len(corners_list))) - set(keep))
+    return res
 
 
 def from_images(folder: Path, cols: int, rows: int) -> tuple[list[np.ndarray], tuple[int, int]]:
     corners_list, size = [], None
     for path in sorted(p for p in folder.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg")):
-        gray = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
-        if gray is None:
+        img = cv2.imread(str(path))
+        if img is None:
             continue
+        # 和即時收集（from_topic）同一種灰階轉換：2026-11-05 平放在地上、很斜的棋盤格，這種轉換 11/11 張偵測得到，IMREAD_GRAYSCALE 只有 9/11
+        gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
         if size is None:
             size = (gray.shape[1], gray.shape[0])
         elif size != (gray.shape[1], gray.shape[0]):
@@ -79,7 +100,8 @@ def from_images(folder: Path, cols: int, rows: int) -> tuple[list[np.ndarray], t
     return corners_list, size
 
 
-def from_topic(topic: str, cols: int, rows: int, count: int, min_diff: float) -> tuple[list[np.ndarray], tuple[int, int]]:
+def from_topic(topic: str, cols: int, rows: int, count: int, min_diff: float, still_px: float = 1.0,
+               save_dir: Path | None = None) -> tuple[list[np.ndarray], tuple[int, int]]:
     import rclpy
     from sensor_msgs.msg import Image
 
@@ -87,7 +109,9 @@ def from_topic(topic: str, cols: int, rows: int, count: int, min_diff: float) ->
     node = rclpy.create_node("calibrate_camera")
     latest = {}
     node.create_subscription(Image, topic, lambda m: latest.__setitem__("msg", m), 2)
-    corners_list, sigs, size = [], [], None
+    corners_list, sigs, size, prev = [], [], None, None
+    if save_dir:
+        save_dir.mkdir(parents=True, exist_ok=True)
     print(f"從 {topic} 收集 {count} 張（Ctrl+C 提早結束並用目前收集到的計算）")
     try:
         while len(corners_list) < count:
@@ -99,13 +123,18 @@ def from_topic(topic: str, cols: int, rows: int, count: int, min_diff: float) ->
             gray = cv2.cvtColor(img.reshape(msg.height, msg.width, 3), cv2.COLOR_RGB2GRAY)
             size = (msg.width, msg.height)
             c = detect(gray, cols, rows)
-            if c is None:
+            still = c is not None and prev is not None and \
+                float(np.linalg.norm((c - prev).reshape(-1, 2), axis=1).mean()) < still_px
+            prev = c
+            if not still:
                 continue
             sig = pose_signature(c, *size)
             if sigs and min(np.linalg.norm(sig - s) for s in sigs) < min_diff:
                 continue
             corners_list.append(c)
             sigs.append(sig)
+            if save_dir:
+                cv2.imwrite(str(save_dir / f"view_{len(corners_list):02d}.png"), img.reshape(msg.height, msg.width, 3))
             print(f"  收集 {len(corners_list)}/{count}")
     except KeyboardInterrupt:
         pass
@@ -147,6 +176,8 @@ def main() -> int:
     parser.add_argument("--square", type=float, default=0.025, help="格子邊長（公尺）")
     parser.add_argument("--count", type=int, default=40)
     parser.add_argument("--min-diff", type=float, default=0.08, help="即時收集時與已收集姿態的最小差異")
+    parser.add_argument("--still-px", type=float, default=1.0, help="即時收集時棋盤格要靜止：和上一張的角點平均差（像素）")
+    parser.add_argument("--save-dir", type=Path, help="即時收集的畫面存這裡（預設 <--out 的資料夾>/<--out 檔名>_views）")
     parser.add_argument("--out", type=Path, default=ROOT / "phone" / "phone_camera.yaml")
     parser.add_argument("--make-board", type=Path, help="產生 A4 棋盤格 PNG 後結束")
     args = parser.parse_args()
@@ -156,19 +187,21 @@ def main() -> int:
     if args.images:
         corners_list, size = from_images(args.images, args.cols, args.rows)
     elif args.topic:
-        corners_list, size = from_topic(args.topic, args.cols, args.rows, args.count, args.min_diff)
+        save_dir = args.save_dir or args.out.parent / f"{args.out.stem}_views"
+        corners_list, size = from_topic(args.topic, args.cols, args.rows, args.count, args.min_diff, args.still_px, save_dir)
     else:
         parser.error("需要 --images 或 --topic")
     if len(corners_list) < 10:
         print(f"只有 {len(corners_list)} 張找到棋盤格，至少要 10 張", file=sys.stderr)
         return 1
-    result = calibrate(corners_list, args.cols, args.rows, args.square, size)
-    print(json.dumps(result, indent=2))
-    if result["rms_px"] > 1.0:
-        print("重投影誤差 > 1 px：檢查棋盤格是否平整、--square 是否正確、畫面是否模糊", file=sys.stderr)
+    result = calibrate_robust(corners_list, args.cols, args.rows, args.square, size)
+    print(json.dumps({k: v for k, v in result.items() if k != "per_view_px"}, indent=2))
+    print("各視角誤差（px）：", " ".join(f"{e:.2f}" for e in result["per_view_px"]))
+    if result["rms_px"] > 0.5:
+        print("重投影誤差 > 0.5 px（docs/HARDWARE.md 第 3 步的通過條件）：檢查棋盤格是否平整、畫面是否模糊", file=sys.stderr)
     cfg = yaml.safe_load(args.out.read_text(encoding="utf-8")) if args.out.exists() else {}
     cfg.update({k: result[k] for k in ("width", "height", "fx", "fy", "cx", "cy", "distortion")})
-    cfg["calibration"] = {"rms_px": round(result["rms_px"], 3), "views": result["views"]}
+    cfg["calibration"] = {"rms_px": round(result["rms_px"], 3), "views": result["views"], "dropped_views": len(result["dropped_views"])}
     args.out.write_text("# 手機相機內參（tools/calibrate_camera.py 產生）與相機 → IMU 外參\n"
                         + yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
     print(f"已寫入 {args.out}")

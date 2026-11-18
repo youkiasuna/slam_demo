@@ -22,10 +22,14 @@
 錄影一律用只錄影模式（手機也要開著串流，`run_real.sh` 會先檢查影像頻率）：
 
 ```bash
-ESP32_IP=<IP> RECORD_ONLY=1 RUN_NAME=<名字> pixi run bash scripts/run_real.sh
-# 另開終端遙控（ROS_DOMAIN_ID 和 run_real.sh 印的一樣）：
-pixi run python hw/teleop_key.py --topic /cmd_vel
+ESP32_IP=<IP> RECORD_ONLY=1 VIEW=0 RUN_NAME=<名字> pixi run bash scripts/run_real.sh
+# 另開終端遙控（pixi 啟動時會把 ROS_DOMAIN_ID 設回 61，要在 pixi 裡面用 env 設成 run_real.sh 的 70）：
+pixi run env ROS_DOMAIN_ID=70 python hw/teleop_key.py --topic /cmd_vel
+# 或網頁遙控（另一台裝置的瀏覽器開 http://<主機 IP>:8445；搖桿 / 鍵盤、車上手機的畫面、放開或斷線就停、同時只給一台開，070）：
+pixi run env ROS_DOMAIN_ID=70 python hw/teleop_web.py --topic /cmd_vel
 ```
+
+準備好要開車才啟動錄影：影像是原始 bgr8，約 0.7 GB / 分鐘（070 第一段 12 分鐘只有 87 秒在開，8.4 GB）。
 
 ## 1. IMU 軸向
 
@@ -61,6 +65,9 @@ pixi run python hw/calib_imu.py noise --run outputs/real/<run> --write
 ```
 
 - Allan 偏差：白雜訊密度很準（合成資料誤差 < 2%），random walk 20 分鐘的錄影約 ±20%。
+- 靜止錄影量不到馬達震動。070：TT 馬達開車時 IMU 的高頻雜訊（扣 0.5 s 移動平均的標準差）換算成密度，陀螺儀 0.0018–0.0056、
+  加速度 0.026–0.037，原本的初值（2.6e-4 / 1.2e-2）小了 7–20 / 2–3 倍，兩段實車錄影 OpenVINS 都發散；改成 3e-3 / 3e-2 後
+  路程 705 → 17.6 m。量完靜止的值後要和開車時的比較，取大的。
 - 建議值 = 估計 × 3（`--inflate`）。倍數沒有量測依據（靜止錄影量不到馬達震動），之後用實車錄影的 VIO 結果（第 6 步）再調。
 - `gravity_m_s2` 離 9.807 超過 0.15：加速度計零點偏，記下來告訴 Claude（OpenVINS 可以用 `OV_ACCEL_SCALE` 補比例）。
 
@@ -77,6 +84,9 @@ pixi run python hw/calib_imu.py noise --run outputs/real/<run> --write
 3. 沒有警告就加 `--write`。
 
 模擬驗證（更新紀錄 062）：模擬錄影找回 −2 ms / 俯仰 0.7°；把影像時間故意加 40 ms、減 100 ms，都找回到 1 ms 以內。
+
+實車（070）：一般開車的錄影（只有繞 z 軸轉）就能定時間差、俯仰與側傾（yaw 沿用）。兩段錄影各自算出 −40.5 / −46 ms、
+俯仰 −6.5° / −8.1°（相關 0.984、殘差 0.038 / 0.041 rad/s），手量的「沒有傾斜」其實往上仰約 7°。開頭很長的靜止錄影用 `--start` 跳過。
 
 ## 5. 編碼器（裝了以後）
 
@@ -114,6 +124,10 @@ pixi run python hw/calib_wheels.py track --run outputs/real/<run> --write
    同一組參數重跑結果就會差約 10%（模擬：同一份錄影 0.258 / 0.288 m），所以要用 2–3 份錄影的平均，差異小於 10% 的不算改善。
 4. 最好的組合填進 `car.yaml` 的 `openvins_set`（例如 `"up_msckf_sigma_px=2 zupt_max_disparity=1.0"`），實車與離線重播都會套用。
 
+單份錄影離線跑：`MANIFEST=<run>/car/car.json PLAY_START=<秒> pixi run bash scripts/run_openvins.sh outputs/real/<run> <標籤>`。
+`PLAY_START` 跳過開頭的靜止等待（留開車前幾秒靜止給初始化）；錄影裡的 `car/car.json` 是錄影當時的設定，第 1–5 步改過 `car.yaml`
+要用新的設定就先 `pixi run python hw/make_car_manifest.py --out <run>/car_新` 再給 `MANIFEST`（070 的做法）。
+
 注意：掃描用的是**目前的** `car.yaml`（第 1–5 步的結果會套到舊錄影上），只有相機內參沿用錄影當時的。
 改了 `imu.axes` 的話舊錄影不能用，要重錄。
 
@@ -129,7 +143,9 @@ pixi run -e depth python depth/distill/train.py train --out outputs/distill/stud
 DEPTH_STUDENT_CKPT=outputs/distill/student_real/best.pt ESP32_IP=<IP> pixi run bash scripts/run_real.sh
 ```
 
+實車錄影只匯出開車那段（`/cmd_vel` 有非零指令前後 3 秒，`export_frames.py --drive-only`，prepare.sh 對實車自動加），靜止等待的畫面幾乎一樣。
 實車沒有真值：訓練時的驗證是每 10 張取 1 張和老師比（和訓練幀相鄰），只能看有沒有學起來；
+要看實車上有沒有變好，留一段**不拿來訓練**的錄影比學生和老師（070 的兩段都拿去訓練了）；
 `depth/distill/eval_student.sh` 仍然只能在模擬的 seed 42 上測，實際效果看建圖與閉環。
 
 ## 7. 閉環

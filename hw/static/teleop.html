@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>車子遙控</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f6f7f9; --fg: #1d2330; --card: #fff; --accent: #2e6bd6; --muted: #667085; --pad: #e4e7ec; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #12151b; --fg: #e6e9ef; --card: #1c2029; --accent: #6c9cff; --muted: #9aa3b2; --pad: #2a303b; } }
+  body { margin: 0; padding: 16px; font-family: system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+  h1 { font-size: 1.2rem; margin: 0 0 12px; }
+  .wrap { max-width: 720px; margin: 0 auto; }
+  .card { background: var(--card); border-radius: 10px; padding: 12px; margin-bottom: 12px; }
+  .grid { display: grid; gap: 12px; grid-template-columns: 1fr; }
+  @media (min-width: 640px) { .grid { grid-template-columns: 1fr 1fr; } }
+  #cam { width: 100%; aspect-ratio: 4 / 3; border-radius: 8px; background: #000; object-fit: contain; display: block; }
+  #pad { position: relative; width: 100%; max-width: 280px; aspect-ratio: 1; margin: 0 auto; border-radius: 50%;
+         background: var(--pad); touch-action: none; user-select: none; -webkit-user-select: none; }
+  #knob { position: absolute; width: 30%; height: 30%; left: 35%; top: 35%; border-radius: 50%; background: var(--accent);
+          pointer-events: none; }
+  #pad .hint { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted);
+               font-size: 0.8rem; pointer-events: none; }
+  button { font-size: 1.2rem; padding: 14px 20px; border: 0; border-radius: 8px; background: #c2410c; color: #fff; width: 100%; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  td { padding: 4px 0; } td:last-child { text-align: right; }
+  label { display: block; margin: 8px 0 2px; font-size: 0.9rem; }
+  input[type=range] { width: 100%; }
+  .muted { color: var(--muted); font-size: 0.85rem; }
+  .bad { color: #c2410c; }
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>車子遙控</h1>
+<div class="grid">
+  <div class="card">
+    <img id="cam" alt="車上手機的畫面">
+    <p class="muted" id="camNote">等待畫面…</p>
+  </div>
+  <div class="card">
+    <div id="pad"><div class="hint">按住拖曳：上前進、左右轉彎</div><div id="knob"></div></div>
+    <p class="muted">鍵盤：W / S 或 ↑ / ↓ 前後、A / D 或 ← / → 轉彎、空白鍵停車。放開就停。</p>
+    <button id="stop">停車</button>
+  </div>
+</div>
+<div class="card">
+  <label>最高速度 <span id="vVal"></span> m/s</label>
+  <input id="vMax" type="range" min="0.05" max="0.25" step="0.01" value="0.25">
+  <label>最高轉速 <span id="wVal"></span> rad/s</label>
+  <input id="wMax" type="range" min="0.1" max="0.8" step="0.05" value="0.5">
+  <table>
+    <tr><td>連線</td><td id="sConn">未連線</td></tr>
+    <tr><td>發布到</td><td id="sTopic">—</td></tr>
+    <tr><td>送出（v, w）</td><td id="sCmd">0.00, 0.00</td></tr>
+  </table>
+</div>
+</div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let ws = null, joy = null, keys = new Set(), lastSent = [0, 0], camUrl = null;
+
+function connect() {
+  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.binaryType = "blob";
+  ws.onopen = () => { $("sConn").textContent = "已連線"; $("sConn").className = ""; };
+  ws.onclose = () => { $("sConn").textContent = "已斷線，3 秒後重連"; $("sConn").className = "bad"; setTimeout(connect, 3000); };
+  ws.onmessage = (e) => {
+    if (typeof e.data !== "string") {   // 車上手機的畫面（JPEG）
+      const url = URL.createObjectURL(e.data);
+      $("cam").src = url; if (camUrl) URL.revokeObjectURL(camUrl); camUrl = url;
+      $("camNote").textContent = "車上手機的畫面（約 5 Hz、有延遲，只當參考）";
+      return;
+    }
+    const m = JSON.parse(e.data);
+    if (m.type === "hello") {
+      $("sTopic").textContent = m.topic;
+      $("vMax").max = m.max_v; $("wMax").max = m.max_w;
+      if (+$("vMax").value > m.max_v) $("vMax").value = m.max_v;
+      if (+$("wMax").value > m.max_w) $("wMax").value = m.max_w;
+      showLimits();
+      if (!m.preview) $("camNote").textContent = "伺服器沒有開畫面（--preview-hz 0）";
+    } else if (m.type === "busy") {
+      alert(`另一台裝置（${m.active}）正在開車，同時只給一台開`);
+    }
+  };
+}
+
+function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+function showLimits() { $("vVal").textContent = (+$("vMax").value).toFixed(2); $("wVal").textContent = (+$("wMax").value).toFixed(2); }
+$("vMax").oninput = showLimits; $("wMax").oninput = showLimits; showLimits();
+
+// 搖桿：上下 → 線速度、左右 → 角速度（左轉為正）
+const pad = $("pad"), knob = $("knob");
+function moveKnob(x, y) { knob.style.left = `${35 + 35 * x}%`; knob.style.top = `${35 + 35 * y}%`; }
+function padPos(e) {
+  const r = pad.getBoundingClientRect();
+  let x = (e.clientX - r.left) / r.width * 2 - 1, y = (e.clientY - r.top) / r.height * 2 - 1;
+  const n = Math.hypot(x, y); if (n > 1) { x /= n; y /= n; }
+  return [x, y];
+}
+pad.addEventListener("pointerdown", (e) => { pad.setPointerCapture(e.pointerId); joy = padPos(e); moveKnob(...joy); });
+pad.addEventListener("pointermove", (e) => { if (joy) { joy = padPos(e); moveKnob(...joy); } });
+const release = () => { joy = null; moveKnob(0, 0); };
+pad.addEventListener("pointerup", release); pad.addEventListener("pointercancel", release);
+
+const KEYMAP = { w: [1, 0], s: [-1, 0], a: [0, 1], d: [0, -1], ArrowUp: [1, 0], ArrowDown: [-1, 0], ArrowLeft: [0, 1], ArrowRight: [0, -1] };
+addEventListener("keydown", (e) => {
+  if (e.key === " ") { stopNow(); e.preventDefault(); return; }
+  const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  if (KEYMAP[k]) { keys.add(k); e.preventDefault(); }
+});
+addEventListener("keyup", (e) => keys.delete(e.key.length === 1 ? e.key.toLowerCase() : e.key));
+addEventListener("blur", () => { keys.clear(); release(); stopNow(); });
+document.addEventListener("visibilitychange", () => { if (document.hidden) { keys.clear(); release(); stopNow(); } });
+
+function stopNow() { release(); keys.clear(); send({ type: "stop" }); lastSent = [0, 0]; $("sCmd").textContent = "0.00, 0.00"; }
+$("stop").onclick = stopNow;
+
+// 每 100 ms 送一次；放開後送一次 0（伺服器 0.5 秒沒收到也會自己停）
+setInterval(() => {
+  const vMax = +$("vMax").value, wMax = +$("wMax").value;
+  let lin = 0, ang = 0;
+  if (joy) { lin = -joy[1]; ang = -joy[0]; }
+  else for (const k of keys) { lin += KEYMAP[k][0]; ang += KEYMAP[k][1]; }
+  lin = Math.max(-1, Math.min(1, lin)); ang = Math.max(-1, Math.min(1, ang));
+  const v = lin * vMax, w = ang * wMax;
+  if (v !== 0 || w !== 0 || lastSent[0] !== 0 || lastSent[1] !== 0) {
+    send({ type: "cmd", v, w }); lastSent = [v, w];
+    $("sCmd").textContent = `${v.toFixed(2)}, ${w.toFixed(2)}`;
+  }
+}, 100);
+
+connect();
+</script>
+</body>
+</html>

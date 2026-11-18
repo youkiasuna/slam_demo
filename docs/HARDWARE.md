@@ -50,8 +50,12 @@
    ```bash
    pixi run python tools/calibrate_camera.py --topic /camera/image_raw --square <實測邊長 m>
    ```
-   棋盤格在畫面各處、不同距離與傾斜角度慢慢移動，收滿 40 張自動計算，結果寫進 `phone/phone_camera.yaml`。
+   棋盤格在畫面各處、不同距離與傾斜角度移動，**每個位置停 1 秒**（只收靜止的畫面，`--still-px`），收滿 40 張自動計算，
+   結果寫進 `phone/phone_camera.yaml`；收到的畫面存在 `--save-dir`，可以用 `--images <資料夾>` 重算（合併幾次收集也行）。
    通過條件：重投影誤差（rms_px）< 0.5 px。
+   - 手機裝在車上時鏡頭很低（070：離地 12 cm），棋盤格拿在空中只會出現在畫面上半部；畫面下半部要把貼在硬板上的棋盤格
+     **平放或斜靠在車前地上 25–40 cm**。070 只用上半部 40 張時 fx 偏高 3%、cy 偏 22 px（交叉驗證看得出來），補地上 15 張後才定下來。
+   - 紙要貼在硬板上：070 有一組捏著紙邊拍的（紙會彎）算出的 fx 差 5–7%。
 
 ## 4. 相機與 IMU 外參、時間差
 
@@ -66,7 +70,9 @@ ESP32_IP=<IP> RECORD_ONLY=1 pixi run bash scripts/run_real.sh
 ```
 
 - 手機 Chrome 開終端印出的 https 網址、按開始；`topic_check.json` 要通過（影像 ≥ 10 Hz、IMU ≥ 150 Hz）。
-- 另開終端遙控（`export ROS_DOMAIN_ID=70`；`pixi run python hw/teleop_key.py --topic /cmd_vel`）：先靜止 2 秒，
+- 另開終端遙控（`pixi run env ROS_DOMAIN_ID=70 python hw/teleop_key.py --topic /cmd_vel`；pixi 啟動時會把 ROS_DOMAIN_ID 設回 61，
+  先 `export` 再 `pixi run` 沒有用，070）或網頁遙控（`pixi run env ROS_DOMAIN_ID=70 python hw/teleop_web.py --topic /cmd_vel`，
+  另一台裝置的瀏覽器開 `http://<主機 IP>:8445`：搖桿 / 鍵盤、車上手機的畫面、放開就停）：先靜止 2 秒，
   再繞房間一圈（低速，但一直加減速、轉彎，見第 6 步第 2 點）、回到出發點同一個方向停 3 秒。Ctrl+C 結束，資料在 `outputs/real/real_<時間>/bag`。
 - 回來後離線跑 OpenVINS（看到 `car/car.json` 就當實車錄影：沒有真值，改報路程和終點離出發點多遠）：
   ```bash
@@ -76,7 +82,7 @@ ESP32_IP=<IP> RECORD_ONLY=1 pixi run bash scripts/run_real.sh
   路程要用捲尺量的實際距離比（尺度）。加了編碼器以後再加 `OV_WHEEL=1`（直接用錄到的 `/wheel/odom`）比較。
 
 沒有硬體時可以空跑整條流程：`FAKE_ESP32=1 RECORD_ONLY=1 PHONE_PORT=8444 pixi run bash scripts/run_real.sh`，
-另開終端 `ROS_DOMAIN_ID=70 pixi run python tools/phone_e2e_check.py --url wss://127.0.0.1:8444/ws --seconds 30` 模擬手機。
+另開終端 `pixi run env ROS_DOMAIN_ID=70 python tools/phone_e2e_check.py --url wss://127.0.0.1:8444/ws --seconds 30` 模擬手機。
 
 ## 6. 建圖圈 + 導航（有人在旁監督）
 

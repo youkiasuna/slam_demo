@@ -1,0 +1,188 @@
+"""網頁遙控（更新紀錄 070）：瀏覽器開 http://<電腦 IP>:8445，用虛擬搖桿或鍵盤開車，同時看手機鏡頭的即時畫面。
+
+和 hw/teleop_key.py 一樣發布 Twist 到 --topic：預設 /cmd_vel_safe（經過 vio_guard），只錄影模式（RECORD_ONLY=1）給 /cmd_vel。
+手機夾在車上，所以這個網頁是給另一台裝置（電腦、另一支手機）開的；不需要相機權限，用 http 就好。
+
+安全：
+  - 網頁按住搖桿 / 按鍵時每 100 ms 送一次指令；伺服器 --deadman-s 內沒收到新指令就送 0，網頁斷線也立刻送 0
+  - 同時只給一台裝置開車：別的 IP 連進來會被拒絕（網頁顯示原因），同一個 IP 重連就取代舊連線
+  - 速度限制在 --max-v / --max-w 以內（網頁的滑桿只能調低）
+
+畫面：訂閱 /camera/image_raw，縮成 320×240、JPEG 傳給網頁（--preview-hz，0 表示不傳）。
+
+  pixi run python hw/teleop_web.py [--topic /cmd_vel_safe] [--port 8445] [--max-v 0.25] [--max-w 0.8]
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+from aiohttp import WSMsgType, web
+
+HERE = Path(__file__).resolve().parent
+
+
+class DriveState:
+    """網頁送來的 (v, w)：限制在最高速度內，deadman_s 內沒有新指令就歸 0。"""
+
+    def __init__(self, max_v: float, max_w: float, deadman_s: float = 0.5):
+        self.max_v, self.max_w, self.deadman = max_v, max_w, deadman_s
+        self.v = self.w = 0.0
+        self.t = -1e9
+
+    def set(self, v: float, w: float, now: float) -> None:
+        self.v = max(-self.max_v, min(self.max_v, float(v)))
+        self.w = max(-self.max_w, min(self.max_w, float(w)))
+        self.t = now
+
+    def stop(self) -> None:
+        self.v = self.w = 0.0
+
+    def command(self, now: float) -> tuple[float, float]:
+        if now - self.t > self.deadman:
+            self.stop()
+        return self.v, self.w
+
+
+class TeleopWeb:
+    def __init__(self, node, topic: str, max_v: float, max_w: float, deadman_s: float = 0.5, preview_hz: float = 5.0):
+        from geometry_msgs.msg import Twist
+        from sensor_msgs.msg import Image
+        self.Twist = Twist
+        self.node = node
+        self.pub = node.create_publisher(Twist, topic, 10)
+        self.topic = topic
+        self.state = DriveState(max_v, max_w, deadman_s)
+        self.preview_hz = preview_hz
+        self.active = None      # (WebSocketResponse, IP)：目前開車的網頁
+        self.frame = None       # 最新的 /camera/image_raw（rclpy 執行緒寫入）
+        self.frame_seq = 0
+        if preview_hz > 0:
+            node.create_subscription(Image, "/camera/image_raw", self.on_image, 2)
+
+    def on_image(self, msg) -> None:
+        self.frame, self.frame_seq = msg, self.frame_seq + 1
+
+    def admit(self, remote: str) -> str:
+        """新連線怎麼處理：new（沒有人在開）、replace（同一個 IP 重連）、reject（別台裝置正在開）。"""
+        if self.active is None:
+            return "new"
+        return "replace" if self.active[1] == remote else "reject"
+
+    def publish(self, now: float) -> tuple[float, float]:
+        v, w = self.state.command(now)
+        msg = self.Twist()
+        msg.linear.x, msg.angular.z = v, w
+        self.pub.publish(msg)
+        return v, w
+
+    async def websocket(self, request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(heartbeat=2.0)   # 網頁沒回應 2 秒就當斷線（手機鎖螢幕、WiFi 斷）
+        await ws.prepare(request)
+        action = self.admit(request.remote)
+        if action == "reject":
+            self.node.get_logger().warn(f"拒絕 {request.remote}：{self.active[1]} 正在開車")
+            await ws.send_str(json.dumps({"type": "busy", "active": self.active[1]}))
+            await ws.close()
+            return ws
+        if action == "replace":
+            await self.active[0].close()
+        self.active = (ws, request.remote)
+        self.state.stop()
+        self.node.get_logger().info(f"遙控網頁已連線：{request.remote}")
+        await ws.send_str(json.dumps({"type": "hello", "topic": self.topic, "max_v": self.state.max_v,
+                                      "max_w": self.state.max_w, "preview": self.preview_hz > 0}))
+        try:
+            async for msg in ws:
+                if msg.type != WSMsgType.TEXT:
+                    continue
+                m = json.loads(msg.data)
+                if m.get("type") == "cmd":
+                    self.state.set(m.get("v", 0.0), m.get("w", 0.0), time.monotonic())
+                elif m.get("type") == "stop":
+                    self.state.stop()
+        finally:
+            if self.active and self.active[0] is ws:
+                self.active = None
+                self.state.stop()
+                self.publish(time.monotonic())
+            self.node.get_logger().info(f"遙控網頁已斷線：{request.remote}（已停車）")
+        return ws
+
+    async def publish_loop(self, rate_hz: float = 20.0) -> None:
+        while True:
+            self.publish(time.monotonic())
+            await asyncio.sleep(1.0 / rate_hz)
+
+    async def preview_loop(self) -> None:
+        import cv2
+        import numpy as np
+        last = 0
+        while True:
+            await asyncio.sleep(1.0 / self.preview_hz)
+            msg, seq = self.frame, self.frame_seq
+            if self.active is None or msg is None or seq == last:
+                continue
+            last = seq
+            img = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step)[:, : msg.width * 3].reshape(msg.height, msg.width, 3)
+            ok, jpg = cv2.imencode(".jpg", cv2.resize(img, (320, 240)), [cv2.IMWRITE_JPEG_QUALITY, 60])
+            if ok and self.active is not None:
+                try:
+                    await self.active[0].send_bytes(jpg.tobytes())
+                except ConnectionResetError:
+                    pass
+
+
+def local_ips() -> list[str]:
+    out = subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
+    return [ip for ip in out if ":" not in ip] or ["127.0.0.1"]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--topic", default="/cmd_vel_safe")
+    parser.add_argument("--port", type=int, default=8445)
+    parser.add_argument("--max-v", type=float, default=0.25, help="m/s")
+    parser.add_argument("--max-w", type=float, default=0.8, help="rad/s")
+    parser.add_argument("--deadman-s", type=float, default=0.5)
+    parser.add_argument("--preview-hz", type=float, default=5.0, help="傳給網頁的畫面頻率，0 表示不傳")
+    args = parser.parse_args()
+
+    import rclpy
+    rclpy.init()
+    node = rclpy.create_node("teleop_web")
+    teleop = TeleopWeb(node, args.topic, args.max_v, args.max_w, args.deadman_s, args.preview_hz)
+    threading.Thread(target=rclpy.spin, args=(node,), daemon=True).start()   # 收畫面；發布在 asyncio 這邊
+    app = web.Application()
+    app.router.add_get("/", lambda r: web.FileResponse(HERE / "static" / "teleop.html"))
+    app.router.add_get("/ws", teleop.websocket)
+    for ip in local_ips():
+        node.get_logger().info(f"遙控網頁：http://{ip}:{args.port}（發布到 {args.topic}）")
+
+    async def run() -> None:
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "0.0.0.0", args.port).start()
+        tasks = [teleop.publish_loop()] + ([teleop.preview_loop()] if args.preview_hz > 0 else [])
+        await asyncio.gather(*tasks)
+
+    try:
+        asyncio.run(run())
+    except KeyboardInterrupt:
+        pass
+    finally:
+        teleop.state.stop()
+        teleop.publish(time.monotonic())
+        node.destroy_node()
+        rclpy.try_shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

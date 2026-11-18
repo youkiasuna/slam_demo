@@ -11,6 +11,12 @@
 
 時間同步：手機每 500 ms 送一次往返量測，取最近 30 秒內往返最短的樣本估計「電腦時鐘 − 手機時鐘」。
 影像與 IMU 都用手機同一個時鐘標時間，所以兩者之間只剩固定延遲，可由 OpenVINS 的時間偏移估計吸收。
+每次連線重新同步（不同手機的時鐘不同）。
+
+同時只收一台手機：別的 IP 再連進來會被拒絕（網頁顯示原因），同一個 IP 重連就取代舊連線（舊的可能已經斷了還沒發現）。
+2026-11-05 實測兩台同時連時，兩台的影像混在一起、時鐘樣本互相干擾，後連的那台 2220 筆被當成時間倒退丟掉。
+影像大小：給 --expect-size（run_real.sh 用 car.yaml 的相機解析度）或這次連線第一張決定，之後大小不同的影像丟掉
+（手機轉向時瀏覽器會改成直的畫面，錄影裡混兩種大小 OpenVINS 不能用）。
 
 用法：python phone/phone_bridge.py --port 8443 ，手機 Chrome 開 https://<電腦IP>:8443
 （自簽憑證，第一次要按「繼續前往」）
@@ -99,7 +105,7 @@ def local_ips() -> list[str]:
 
 
 class PhoneBridge:
-    def __init__(self, node, camera_cfg: dict, imu_topic: str = "/imu/data"):
+    def __init__(self, node, camera_cfg: dict, imu_topic: str = "/imu/data", expect_size: tuple[int, int] | None = None):
         self.node = node
         self.cfg = camera_cfg
         self.model = None   # 第一張影像決定解析度後建立
@@ -109,7 +115,10 @@ class PhoneBridge:
         self.sync = ClockSync()
         self.last_imu_t = -math.inf
         self.last_frame_t = -math.inf
-        self.stats = {"frames": 0, "imu": 0, "dropped_before_sync": 0, "out_of_order": 0}
+        self.stats = {"frames": 0, "imu": 0, "dropped_before_sync": 0, "out_of_order": 0, "wrong_size": 0, "rejected": 0}
+        self.expect_size = expect_size
+        self.size = None      # 這次連線的影像大小
+        self.active = None    # (WebSocketResponse, IP)：目前連線的手機
 
     def camera_info(self, width: int, height: int, stamp) -> CameraInfo:
         info = CameraInfo()
@@ -132,6 +141,14 @@ class PhoneBridge:
         if not self.sync.ready:
             self.stats["dropped_before_sync"] += 1
             return
+        want = self.expect_size or self.size
+        if want and (width, height) != want:
+            self.stats["wrong_size"] += 1
+            if self.stats["wrong_size"] % 50 == 1:
+                self.node.get_logger().warn(f"影像 {width}×{height}，要 {want[0]}×{want[1]}，丟掉"
+                                            "（手機轉向了：轉回橫向後按停止再開始）")
+            return
+        self.size = (width, height)
         t = self.sync.to_host(t_ms)
         if t <= self.last_frame_t:
             self.stats["out_of_order"] += 1
@@ -171,10 +188,35 @@ class PhoneBridge:
             self.imu_pub.publish(msg)
             self.stats["imu"] += 1
 
+    def admit(self, remote: str) -> str:
+        """新連線怎麼處理：new（沒有手機連著）、replace（同一個 IP 重連）、reject（別台手機已經連著）。"""
+        if self.active is None:
+            return "new"
+        return "replace" if self.active[1] == remote else "reject"
+
     async def websocket(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(max_msg_size=8 * 1024 * 1024)
         await ws.prepare(request)
+        action = self.admit(request.remote)
+        if action == "reject":
+            self.stats["rejected"] += 1
+            self.node.get_logger().warn(f"拒絕 {request.remote}：{self.active[1]} 已經連著（同時只收一台手機）")
+            await ws.send_str(json.dumps({"type": "busy", "active": self.active[1]}))
+            await ws.close()
+            return ws
+        if action == "replace":
+            await self.active[0].close()
+        self.active, self.sync, self.size = (ws, request.remote), ClockSync(), None
         self.node.get_logger().info(f"手機已連線：{request.remote}")
+        try:
+            await self.receive(ws)
+        finally:
+            if self.active and self.active[0] is ws:
+                self.active = None
+        self.node.get_logger().info(f"手機已斷線；統計 {self.stats}")
+        return ws
+
+    async def receive(self, ws: web.WebSocketResponse) -> None:
         async for msg in ws:
             if msg.type == WSMsgType.BINARY:
                 self.on_frame(msg.data)
@@ -189,8 +231,6 @@ class PhoneBridge:
                     self.on_imu(m["samples"])
                 elif kind == "hello":
                     self.node.get_logger().info(f"手機資訊：{json.dumps(m, ensure_ascii=False)}")
-        self.node.get_logger().info(f"手機已斷線；統計 {self.stats}")
-        return ws
 
     async def status(self, request: web.Request) -> web.Response:
         body = dict(self.stats)
@@ -219,11 +259,13 @@ def main() -> int:
     parser.add_argument("--cert-dir", type=Path, default=HERE / "certs")
     parser.add_argument("--no-tls", action="store_true", help="只用於本機測試；手機瀏覽器需要 HTTPS 才能開相機")
     parser.add_argument("--imu-topic", default="/imu/data", help="手機 IMU 的話題；IMU 用 ESP32 的 MPU6050 時給 /phone/imu")
+    parser.add_argument("--expect-size", default="", help="只收這個大小的影像，例如 640x480（run_real.sh 用 car.yaml 的相機解析度）")
     args = parser.parse_args()
+    expect = tuple(int(v) for v in args.expect_size.lower().split("x")) if args.expect_size else None
     cfg = yaml.safe_load(args.camera_config.read_text(encoding="utf-8")) if args.camera_config.exists() else {}
     rclpy.init()
     node = rclpy.create_node("phone_bridge")
-    bridge = PhoneBridge(node, cfg or {}, args.imu_topic)
+    bridge = PhoneBridge(node, cfg or {}, args.imu_topic, expect)
     app = web.Application()
     app.router.add_get("/", lambda r: web.FileResponse(HERE / "static" / "index.html"))
     app.router.add_get("/ws", bridge.websocket)

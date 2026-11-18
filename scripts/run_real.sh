@@ -64,6 +64,7 @@ start esp32.log python hw/esp32_bridge.py --ros-args -p esp32_ip:="$ESP32_IP" \
   -p wheel_radius:="$(jget "m['wheel_radius']")" -p counts_per_rev:="$(jget "m['encoder'].get('counts_per_rev', 1320)")" \
   -p wheel_window_s:="$(jget "m['encoder'].get('window_s', 0.1)")"
 start phone.log python phone/phone_bridge.py --port "${PHONE_PORT:-8443}" --imu-topic /phone/imu \
+  --expect-size "$(jget "m['camera']['width']")x$(jget "m['camera']['height']")" \
   --camera-config "$ROOT/$(python -c "import yaml;print(yaml.safe_load(open('${CAR:-$ROOT/hw/car.yaml}'))['camera']['calibration'])")"
 start rsp.log ros2 run robot_state_publisher robot_state_publisher --ros-args -p robot_description:="$(< "$RUN/car/car.urdf")"
 echo "手機 Chrome 開 phone.log 裡的 https 網址（$(grep -m1 -o 'https://[^ ]*' "$RUN/phone.log" 2>/dev/null || echo "https://<這台主機 IP>:${PHONE_PORT:-8443}")），按開始"
@@ -75,7 +76,9 @@ BAG_TOPICS=(/imu/data /phone/imu /camera/image_raw /camera/camera_info /cmd_vel 
 if [[ "$RECORD_ONLY" == 1 ]]; then
   # 只錄感測器：遙控直接發 /cmd_vel（沒有 vio_guard）。回來後離線：MANIFEST=$RUN/car/car.json bash scripts/run_openvins.sh $RUN
   start record.log ros2 bag record -s mcap --storage-preset-profile zstd_fast -o "$RUN/bag" "${BAG_TOPICS[@]}"
-  echo "錄影中。另開終端遙控：pixi run python hw/teleop_key.py --topic /cmd_vel （REAL_DOMAIN_ID 要一樣：export ROS_DOMAIN_ID=$ROS_DOMAIN_ID）"
+  # pixi 啟動時會把 ROS_DOMAIN_ID 設回 61（pixi.toml activation），所以要在 pixi 裡面用 env 設（070）
+  echo "錄影中。另開終端遙控：pixi run env ROS_DOMAIN_ID=$ROS_DOMAIN_ID python hw/teleop_key.py --topic /cmd_vel"
+  echo "  或網頁遙控：pixi run env ROS_DOMAIN_ID=$ROS_DOMAIN_ID python hw/teleop_web.py --topic /cmd_vel ，瀏覽器開 http://<這台主機 IP>:8445"
   echo "Ctrl+C 結束"
   while true; do sleep 1; done
 fi
@@ -118,7 +121,7 @@ fi
 
 # --- 建圖圈（人工遙控）-------------------------------------------------------
 echo
-echo "建圖圈：車子靜止 2 秒讓 VIO 初始化後，另開終端遙控（export ROS_DOMAIN_ID=$ROS_DOMAIN_ID; pixi run python hw/teleop_key.py）"
+echo "建圖圈：車子靜止 2 秒讓 VIO 初始化後，另開終端遙控（pixi run env ROS_DOMAIN_ID=$ROS_DOMAIN_ID python hw/teleop_key.py；或 hw/teleop_web.py）"
 echo "  慢慢沿房間繞一圈（不要原地快轉），回到出發點、朝出發時的方向停好，再回到這裡按 Enter"
 read -r _
 if [[ "$RELOC" == 1 && "$LOOP" == 1 ]]; then

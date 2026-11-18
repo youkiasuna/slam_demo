@@ -5,6 +5,7 @@
 # 實車錄影（run_real.sh RECORD_ONLY=1，更新紀錄 060）：MANIFEST=<run>/car/car.json（沒有 world.json 時自動用它）。
 #   沒有真值：不算 ATE，改報路程與終點離出發點的距離（建圖圈回到出發點時就是漂移）；OV_WHEEL=1 直接用錄到的 /wheel/odom（ESP32）。
 # 環境變數 OV_SET="key=value key=value" 可臨時覆蓋設定。
+# PLAY_START=<秒>：從錄影第幾秒開始播（實車錄影前面常有一大段靜止等待，OpenVINS 初始化只需要開車前幾秒靜止，070）。
 # OV_STEREO=1：用錄影裡的雙目（cam0 + cam1，場景要用 STEREO_BASELINE 錄，更新紀錄 056）。
 # OV_DEGRADE=phone：影像先經過 tools/camera_degrade.py 變成像手機拍的（捲簾快門、動態模糊、雜訊、JPEG、時間偏移與抖動，
 #   更新紀錄 061）；可再加覆蓋，例如 OV_DEGRADE="phone readout_s=0 jpeg=0"。
@@ -18,6 +19,7 @@ RUN="$(cd "${1:?需要 run 目錄}" && pwd)"
 LABEL="${2:-openvins}"
 OUT="$RUN/slam/$LABEL"
 RATE="${PLAY_RATE:-1.0}"
+START="${PLAY_START:-0}"
 mkdir -p "$OUT"
 MANIFEST="${MANIFEST:-$RUN/world.json}"
 [[ -f "$MANIFEST" || ! -f "$RUN/car/car.json" ]] || MANIFEST="$RUN/car/car.json"
@@ -111,7 +113,7 @@ PIDS+=("$SLAMBAG")
 sleep 3
 
 start_wall=$(date +%s.%N)
-ros2 bag play "$RUN/bag" --clock "${PLAY_CLOCK_HZ:-200}" --rate "$RATE" \
+ros2 bag play "$RUN/bag" --clock "${PLAY_CLOCK_HZ:-200}" --rate "$RATE" --start-offset "$START" \
   --topics "${play_topics[@]}" "${play_remap[@]}" >"$OUT/play.log" 2>&1
 end_wall=$(date +%s.%N)
 sleep 2
