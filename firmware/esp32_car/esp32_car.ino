@@ -58,7 +58,7 @@ struct ImuSample {
 struct ImuPacket {        // 'I'
   char type;
   uint8_t count;
-  uint8_t flags;          // bit0 watchdog 停車中、bit1 急停、bit2 有 I2C 錯誤
+  uint8_t flags;          // bit0 watchdog 停車中、bit1 急停、bit2 有 I2C 錯誤、bit3 一秒內重新初始化過 MPU6050
   uint8_t reserved;
   uint32_t seq;
   ImuSample samples[IMU_BATCH];
@@ -102,6 +102,11 @@ volatile uint64_t imu_ready_us = 0;
 ImuPacket imu_packet;
 uint32_t imu_seq = 0;
 bool i2c_error = false;
+// MPU6050 停了就重新初始化（2026-11-18 實車：資料就緒中斷不再來、ESP32 照常回應，以前只能重開機）。200 Hz 時 100 ms 沒資料就算停了
+const uint32_t IMU_STALL_MS = 100;
+uint32_t last_imu_ms = 0;
+uint32_t imu_reinit_until_ms = 0;
+uint16_t imu_reinit_count = 0;
 
 uint32_t last_cmd_ms = 0;
 bool stopped_by_watchdog = true;
@@ -264,7 +269,8 @@ void handle_udp() {
 
 void send_imu_batch() {
   imu_packet.type = 'I';
-  imu_packet.flags = (stopped_by_watchdog ? 1 : 0) | (estop_active() ? 2 : 0) | (i2c_error ? 4 : 0);
+  imu_packet.flags = (stopped_by_watchdog ? 1 : 0) | (estop_active() ? 2 : 0) | (i2c_error ? 4 : 0) |
+                     ((int32_t)(imu_reinit_until_ms - millis()) > 0 ? 8 : 0);
   imu_packet.seq = imu_seq++;
   if (host_port != 0) {
     udp.beginPacket(host_ip, host_port);
@@ -291,6 +297,7 @@ void setup() {
   }
   pinMode(MPU_INT, INPUT);
   attachInterrupt(digitalPinToInterrupt(MPU_INT), on_mpu_int, RISING);
+  last_imu_ms = millis();
 #if USE_ENCODERS
   if (!encoder_init(&enc_unit[0], ENC_L_A, ENC_L_B) || !encoder_init(&enc_unit[1], ENC_R_A, ENC_R_B)) {
     Serial.println("編碼器（PCNT）初始化失敗");
@@ -319,10 +326,21 @@ void loop() {
     ImuSample &s = imu_packet.samples[imu_packet.count];
     if (mpu_read(s)) {
       s.t_us = t;
+      last_imu_ms = millis();
       if (++imu_packet.count == IMU_BATCH) send_imu_batch();
     } else {
       i2c_error = true;
     }
+  }
+  if (millis() - last_imu_ms > IMU_STALL_MS) {   // I2C 也一起重開（SDA 卡住時只重設 MPU6050 沒用）
+    Wire.end();
+    Wire.begin(I2C_SDA, I2C_SCL, 400000);
+    bool ok = mpu_init();
+    imu_reinit_count++;
+    Serial.printf("MPU6050 %lu ms 沒有資料，重新初始化（第 %u 次）：%s\n", (unsigned long)(millis() - last_imu_ms),
+                  imu_reinit_count, ok ? "成功" : "失敗，稍後再試");
+    imu_reinit_until_ms = millis() + 1000;
+    last_imu_ms = millis();
   }
   handle_udp();
 #if USE_ENCODERS

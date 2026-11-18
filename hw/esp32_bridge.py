@@ -38,7 +38,7 @@ WHEEL = struct.Struct("<c3xIQii")
 ACCEL_LSB_PER_G = 8192.0        # ±4 g
 GYRO_LSB_PER_DPS = 65.5         # ±500 °/s
 GRAVITY = 9.80665
-FLAG_NAMES = {1: "watchdog 停車", 2: "急停", 4: "I2C 錯誤"}
+FLAG_NAMES = {1: "watchdog 停車", 2: "急停", 4: "I2C 錯誤", 8: "MPU6050 重新初始化"}   # 8：韌體偵測到 IMU 停了、自己重新初始化（070）
 
 
 def parse_imu_packet(data: bytes) -> tuple[int, int, list[tuple[int, tuple[float, float, float], tuple[float, float, float]]]]:
@@ -193,7 +193,7 @@ def main() -> int:
             self.cmd = (0.0, 0.0)
             self.cmd_time = 0.0
             self.last_imu_seq = None
-            self.stats = {"imu": 0, "lost_packets": 0, "flags": 0}
+            self.stats = {"imu": 0, "lost_packets": 0, "flags": 0, "imu_reinit": 0}
             self.imu_pub = self.create_publisher(Imu, "/imu/data", 200)
             self.wheel_pub = self.create_publisher(Odometry, "/wheel/odom", 20)
             self.ticks_pub = self.create_publisher(JointState, "/wheel/ticks", 20)   # 原始累計脈衝，給 hw/calib_wheels.py（062）
@@ -265,6 +265,8 @@ def main() -> int:
             self.last_imu_seq = seq
             if flags & 6:
                 self.stats["flags"] += 1
+            if flags & 8:
+                self.stats["imu_reinit"] += 1
             for t_us, a, w in samples:
                 msg = Imu()
                 msg.header.stamp = ros_stamp(self.sync.to_host(t_us * 1e-6))
@@ -282,7 +284,11 @@ def main() -> int:
             wheel = f"、輪速 {self.stats['wheel'] / 5.0:.0f} Hz" if self.stats.get("wheel") else ""
             self.get_logger().info(f"IMU {self.stats['imu'] / 5.0:.0f} Hz、遺失封包 {self.stats['lost_packets']}、"
                                    f"異常旗標 {self.stats['flags']}、最短往返 {self.sync.min_rtt * 1e3:.1f} ms{wheel}")
-            self.stats = {"imu": 0, "lost_packets": 0, "flags": 0}
+            if self.stats["imu"] == 0:
+                self.get_logger().warn("5 秒沒有 IMU 資料：MPU6050 停了（舊韌體不會自己恢復，按 ESP32 的 EN 重開；新韌體 100 ms 內會重新初始化）")
+            elif self.stats["imu_reinit"]:
+                self.get_logger().warn("韌體剛重新初始化過 MPU6050（IMU 停過）：檢查 MPU6050 的 VCC / GND / SDA / SCL / INT 接線")
+            self.stats = {"imu": 0, "lost_packets": 0, "flags": 0, "imu_reinit": 0}
 
     rclpy.init()
     node = Esp32Bridge()

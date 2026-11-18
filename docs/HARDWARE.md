@@ -28,6 +28,8 @@
    pixi run python hw/esp32_selftest.py --ip <IP> --out outputs/hw_selftest.json
    ```
    通過條件：IMU 約 200 Hz、遺失封包 < 1%、重力約 9.81、往返時間中位數 < 20 ms。
+   IMU 中途停掉時，韌體 100 ms 內會自己重新初始化 MPU6050（071 以前的韌體要按 EN 重開）；`esp32_bridge` 若一直警告「重新初始化過」，
+   檢查 MPU6050 的 VCC / GND / SDA / SCL / INT 接線。
 4. 把車架空（輪子離地），測馬達方向：
    ```bash
    pixi run python hw/esp32_selftest.py --ip <IP> --wheels-lifted
