@@ -39,6 +39,8 @@ def build_manifest(car: dict, root: Path = ROOT) -> dict:
                    "pitch_deg": rpy[1], "rpy_in_base_deg": rpy, "time_offset_s": float(cam.get("time_offset_s", 0.0))},
         "camera_xyz_in_base": [float(v) for v in cam["xyz_in_base"]],
         "imu": {"xyz_in_base": [float(v) for v in imu["xyz_in_base"]], "rate_hz": float(imu["rate_hz"]),
+                # 晶片安裝角度：esp32_bridge 發布前已轉回車身方向，所以 URDF 的 imu_joint 仍是 rpy 0（072）
+                "rpy_in_base_deg": [float(v) for v in imu.get("rpy_in_base_deg", [0.0, 0.0, 0.0])],
                 "gyro_noise_density": float(imu["gyro_noise_density"]),
                 "accel_noise_density": float(imu["accel_noise_density"]),
                 "gyro_random_walk": float(imu["gyro_random_walk"]),

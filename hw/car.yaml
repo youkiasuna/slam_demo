@@ -17,15 +17,22 @@ camera:                  # 手機後鏡頭（iPhone 11、iOS 的 Chrome，橫放
   height: 480
   rate_hz: 20            # 手機網頁選的影像頻率
   xyz_in_base: [0.195, 0.065, 0.08]      # 鏡頭（光學中心）相對 base_link；2026-11-05 量：比車身前緣凸出 1.5 cm、偏左 6.5 cm、離地 12 cm
-  rpy_in_base_deg: [0.5, -7.3, 0.0]      # camera_link（x 前 y 左 z 上）相對 base_link；手機橫放、鏡頭朝前、略朝下 10° → [0, 10, 0]
+  rpy_in_base_deg: [-1.22, -2.99, 0.0]   # camera_link（x 前 y 左 z 上）相對 base_link；手機橫放、鏡頭朝前、略朝下 10° → [0, 10, 0]
+                                         # 2026-11-20 iPhone 11 重新夾上、MPU 重新固定後 hw/calib_cam_imu.py（warmup1120_ip11，相關 0.99）；
+                                         # 每次夾手機會差幾度（11-18 是 [0.5, -7.3]），每次上車重量。
+                                         # 同一天下午誤用另一支 iPhone（iOS 26、套 iPhone 11 內參）量到 [-1.31, -2.52]、相關只有 0.896，不採用
                                          # 2026-11-18 hw/calib_cam_imu.py：terrain_1105_1 [0.31, -6.5]、_2 [0.67, -8.1]（相關 0.984）取平均 → 往上仰約 7°；
                                          # 只有繞 z 轉，yaw 量不到、沿用 0
-  time_offset_s: -0.043                  # 相機與 IMU 時間差 td（t_imu = t_cam + td），hw/calib_cam_imu.py 量；OpenVINS 的初值，執行中再微調
-                                         # 2026-11-18：terrain_1105_1 −40.5 ms、_2 −46 ms 取平均
+  time_offset_s: -0.0345                 # 相機與 IMU 時間差 td（t_imu = t_cam + td），hw/calib_cam_imu.py 量；OpenVINS 的初值，執行中再微調
+                                         # 2026-11-18：terrain_1105_1 −40.5 ms、_2 −46 ms 取平均；2026-11-20 iPhone 11 warmup1120_ip11 −34.5 ms
 
 imu:                     # MPU6050（esp32_bridge 已用 axes 轉成車身軸向）
-  xyz_in_base: [0.0, 0.0, 0.08]          # 晶片相對 base_link（還沒量，初值）
+  xyz_in_base: [0.075, 0.0, 0.03]        # 晶片相對 base_link；2026-11-20 量：左右在兩個後輪中間、後軸往前 7.5 cm（後軸到車尾只有 7 cm，所以是往前）、
+                                         # 離地約 7 cm → 0.07 − base_height 0.04 = 0.03
   axes: "x,y,z"                          # 晶片軸 → 車身軸，見 hw/esp32_bridge.py；平放、晶片 x 朝前、y 朝左時是 "x,y,z"（2026-11-05 車頭改向後晶片也轉 180°，X 箭頭朝手機）
+  rpy_in_base_deg: [-2.48, 0.17, 0]      # 換軸後晶片相對車身的安裝角度（度，URDF rpy）；晶片沒和底盤平行時 hw/calib_imu.py tilt 量（072），
+                                         # esp32_bridge 發布前轉回車身方向。yaw 量不到，維持 0
+                                         # 2026-11-20 重新固定後量（同位置原地轉 180° 兩次平均、地面斜 0.4° / 0.3°，outputs/calib/imu_tilt_20261120_A/B.json）
   rate_hz: 200
   # 雜訊與 random walk：2026-11-18 用 terrain_1105_2 開車時的 IMU 高頻標準差（扣 0.5 s 移動平均）換算：陀螺儀 0.0018–0.0056、
   # 加速度 0.026–0.037（TT 馬達震動；原本的初值 2.6e-4 / 1.2e-2 小了 7–20 / 2–3 倍，兩段實車錄影 OpenVINS 都發散）。
@@ -37,7 +44,9 @@ imu:                     # MPU6050（esp32_bridge 已用 axes 轉成車身軸向
   accel_random_walk: 2.0e-2              # m/s³/√Hz
 
 esp32:
-  max_wheel_speed: 0.128 # duty 1 時的輪速（m/s），架空量測後填
+  max_wheel_speed: 0.25  # duty 1 時的輪速（m/s）。11-04 calib_motor 估 0.128（直線 1.5 s 只走 10 cm，偏低估）；
+                         # 2026-11-18 直線來回：指令 0.25（duty 1）每段約 3.4 s 走 85 cm ≈ 0.25 m/s（含加速，沒有量車速）。
+                         # 0.128 時前進超過 0.128 m/s 左右輪都飽和在 duty 1，邊走邊轉轉不了、只剩原地快轉（072）
   min_duty: 0.687        # 輪子剛開始轉的 duty
 
 encoder:                 # 後輪 TT 霍爾編碼器（零件到了、韌體 USE_ENCODERS 1 之後改 enabled: true）

@@ -12,6 +12,7 @@
 #   FAKE_ESP32=1 RECORD_ONLY=1 ...                                      # 沒有硬體：假 ESP32（手機那邊用 tools/phone_e2e_check.py 模擬）
 # 環境變數：ESP32_IP FAKE_ESP32 PHONE_PORT（8443）CAR（hw/car.yaml）RUN_NAME RECORD_ONLY VIEW（1：開 RViz，預設 1）
 #   RELOC LOOP LOOP_PG SCAN_MATCH EXCITE（預設都 1 / 2，和模擬的 b59 設定相同）TOPIC_TIMEOUT（等手機連線的秒數，預設 180）
+#   GUARD（預設 1；0 = 不用 nav/vio_guard.py，指令直接轉給馬達，見 nav/cmd_passthrough.py，072）
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -60,6 +61,7 @@ fi
 : "${ESP32_IP:?需要 ESP32_IP（韌體開機時序列埠會印出），或 FAKE_ESP32=1}"
 start esp32.log python hw/esp32_bridge.py --ros-args -p esp32_ip:="$ESP32_IP" \
   -p track_width:="$(jget "m['track_width']")" -p imu_axes:="$(jget "m['imu']['axes']")" \
+  -p imu_rpy_deg:="[$(jget "m['imu']['rpy_in_base_deg']" | tr ' ' ',')]" \
   -p max_wheel_speed:="$(jget "m['esp32'].get('max_wheel_speed', 0.5)")" -p min_duty:="$(jget "m['esp32'].get('min_duty', 0.25)")" \
   -p wheel_radius:="$(jget "m['wheel_radius']")" -p counts_per_rev:="$(jget "m['encoder'].get('counts_per_rev', 1320)")" \
   -p wheel_window_s:="$(jget "m['encoder'].get('window_s', 0.1)")"
@@ -111,8 +113,14 @@ if [[ "$RELOC" == 1 ]]; then
     -p loop_posegraph:="$([[ "$LOOP_PG" == 1 ]] && echo true || echo false)"
 fi
 start pose_logger.log python tools/pose_logger.py --topic /slam/odom --type odometry --out "$RUN/slam_base.tum" --stats "$RUN/pose_logger.json"
-start vio_guard.log python nav/vio_guard.py --ros-args -p use_sim_time:=false \
-  -p openvins_match:="config_path:=$RUN/openvins/estimator_config.yaml"
+if [[ "${GUARD:-1}" == 1 ]]; then
+  start vio_guard.log python nav/vio_guard.py --ros-args -p use_sim_time:=false \
+    -p openvins_match:="config_path:=$RUN/openvins/estimator_config.yaml"
+else
+  # GUARD=0（072）：不經過 vio_guard，遙控 / Nav2 指令直接給馬達；VIO 失效時不會停車、不會自己原地掃描，要有人看著
+  start vio_guard.log python nav/cmd_passthrough.py
+  echo "VIO 監測關閉（GUARD=0）：VIO 發散時車子不會自動停"
+fi
 start record.log ros2 bag record -s mcap --storage-preset-profile zstd_fast -o "$RUN/bag" "${BAG_TOPICS[@]}" \
   /slam/odom /cmd_vel_safe /cmd_vel_nav /map /reloc/correction /reloc/anchor /vio_guard/state /local_costmap/costmap /global_costmap/costmap /plan
 if [[ "${VIEW:-1}" == 1 ]]; then

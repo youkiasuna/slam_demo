@@ -39,7 +39,7 @@
   </div>
   <div class="card">
     <div id="pad"><div class="hint">按住拖曳：上前進、左右轉彎</div><div id="knob"></div></div>
-    <p class="muted">鍵盤：W / S 或 ↑ / ↓ 前後、A / D 或 ← / → 轉彎、空白鍵停車。放開就停。</p>
+    <p class="muted">鍵盤：W / S 或 ↑ / ↓ 前後、A / D 或 ← / → 轉彎、空白鍵停車。放開就停。導航中推搖桿或按停車會取消導航、改由你控制。</p>
     <button id="stop">停車</button>
   </div>
 </div>
@@ -52,6 +52,7 @@
     <tr><td>連線</td><td id="sConn">未連線</td></tr>
     <tr><td>發布到</td><td id="sTopic">—</td></tr>
     <tr><td>送出（v, w）</td><td id="sCmd">0.00, 0.00</td></tr>
+    <tr><td>訊息</td><td id="sInfo">—</td></tr>
   </table>
 </div>
 </div>
@@ -82,6 +83,8 @@ function connect() {
       if (!m.preview) $("camNote").textContent = "伺服器沒有開畫面（--preview-hz 0）";
     } else if (m.type === "busy") {
       alert(`另一台裝置（${m.active}）正在開車，同時只給一台開`);
+    } else if (m.type === "info") {
+      $("sInfo").textContent = m.text;
     }
   };
 }

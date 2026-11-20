@@ -22,9 +22,9 @@
 <body>
 <h1>手機感測器串流（相機 + IMU）</h1>
 <div class="card">
-  <label>影像頻率 <select id="fps"><option>10</option><option>15</option><option selected>20</option><option>30</option></select> Hz</label>
+  <label>影像頻率 <select id="fps"><option>10</option><option selected>15</option><option>20</option></select> Hz</label>
   <label>IMU 要求頻率 <select id="imuHz"><option>60</option><option>100</option><option selected>200</option></select> Hz</label>
-  <label>解析度 <select id="res"><option value="640x480" selected>640×480</option><option value="1280x720">1280×720</option></select></label>
+  <label>解析度 <select id="res"><option value="640x480" selected>640×480</option></select></label>
   <button id="btn">開始</button>
   <p class="muted">手機請固定在車上、使用後鏡頭。螢幕需保持開啟。iPhone 會先詢問動作感測器權限。</p>
 </div>
@@ -143,6 +143,9 @@ async function start() {
     $("sConn").textContent = "已連線";
     running = true;
     const track = stream.getVideoTracks()[0].getSettings();
+    // 相機只校正過選的解析度；手機給了別的大小（例如 1280×720、轉成直的）時電腦會整張丟掉，先提醒（072）
+    if (track.width !== w || track.height !== h)
+      alert(`手機相機給了 ${track.width}×${track.height}，要 ${w}×${h}：手機轉回橫放，按停止再開始`);
     send({ type: "hello", userAgent: navigator.userAgent, imuSource, video: { width: track.width, height: track.height, frameRate: track.frameRate },
            timeOrigin: performance.timeOrigin });
     startSync(); startFrames(video, fps); stats();

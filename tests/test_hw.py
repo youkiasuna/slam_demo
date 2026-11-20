@@ -7,7 +7,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from hw.esp32_bridge import (CMD, IMU_HEADER, IMU_SAMPLE, SYNC_REPLY, SYNC_REQ, WHEEL, PingSync,  # noqa: E402
-                             TickSpeed, parse_axes, parse_imu_packet, remap, wheel_duties)
+                             TickSpeed, apply, imu_matrix, parse_axes, parse_imu_packet, remap, rpy_matrix,
+                             wheel_duties)
 
 
 def test_packet_sizes_match_firmware():
@@ -176,12 +177,26 @@ def test_teleop_web_one_driver_and_stop_on_disconnect():
 
         warn = info
 
+    class Cancel:
+        def __init__(self):
+            self.calls = 0
+
+        def service_is_ready(self):
+            return True
+
+        def call_async(self, req):
+            self.calls += 1
+
     class Node:
         def __init__(self):
             self.pub = Pub()
+            self.cancel = Cancel()
 
         def create_publisher(self, *a):
             return self.pub
+
+        def create_client(self, *a):
+            return self.cancel
 
         def create_subscription(self, *a):
             pass
@@ -190,8 +205,10 @@ def test_teleop_web_one_driver_and_stop_on_disconnect():
             return Log()
 
     async def run():
+        import time
         node = Node()
         t = TeleopWeb(node, "/cmd_vel", 0.25, 0.8)
+        assert t.publish(time.monotonic()) is None and node.pub.msgs == []   # 沒在遙控：不發布（不跟 Nav2 搶，072）
         app = web.Application()
         app.router.add_get("/ws", t.websocket)
         async with TestClient(TestServer(app)) as client:
@@ -199,9 +216,13 @@ def test_teleop_web_one_driver_and_stop_on_disconnect():
             hello = json.loads((await ws.receive()).data)
             assert hello["type"] == "hello" and hello["max_v"] == 0.25
             await ws.send_str(json.dumps({"type": "cmd", "v": 0.1, "w": 0.3}))
-            await asyncio.sleep(0.05)
-            import time
+            info = json.loads((await ws.receive()).data)
+            assert info["type"] == "info" and node.cancel.calls == 1          # 推搖桿：取消導航目標
             assert t.publish(time.monotonic()) == (0.1, 0.3)
+            now = time.monotonic()
+            t.state.stop()
+            assert t.publish(now + 0.5) == (0.0, 0.0)                          # 放開後 1 秒內繼續送 0
+            assert t.publish(now + 1.5) is None                                # 之後不發布
             real_ip = t.active[1]
             t.active = (t.active[0], "10.0.0.9")         # 假裝別台裝置正在開
             ws2 = await client.ws_connect("/ws")
@@ -212,6 +233,53 @@ def test_teleop_web_one_driver_and_stop_on_disconnect():
             assert t.active is None and node.pub.msgs[-1] == (0.0, 0.0)
 
     asyncio.run(run())
+
+
+def test_imu_mount_angle_compensation():
+    """晶片歪著裝（072）：imu_rpy_deg 把換軸後的量測轉回車身方向；rpy 0 時和只換軸相同；矩陣和 tools/frames.rot_rpy 一致。"""
+    import numpy as np
+    sys.path.insert(0, str(ROOT / "tools"))
+    import frames
+    rpy = (-1.97, 14.27, 0.0)
+    assert np.allclose(rpy_matrix(rpy), frames.rot_rpy(*(math.radians(v) for v in rpy)))
+    g = 9.80665
+    up_chip = np.array(rpy_matrix(rpy)).T @ [0, 0, g]          # 靜止時晶片量到的「上」：Rᵀ·ẑ
+    assert up_chip[0] == pytest.approx(-g * math.sin(math.radians(14.27)))   # X 箭頭那端朝下 → x 讀到負的
+    assert apply(imu_matrix("x,y,z", rpy), up_chip) == pytest.approx((0.0, 0.0, g), abs=1e-9)
+    v = (1.0, 2.0, 3.0)
+    assert apply(imu_matrix("-y,x,z"), v) == pytest.approx(remap(v, parse_axes("-y,x,z")))
+    # 換軸再轉：晶片 x 朝左裝、又往前低 10°
+    m = imu_matrix("-y,x,z", (0.0, 10.0, 0.0))
+    body = np.array(rpy_matrix((0.0, 10.0, 0.0))).T @ [0, 0, g]       # 換軸後座標下的「上」
+    chip = np.zeros(3)                                               # 反推晶片原始讀值：remap(chip) = body
+    for row, (i, sign) in enumerate(parse_axes("-y,x,z")):
+        chip[i] = sign * body[row]
+    assert apply(m, chip) == pytest.approx((0.0, 0.0, g), abs=1e-9)
+
+
+def test_imu_tilt_pair_cancels_floor_slope():
+    """hw/calib_imu.py tilt（072）：同一個位置原地轉 180° 兩次，地面斜度正負相反，平均 = 晶片安裝角度；沒有靜止的不算。"""
+    import numpy as np
+    from hw.calib_imu import combine_pair, still_summary, tilt_from_up
+    g = 9.80665
+
+    def up_for(roll, pitch):
+        return np.array(rpy_matrix((roll, pitch, 0.0))).T @ [0, 0, g]
+    assert tilt_from_up(up_for(-1.97, 14.27)) == pytest.approx((-1.97, 14.27), abs=1e-6)
+    mount, floor = (-1.5, 14.0), (1.2, -2.0)
+    rng = np.random.default_rng(0)
+    meas = []
+    for sign in (1, -1):                                  # 轉 180°：地面斜度在車身座標正負相反
+        up = up_for(mount[0] + sign * floor[0], mount[1] + sign * floor[1])
+        a = up + rng.normal(0, 0.015, (1000, 3))
+        w = rng.normal(0, 0.0007, (1000, 3))
+        meas.append(still_summary(a, w, 200.0))
+    assert all(m["still"] for m in meas)
+    pair = combine_pair(*meas)
+    assert pair["mount_roll_pitch_deg"] == pytest.approx(list(mount), abs=0.1)
+    assert pair["floor_roll_pitch_deg"] == pytest.approx(list(floor), abs=0.1)
+    shaky = still_summary(up_for(0, 0) + rng.normal(0, 0.5, (1000, 3)), rng.normal(0, 0.05, (1000, 3)), 200.0)
+    assert not shaky["still"]
 
 
 def test_car_manifest_matches_urdf_and_openvins(tmp_path):
@@ -244,4 +312,28 @@ def test_car_manifest_matches_urdf_and_openvins(tmp_path):
     t_base_opt = tf("camera_joint") @ tf("camera_optical_joint")
     assert np.allclose(t_base_opt, frames.t_base_camera(m), atol=1e-5)
     assert np.allclose(tf("imu_joint"), frames.t_base_imu(m))
+    # 晶片安裝角度在 esp32_bridge 轉掉，URDF 的 imu_joint 仍是 rpy 0（072）
+    car["imu"]["rpy_in_base_deg"] = [-2.0, 14.0, 0.0]
+    m2 = build_manifest(car, root=tmp_path)
+    assert m2["imu"]["rpy_in_base_deg"] == [-2.0, 14.0, 0.0]
+    o = {j.get("name"): j for j in ET.fromstring(urdf(m2)).findall("joint")}["imu_joint"].find("origin")
+    assert list(map(float, o.get("rpy").split())) == [0.0, 0.0, 0.0]
     assert math.degrees(m["camera"]["horizontal_fov_rad"]) > 50
+
+
+def test_cmd_passthrough_hints():
+    """GUARD=0 的轉送（072）：小線速度 + 轉彎送原地轉提示（馬達 duty 下限讓它變成原地轉）；動過之後停 0.5 s 送靜止提示；開頭靜止不送。"""
+    from nav.cmd_passthrough import HintState
+    h = HintState()
+    assert h.tick(0.0) == (False, False) and h.tick(1.0) == (False, False)   # 開頭靜止：不送靜止提示
+    h.on_cmd(0.03, -0.2, 1.0)
+    assert h.tick(1.05) == (True, False)                                     # v 0.03、w −0.2：原地轉
+    h.on_cmd(0.2, 0.4, 1.1)
+    assert h.tick(1.15) == (False, False)                                    # 弧線：不送
+    h.on_cmd(0.0, 0.0, 1.2)
+    assert h.tick(1.25) == (False, False) and h.tick(1.6) == (False, False)  # 剛停：還沒滿 0.5 s
+    assert h.tick(1.8) == (False, True)                                      # 停滿 0.5 s
+    h.on_cmd(0.0, 0.5, 2.0)
+    assert h.tick(2.05) == (True, False)
+    assert h.tick(2.5) == (False, False)                                     # 指令過期（上游不再發布）→ 當作 0，重新計時
+    assert h.tick(3.1) == (False, True)

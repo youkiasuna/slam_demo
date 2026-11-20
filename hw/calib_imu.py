@@ -8,8 +8,15 @@ axes：檢查 car.yaml 的 imu.axes 有沒有設對。錄影開頭靜止 3 s →
   （/cmd_vel 也在錄影裡，用來切段）。靜止時加速度計朝上（+z）、前進起步時加速度朝前（+x）、左轉時陀螺儀 z 為正。
   錄影裡的 /imu/data 已經套用目前的 axes，所以算出來的是「還要再怎麼轉」，結果和目前的設定合成後給新的 axes 字串。
 
+tilt：晶片沒和底盤平行時量安裝角度（072）。直接連 ESP32 收 IMU（不需要 ROS、手機；run_real.sh / esp32_bridge 要先關，它們佔用同一個埠），
+  車子放在地上靜止幾秒，用重力算換軸後的晶片相對水平的 roll / pitch。地面本身的斜度也會算進去，所以同一個位置原地轉 180° 再量一次、
+  用 --pair 給第一次的結果：地面斜度在兩次正負相反，平均就是晶片的安裝角度，差的一半是地面斜度。yaw（晶片在水平面上歪）量不到，維持 0。
+  寫進 car.yaml 的 imu.rpy_in_base_deg，esp32_bridge 發布 /imu/data 前轉回車身方向。
+
   pixi run python hw/calib_imu.py noise --run outputs/real/<run> [--write]
   pixi run python hw/calib_imu.py axes --run outputs/real/<run> [--write]
+  pixi run python hw/calib_imu.py tilt --esp32-ip <IP> [--seconds 5]                 # 第一次（記下輸出的 JSON 路徑）
+  pixi run python hw/calib_imu.py tilt --esp32-ip <IP> --pair <第一次的 JSON> --write  # 原地轉 180° 後
 """
 
 from __future__ import annotations
@@ -18,6 +25,7 @@ import argparse
 import json
 import math
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -263,7 +271,7 @@ def cmd_axes(args) -> int:
            "tilt_from_nearest_axis_deg": round(angle_deg(d["up"], d["e_up"]), 2)}
     warn = []
     if res["tilt_from_nearest_axis_deg"] > 3:
-        warn.append(f"晶片相對車身傾斜 {res['tilt_from_nearest_axis_deg']:.1f}°（> 3°）：墊平，OpenVINS 假設 IMU 和車身同向")
+        warn.append(f"晶片相對車身傾斜 {res['tilt_from_nearest_axis_deg']:.1f}°（> 3°）：墊平，或用 tilt 量安裝角度寫進 imu.rpy_in_base_deg（072）")
     if d["e_fwd"] is None:
         warn.append("沒有直線前進的起步段（或加速度 < 0.1 m/s²）：只能確認哪個軸朝上")
         res["warnings"] = warn
@@ -297,9 +305,105 @@ def cmd_axes(args) -> int:
     return 0
 
 
+# --- 安裝角度（072）--------------------------------------------------------------
+
+STILL_GYRO_STD = 0.003     # rad/s；2026-11-20 車上靜止 0.0007，有人在旁邊量尺寸、碰到車時 0.0042
+STILL_ACCEL_STD = 0.05     # m/s²；靜止 0.015，碰到車時 0.098
+
+
+def tilt_from_up(up: np.ndarray) -> tuple[float, float]:
+    """靜止時加速度計的平均（換軸後的晶片座標，朝上）→ 晶片相對水平的 (roll, pitch)（度）。
+
+    晶片相對水平面 R = Ry(pitch)·Rx(roll)（yaw 0），靜止時量到的「上」是 Rᵀ·ẑ = (−sin p, sin r cos p, cos r cos p)。"""
+    ux, uy, uz = np.asarray(up, float) / np.linalg.norm(up)
+    return math.degrees(math.atan2(uy, uz)), math.degrees(math.atan2(-ux, math.hypot(uy, uz)))
+
+
+def still_summary(a: np.ndarray, w: np.ndarray, fs: float) -> dict:
+    up = a.mean(axis=0)
+    roll, pitch = tilt_from_up(up)
+    gstd, astd = float(w.std(axis=0).max()), float(a.std(axis=0).max())
+    return {"samples": int(len(a)), "rate_hz": round(fs, 1), "accel_mean": up.round(4).tolist(),
+            "accel_norm": round(float(np.linalg.norm(up)), 4), "gyro_std_max": round(gstd, 5), "accel_std_max": round(astd, 4),
+            "still": bool(gstd < STILL_GYRO_STD and astd < STILL_ACCEL_STD), "roll_deg": round(roll, 2), "pitch_deg": round(pitch, 2)}
+
+
+def combine_pair(first: dict, second: dict) -> dict:
+    """同一個位置原地轉 180° 的兩次量測：地面斜度在車身座標裡正負相反（小角度近似），平均 = 晶片安裝角度、差的一半 = 地面斜度。"""
+    mount = [(first["roll_deg"] + second["roll_deg"]) / 2, (first["pitch_deg"] + second["pitch_deg"]) / 2]
+    floor = [(first["roll_deg"] - second["roll_deg"]) / 2, (first["pitch_deg"] - second["pitch_deg"]) / 2]
+    return {"mount_roll_pitch_deg": [round(v, 2) for v in mount], "floor_roll_pitch_deg": [round(v, 2) for v in floor]}
+
+
+def capture_live(ip: str, seconds: float, port: int = 9870, local_port: int = 9871):
+    from hw.esp32_selftest import Link
+    try:
+        link = Link(ip, port, local_port)
+    except OSError as e:
+        raise SystemExit(f"本機 UDP {local_port} 被佔用（{e}）：先關掉 run_real.sh / esp32_bridge 再量")
+    link.pump(seconds)
+    samples = [x for pkt in link.imu_packets for x in pkt[2]]
+    if len(samples) < 50:
+        raise SystemExit(f"{seconds:.0f} 秒只收到 {len(samples)} 筆 IMU：檢查 ESP32 IP（{ip}）、電源、MPU6050 接線")
+    t = np.array([x[0] for x in samples], float) * 1e-6
+    a = np.array([x[1] for x in samples], float)
+    w = np.array([x[2] for x in samples], float)
+    return t, a, w
+
+
+def cmd_tilt(args) -> int:
+    car = yaml.safe_load(args.car.read_text(encoding="utf-8"))
+    axes = car["imu"].get("axes", "x,y,z")
+    t, a, w = capture_live(args.esp32_ip, args.seconds)
+    m = axes_matrix(axes)                      # 只換軸、不套目前的 rpy：量的是晶片本身的角度
+    a, w = a @ m.T, w @ m.T
+    fs = (len(t) - 1) / max(t[-1] - t[0], 1e-6)
+    res = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "esp32_ip": args.esp32_ip, "axes": axes, **still_summary(a, w, fs)}
+    warn = []
+    if not res["still"]:
+        warn.append(f"車子沒有靜止（陀螺儀標準差 {res['gyro_std_max']}、加速度 {res['accel_std_max']}）：被碰到或馬達在轉，這次不算")
+    current = [float(v) for v in car["imu"].get("rpy_in_base_deg", [0.0, 0.0, 0.0])]
+    res["current_rpy_in_base_deg"] = current
+    if args.pair:
+        first = json.loads(args.pair.read_text(encoding="utf-8"))
+        res["pair"] = {"first": str(args.pair), "first_roll_pitch_deg": [first["roll_deg"], first["pitch_deg"]], **combine_pair(first, res)}
+        if not first.get("still", False):
+            warn.append("第一次量的時候車子沒有靜止：重量第一次")
+        if max(abs(v) for v in res["pair"]["floor_roll_pitch_deg"]) > 3:
+            warn.append("兩次算出的地面斜度超過 3°：確認兩次是同一個位置、原地轉 180°、車輪都著地")
+        mount = res["pair"]["mount_roll_pitch_deg"]
+    else:
+        mount = [res["roll_deg"], res["pitch_deg"]]
+        warn.append("只量一次：地面斜度也算進去了；同一個位置原地轉 180° 再量一次加 --pair，兩次平均會抵掉")
+    res["suggested_rpy_in_base_deg"] = [mount[0], mount[1], 0.0]
+    res["change_vs_current_deg"] = [round(mount[0] - current[0], 2), round(mount[1] - current[1], 2)]
+    res["warnings"] = warn
+    out = args.out or ROOT / "outputs" / "calib" / f"imu_tilt_{time.strftime('%Y%m%d_%H%M%S')}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    print(f"結果：{out}")
+    if args.write:
+        if not res["still"] or (args.pair and not first.get("still", False)):
+            print("有量測沒有靜止，不寫入", file=sys.stderr)
+            return 1
+        from hw.car_yaml import update_car_yaml
+        update_car_yaml(args.car, {"imu.rpy_in_base_deg": res["suggested_rpy_in_base_deg"]})
+        print(f"已寫入 {args.car}：imu.rpy_in_base_deg = {res['suggested_rpy_in_base_deg']}；之後的錄影 /imu/data 會轉回車身方向"
+              "（舊錄影沒有轉，相機–IMU 角度要用新錄影重量）")
+    return 0 if res["still"] else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("tilt")
+    p.add_argument("--esp32-ip", required=True)
+    p.add_argument("--seconds", type=float, default=5.0)
+    p.add_argument("--pair", type=Path, help="同一個位置轉 180° 前那次的結果 JSON")
+    p.add_argument("--car", type=Path, default=ROOT / "hw" / "car.yaml")
+    p.add_argument("--write", action="store_true", help="把安裝角度寫回 --car 的 imu.rpy_in_base_deg")
+    p.add_argument("--out", type=Path)
     for name in ("noise", "axes"):
         p = sub.add_parser(name)
         p.add_argument("--run", type=Path)
@@ -312,6 +416,8 @@ def main() -> int:
             p.add_argument("--inflate", type=float, default=3.0)
             p.add_argument("--skip-s", type=float, default=5.0, help="略過開頭幾秒（按下錄影時可能碰到車）")
     args = parser.parse_args()
+    if args.cmd == "tilt":
+        return cmd_tilt(args)
     if args.bag is None:
         if args.run is None:
             parser.error("要給 --run 或 --bag")

@@ -5,6 +5,8 @@
 
 安全：
   - 網頁按住搖桿 / 按鍵時每 100 ms 送一次指令；伺服器 --deadman-s 內沒收到新指令就送 0，網頁斷線也立刻送 0
+  - 沒在遙控時不發布（指令歸零後再送 QUIET_AFTER_S 秒的 0 就停）：完整模式 Nav2 也發布到 /cmd_vel_safe，閒置的網頁一直送 0 會蓋掉導航（072）
+  - 導航中接手：推搖桿 / 按鍵 / 按停車時取消 Nav2 的所有目標（/navigate_to_pose/_action/cancel_goal），改由網頁控制（072）
   - 同時只給一台裝置開車：別的 IP 連進來會被拒絕（網頁顯示原因），同一個 IP 重連就取代舊連線
   - 速度限制在 --max-v / --max-w 以內（網頁的滑桿只能調低）
 
@@ -51,10 +53,18 @@ class DriveState:
 
 
 class TeleopWeb:
+    QUIET_AFTER_S = 1.0     # 指令歸零後再送這麼久的 0（確保停車），之後不發布，不跟 Nav2 搶（072）
+    CANCEL_EVERY_S = 1.0    # 取消導航最多每秒一次
+
     def __init__(self, node, topic: str, max_v: float, max_w: float, deadman_s: float = 0.5, preview_hz: float = 5.0):
+        from action_msgs.srv import CancelGoal
         from geometry_msgs.msg import Twist
         from sensor_msgs.msg import Image
         self.Twist = Twist
+        self.CancelGoal = CancelGoal
+        self.cancel_cli = node.create_client(CancelGoal, "/navigate_to_pose/_action/cancel_goal")
+        self.last_active = -1e9     # 最後一次送非 0 指令的時間
+        self.last_cancel = -1e9
         self.node = node
         self.pub = node.create_publisher(Twist, topic, 10)
         self.topic = topic
@@ -75,12 +85,26 @@ class TeleopWeb:
             return "new"
         return "replace" if self.active[1] == remote else "reject"
 
-    def publish(self, now: float) -> tuple[float, float]:
+    def publish(self, now: float, force: bool = False) -> tuple[float, float] | None:
+        """發布目前的指令；沒在遙控（歸零超過 QUIET_AFTER_S）時不發布、回傳 None。force：一定發布（斷線、結束時送 0）。"""
         v, w = self.state.command(now)
+        if v or w:
+            self.last_active = now
+        elif not force and now - self.last_active > self.QUIET_AFTER_S:
+            return None
         msg = self.Twist()
         msg.linear.x, msg.angular.z = v, w
         self.pub.publish(msg)
         return v, w
+
+    def cancel_nav(self, now: float) -> bool:
+        """取消 Nav2 的所有目標（goal_id 全 0、時間 0 = 全部）；Nav2 沒開時什麼都不做。"""
+        if now - self.last_cancel < self.CANCEL_EVERY_S or not self.cancel_cli.service_is_ready():
+            return False
+        self.last_cancel = now
+        self.cancel_cli.call_async(self.CancelGoal.Request())
+        self.node.get_logger().info("網頁接手：已要求 Nav2 取消目前的目標")
+        return True
 
     async def websocket(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(heartbeat=2.0)   # 網頁沒回應 2 秒就當斷線（手機鎖螢幕、WiFi 斷）
@@ -103,15 +127,22 @@ class TeleopWeb:
                 if msg.type != WSMsgType.TEXT:
                     continue
                 m = json.loads(msg.data)
+                now = time.monotonic()
                 if m.get("type") == "cmd":
-                    self.state.set(m.get("v", 0.0), m.get("w", 0.0), time.monotonic())
+                    self.state.set(m.get("v", 0.0), m.get("w", 0.0), now)
+                    if self.state.v or self.state.w:
+                        if self.cancel_nav(now):
+                            await ws.send_str(json.dumps({"type": "info", "text": "已取消導航目標，改由網頁控制"}))
                 elif m.get("type") == "stop":
                     self.state.stop()
+                    self.last_active = now          # 再送 QUIET_AFTER_S 秒的 0
+                    if self.cancel_nav(now):
+                        await ws.send_str(json.dumps({"type": "info", "text": "已取消導航目標"}))
         finally:
             if self.active and self.active[0] is ws:
                 self.active = None
                 self.state.stop()
-                self.publish(time.monotonic())
+                self.publish(time.monotonic(), force=True)
             self.node.get_logger().info(f"遙控網頁已斷線：{request.remote}（已停車）")
         return ws
 
@@ -178,7 +209,7 @@ def main() -> int:
         pass
     finally:
         teleop.state.stop()
-        teleop.publish(time.monotonic())
+        teleop.publish(time.monotonic(), force=True)
         node.destroy_node()
         rclpy.try_shutdown()
     return 0

@@ -71,8 +71,10 @@ class Link:
                 self.command(*cmd)
                 next_cmd += 1.0 / cmd_hz
             try:
-                data, _ = self.sock.recvfrom(2048)
+                data, addr = self.sock.recvfrom(2048)
             except socket.timeout:
+                continue
+            if addr[0] != self.esp[0]:   # 只收指定 ESP32 的封包（072）
                 continue
             recv = time.time()
             if data[:1] == b"Y" and len(data) == SYNC_REPLY.size:

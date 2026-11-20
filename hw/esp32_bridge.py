@@ -5,6 +5,8 @@
   /cmd_vel 超過 cmd_timeout_s 沒更新就送 0。
 - IMU 軸向：imu_axes 把 MPU6050 的軸換成車身軸（base_link 的 x 前、y 左、z 上），例如晶片 x 朝左、y 朝後裝時給 "-y,x,z"
   （車身 x = −晶片 y …）。之後的 OpenVINS 設定、slam_tf_bridge 都當 IMU 軸和車身對齊（和模擬一樣只差位置）。
+- IMU 安裝角度（072）：晶片沒和底盤平行時，imu_rpy_deg 給換軸後的晶片座標相對 base_link 的角度（URDF rpy、度，R = Rz·Ry·Rx），
+  發布前轉回車身方向：車身 = R · 換軸(晶片)。roll / pitch 用 hw/calib_imu.py tilt 靜止量重力；yaw 量不到，給 0。
 - 輪速編碼器（選用，韌體 USE_ENCODERS 1、更新紀錄 060）：收到 'W' 封包（兩個後輪的累計脈衝）就用最近 wheel_window_s 秒的脈衝差算前進速度，
   發布 /wheel/odom（twist.linear.x，時間戳在視窗中點；和 tools/wheel_encoder.py 的模擬編碼器同一種算法），給 OpenVINS 的 use_wheel；
   原始累計脈衝另外發布 /wheel/ticks（JointState，position = [左, 右]），給 hw/calib_wheels.py 校正輪徑與等效輪距（062）。
@@ -78,6 +80,28 @@ def parse_axes(spec: str) -> list[tuple[int, float]]:
 
 def remap(v: tuple[float, float, float], axes: list[tuple[int, float]]) -> tuple[float, float, float]:
     return tuple(sign * v[i] for i, sign in axes)
+
+
+def rpy_matrix(rpy_deg) -> list[list[float]]:
+    """URDF rpy（度）→ 3×3 旋轉矩陣 R = Rz(yaw)·Ry(pitch)·Rx(roll)（和 tools/frames.rot_rpy 相同，這裡不用 numpy）。"""
+    r, p, y = (math.radians(float(v)) for v in rpy_deg)
+    cr, sr, cp, sp, cy, sy = math.cos(r), math.sin(r), math.cos(p), math.sin(p), math.cos(y), math.sin(y)
+    return [[cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+            [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+            [-sp, cp * sr, cp * cr]]
+
+
+def imu_matrix(axes_spec: str, rpy_deg=(0.0, 0.0, 0.0)) -> list[list[float]]:
+    """晶片軸 → 車身軸：先照 imu_axes 換軸，再轉 imu_rpy_deg（072）。"""
+    perm = [[0.0] * 3 for _ in range(3)]
+    for row, (i, sign) in enumerate(parse_axes(axes_spec)):
+        perm[row][i] = sign
+    rot = rpy_matrix(rpy_deg)
+    return [[sum(rot[r][k] * perm[k][c] for k in range(3)) for c in range(3)] for r in range(3)]
+
+
+def apply(m: list[list[float]], v) -> tuple[float, float, float]:
+    return tuple(m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2] for r in range(3))
 
 
 class TickSpeed:
@@ -172,6 +196,7 @@ def main() -> int:
             p("cmd_timeout_s", 0.5)
             p("sync_rate_hz", 10.0)
             p("imu_axes", "x,y,z")        # MPU6050 晶片軸 → 車身軸（見檔頭），照實際安裝方向填
+            p("imu_rpy_deg", [0.0, 0.0, 0.0])   # 換軸後晶片相對車身的安裝角度（見檔頭，072）；car.yaml 的 imu.rpy_in_base_deg
             p("wheel_radius", 0.0325)     # 後輪半徑（m），沒量過的初值，實測後填入
             p("counts_per_rev", 1320)     # 輪子轉一圈的脈衝數（每圈脈衝 × 減速比 × 4 倍頻；1320 是模擬用的值），照買到的馬達填
             p("wheel_window_s", 0.1)
@@ -180,7 +205,9 @@ def main() -> int:
                 raise SystemExit("需要 -p esp32_ip:=<ESP32 的 IP>（韌體開機時會從序列埠印出）")
             self.esp = (g("esp32_ip"), g("esp32_port"))
             self.frame = g("imu_frame")
-            self.axes = parse_axes(g("imu_axes"))
+            self.imu_m = imu_matrix(g("imu_axes"), list(g("imu_rpy_deg")))
+            if any(abs(float(v)) > 0 for v in g("imu_rpy_deg")):
+                self.get_logger().info(f"IMU 安裝角度補償 rpy {list(g('imu_rpy_deg'))}°")
             self.ticks = TickSpeed(int(g("counts_per_rev")), float(g("wheel_radius")), float(g("wheel_window_s")))
             self.kin = (g("track_width"), g("max_wheel_speed"), g("min_duty"))
             self.cmd_timeout = g("cmd_timeout_s")
@@ -227,8 +254,10 @@ def main() -> int:
         def receive_loop(self) -> None:
             while rclpy.ok():
                 try:
-                    data, _ = self.sock.recvfrom(2048)
+                    data, addr = self.sock.recvfrom(2048)
                 except socket.timeout:
+                    continue
+                if addr[0] != self.esp[0]:   # 只收 esp32_ip 的封包：另一台 ESP32（或實車開著時跑假 ESP32）也會送到這個埠（072）
                     continue
                 recv = time.time()
                 if data[:1] == b"Y" and len(data) == SYNC_REPLY.size:
@@ -271,8 +300,8 @@ def main() -> int:
                 msg = Imu()
                 msg.header.stamp = ros_stamp(self.sync.to_host(t_us * 1e-6))
                 msg.header.frame_id = self.frame
-                msg.linear_acceleration.x, msg.linear_acceleration.y, msg.linear_acceleration.z = remap(a, self.axes)
-                msg.angular_velocity.x, msg.angular_velocity.y, msg.angular_velocity.z = remap(w, self.axes)
+                msg.linear_acceleration.x, msg.linear_acceleration.y, msg.linear_acceleration.z = apply(self.imu_m, a)
+                msg.angular_velocity.x, msg.angular_velocity.y, msg.angular_velocity.z = apply(self.imu_m, w)
                 msg.orientation_covariance[0] = -1.0   # 不提供姿態
                 self.imu_pub.publish(msg)
                 self.stats["imu"] += 1

@@ -41,6 +41,8 @@ pixi run env ROS_DOMAIN_ID=70 python hw/teleop_web.py --topic /cmd_vel
    - `tilt_from_nearest_axis_deg` > 3°：晶片裝歪了，墊平。OpenVINS 假設 IMU 和車身同向。
    - 「左轉時陀螺儀 z 不是正值」：遙控方向或馬達接線反了，先回 HARDWARE.md 第 1 步測馬達方向。
 
+晶片傾斜超過 3° 時 axes 工具會警告：墊平，或用 `hw/calib_imu.py tilt` 量安裝角度寫進 `imu.rpy_in_base_deg`（072，見 HARDWARE.md 第 0 節）。
+
 ## 2. 馬達與運動學
 
 `esp32_bridge` 把 `/cmd_vel` 換成左右輪 duty，要三個數：死區 `min_duty`、duty 1 時的輪速 `max_wheel_speed`、

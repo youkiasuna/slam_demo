@@ -19,6 +19,11 @@
 
 手機和 MPU6050 都要**剛性固定**在車上（手機架不能晃）：相機–IMU 外參是固定值，晃動會直接變成 VIO 誤差。
 
+MPU6050 沒和底盤平行時（072）：車子放平地靜止，`pixi run python hw/calib_imu.py tilt --esp32-ip <IP>`，同一位置原地轉 180° 再跑一次加 `--pair <第一次的 JSON> --write`，寫進 `imu.rpy_in_base_deg`（run_real.sh / esp32_bridge 會轉回車身方向；要先關 run_real，同一個埠）。
+每次重新夾手機，鏡頭角度會差幾度（072：兩次夾上差約 5°）→ 先錄一段有轉彎的暖身錄影跑 `hw/calib_cam_imu.py --write`。
+實車測試前：iPhone「自動鎖定」設「永不」（鎖定後網頁停止送資料）；比對 phone.log 的 userAgent 確認是校正過內參的那支手機。
+ESP32-CAM 當相機（072，未上機）：見 [firmware/esp32_cam/README.md](../firmware/esp32_cam/README.md)。
+
 ## 1. ESP32 韌體
 
 1. 照 [firmware/esp32_car/README.md](../firmware/esp32_car/README.md) 接線（MPU6050 的 INT 腳一定要接）。
