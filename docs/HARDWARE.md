@@ -91,6 +91,23 @@ ESP32_IP=<IP> RECORD_ONLY=1 pixi run bash scripts/run_real.sh
 沒有硬體時可以空跑整條流程：`FAKE_ESP32=1 RECORD_ONLY=1 PHONE_PORT=8444 pixi run bash scripts/run_real.sh`，
 另開終端 `pixi run env ROS_DOMAIN_ID=70 python tools/phone_e2e_check.py --url wss://127.0.0.1:8444/ws --seconds 30` 模擬手機。
 
+## 5b. 看畫面自動行駛（行為模仿 + 深度安全層，073）
+
+不用 VIO、不用地圖：`drive/auto_drive.py` 每張畫面用行為模仿模型（`drive/train_policy.py` 訓練的左 / 直 / 右）決定方向，
+單目深度看前方中間比 0.35 m 近就不往前（只轉向）。在只錄影模式裡一起開，整段照樣錄成 bag（含 `/auto_drive/status`）：
+
+```bash
+ESP32_IP=<IP> RECORD_ONLY=1 AUTO=1 TOPIC_TIMEOUT=900 pixi run bash scripts/run_real.sh
+pixi run env ROS_DOMAIN_ID=70 python hw/teleop_web.py --topic /cmd_vel     # 另開終端；另一台裝置開 http://<主機 IP>:8445
+```
+
+- 自動駕駛啟動後是待命，不會自己開；網頁的「自動駕駛」區塊會先顯示模型判斷（左 / 直 / 右 的機率）和前方左 / 中 / 右的障礙距離，
+  車子放在場地裡、看判斷合不合理再按「開始自動駕駛」。
+- 一次最多 `AUTO_MAX_S` 秒（預設 30），時間到自己停、按鈕恢復；直走速度 `AUTO_V`（預設 0.15 m/s）。
+- 推搖桿、按鍵盤、按停車、切到別的分頁、關掉網頁都會立刻停止自動駕駛（網頁斷線 0.5 s 內停）；手機畫面中斷 0.5 s 也會停。
+  還是要有人跟在車旁，急停就直接切馬達電源。
+- 換模型：`AUTO_POLICY=outputs/policy/<名稱>/best.pt`。
+
 ## 6. 建圖圈 + 導航（有人在旁監督）
 
 ```bash

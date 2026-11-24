@@ -156,6 +156,52 @@ def test_teleop_web_clamp_and_deadman():
     assert s.command(0.6) == (0.0, 0.0)
 
 
+class _Pub:
+    def __init__(self):
+        self.msgs = []
+
+    def publish(self, m):
+        self.msgs.append((m.linear.x, m.angular.z) if hasattr(m, "linear") else m.data)
+
+
+class _Log:
+    def info(self, s):
+        pass
+
+    warn = info
+
+
+class _Cancel:
+    def __init__(self, ready=True):
+        self.calls, self.ready = 0, ready
+
+    def service_is_ready(self):
+        return self.ready
+
+    def call_async(self, req):
+        self.calls += 1
+
+
+class _TeleopNode:
+    """hw/teleop_web.TeleopWeb 用的假 ROS 節點：/cmd_vel 進 pub、/auto_drive/enable 進 enable。"""
+
+    def __init__(self, nav_ready=True):
+        self.pub, self.enable = _Pub(), _Pub()
+        self.cancel = _Cancel(nav_ready)
+
+    def create_publisher(self, typ, topic, qos):
+        return self.enable if topic == "/auto_drive/enable" else self.pub
+
+    def create_client(self, *a):
+        return self.cancel
+
+    def create_subscription(self, *a):
+        pass
+
+    def get_logger(self):
+        return _Log()
+
+
 def test_teleop_web_one_driver_and_stop_on_disconnect():
     """網頁遙控的 WebSocket：收到指令就發布；別的 IP 正在開時拒絕；網頁斷線立刻發布 0。"""
     import asyncio
@@ -164,49 +210,9 @@ def test_teleop_web_one_driver_and_stop_on_disconnect():
     from aiohttp.test_utils import TestClient, TestServer
     from hw.teleop_web import TeleopWeb
 
-    class Pub:
-        def __init__(self):
-            self.msgs = []
-
-        def publish(self, m):
-            self.msgs.append((m.linear.x, m.angular.z))
-
-    class Log:
-        def info(self, s):
-            pass
-
-        warn = info
-
-    class Cancel:
-        def __init__(self):
-            self.calls = 0
-
-        def service_is_ready(self):
-            return True
-
-        def call_async(self, req):
-            self.calls += 1
-
-    class Node:
-        def __init__(self):
-            self.pub = Pub()
-            self.cancel = Cancel()
-
-        def create_publisher(self, *a):
-            return self.pub
-
-        def create_client(self, *a):
-            return self.cancel
-
-        def create_subscription(self, *a):
-            pass
-
-        def get_logger(self):
-            return Log()
-
     async def run():
         import time
-        node = Node()
+        node = _TeleopNode()
         t = TeleopWeb(node, "/cmd_vel", 0.25, 0.8)
         assert t.publish(time.monotonic()) is None and node.pub.msgs == []   # 沒在遙控：不發布（不跟 Nav2 搶，072）
         app = web.Application()
@@ -231,6 +237,58 @@ def test_teleop_web_one_driver_and_stop_on_disconnect():
             await ws.close()
             await asyncio.sleep(0.05)
             assert t.active is None and node.pub.msgs[-1] == (0.0, 0.0)
+
+    asyncio.run(run())
+
+
+def test_teleop_web_auto_drive_toggle():
+    """自動駕駛開關（073）：按開始 → 發布 enable true、遙控停止發布 /cmd_vel；推搖桿 → 立刻 false、改回手動；
+    自動駕駛回報時間到 → 按鈕改回開始；網頁斷線 → false。"""
+    import asyncio
+    import json
+    import time
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from hw.teleop_web import TeleopWeb
+
+    async def recv_until(ws, typ):
+        while True:
+            m = json.loads((await asyncio.wait_for(ws.receive(), 2.0)).data)
+            if m["type"] == typ:
+                return m
+
+    async def run():
+        node = _TeleopNode(nav_ready=False)
+        t = TeleopWeb(node, "/cmd_vel", 0.25, 0.8, preview_hz=0)
+        app = web.Application()
+        app.router.add_get("/ws", t.websocket)
+        async with TestClient(TestServer(app)) as client:
+            ws = await client.ws_connect("/ws")
+            await recv_until(ws, "hello")
+            await ws.send_str(json.dumps({"type": "cmd", "v": 0.1, "w": 0.0}))
+            await asyncio.sleep(0.05)
+            assert t.publish(time.monotonic()) == (0.1, 0.0)
+            await ws.send_str(json.dumps({"type": "auto", "on": True}))
+            assert (await recv_until(ws, "auto_state"))["on"] is True
+            assert t.auto and node.enable.msgs[-1] is True
+            assert t.publish(time.monotonic()) is None                 # 不送放開後的 0，不跟自動駕駛搶
+            await ws.send_str(json.dumps({"type": "cmd", "v": 0.0, "w": 0.4}))
+            assert (await recv_until(ws, "auto_state"))["on"] is False  # 推搖桿：手動接手
+            assert not t.auto and node.enable.msgs[-1] is False
+            assert "手動接手" in (await recv_until(ws, "info"))["text"]
+            await ws.send_str(json.dumps({"type": "auto", "on": True}))
+            await recv_until(ws, "auto_state")
+            loop = asyncio.create_task(t.auto_status_loop(rate_hz=50))
+            t.auto_status, t.auto_status_t = json.dumps({"state": "done"}), time.monotonic() + 1
+            st = await recv_until(ws, "auto_status")
+            assert st["status"]["state"] == "done"
+            assert (await recv_until(ws, "auto_state"))["on"] is False  # 時間到：按鈕恢復
+            loop.cancel()
+            await ws.send_str(json.dumps({"type": "auto", "on": True}))
+            await recv_until(ws, "auto_state")
+            await ws.close()
+            await asyncio.sleep(0.05)
+            assert not t.auto and node.enable.msgs[-1] is False         # 斷線：關掉
 
     asyncio.run(run())
 
@@ -337,3 +395,37 @@ def test_cmd_passthrough_hints():
     assert h.tick(2.05) == (True, False)
     assert h.tick(2.5) == (False, False)                                     # 指令過期（上游不再發布）→ 當作 0，重新計時
     assert h.tick(3.1) == (False, True)
+
+
+def test_yaw_feedback_straightens_and_learns_bias():
+    """轉速回授（073）：停著學陀螺儀零點；簡化的車（實際轉速 = 偏轉 + 修正後的指令）走走停停：
+    積分停車時保留，偏轉逐段變小；轉彎時不累積；原地轉不介入。"""
+    import numpy as np
+    from hw.esp32_bridge import YawFeedback
+    y = YawFeedback()
+    bias, drift = -0.012, 0.0099          # space_s2b：往左偏 +0.0099 rad/s
+    t, w_out = 0.0, 0.0
+    def run(seconds, v, w):
+        nonlocal t, w_out
+        rates = []
+        for _ in range(int(seconds / 0.005)):
+            t += 0.005
+            actual = (drift + w_out) if abs(v) >= 0.05 else 0.0      # 簡化：轉速跟著修正後的指令
+            y.add_gyro(t, bias + actual)
+            if abs(t * 20 - round(t * 20)) < 1e-6:     # 20 Hz 送指令
+                w_out = y.command(v, w, t)
+            rates.append(actual - w)
+        return np.array(rates)
+    run(1.5, 0.0, 0.0)
+    assert y.bias_ready and y.bias == pytest.approx(bias, abs=1e-4)
+    errs = []
+    for _ in range(5):                     # 5 段直走 4 s、中間停 2 s
+        r = run(4.0, 0.25, 0.0)
+        errs.append(abs(r[-200:].mean()))  # 每段最後 1 s 的偏轉
+        run(2.0, 0.0, 0.0)
+    assert errs[-1] < 0.002 and errs[-1] < errs[0]            # 偏轉收斂到 0.1°/s 以下
+    integ_before = y.integ_fwd
+    assert integ_before < 0                                   # 學到往右修，停車後保留
+    run(1.0, 0.25, 0.5)                                       # 邊走邊轉：積分不變
+    assert y.integ_fwd == pytest.approx(integ_before)
+    assert y.command(0.0, 0.5, t + 0.05) == 0.5               # 原地轉不介入

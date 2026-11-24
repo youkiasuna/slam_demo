@@ -1,0 +1,3 @@
+# ESP32-CAM（AI-Thinker，鏡頭型號開機時序列埠會印）640×480 的相機內參（tools/calibrate_camera.py 產生）。
+# 2026-11-21 校正前：只有視角估計，phone_bridge 不去畸變（073）
+hfov_deg_guess: 60.0

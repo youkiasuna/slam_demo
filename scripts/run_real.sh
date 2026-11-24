@@ -13,6 +13,8 @@
 # 環境變數：ESP32_IP FAKE_ESP32 PHONE_PORT（8443）CAR（hw/car.yaml）RUN_NAME RECORD_ONLY VIEW（1：開 RViz，預設 1）
 #   RELOC LOOP LOOP_PG SCAN_MATCH EXCITE（預設都 1 / 2，和模擬的 b59 設定相同）TOPIC_TIMEOUT（等手機連線的秒數，預設 180）
 #   GUARD（預設 1；0 = 不用 nav/vio_guard.py，指令直接轉給馬達，見 nav/cmd_passthrough.py，072）
+#   AUTO（只錄影模式用，預設 0；1 = 同時開自動駕駛 drive/auto_drive.py，從遙控網頁按「開始自動駕駛」，073）
+#     AUTO_V（直走速度，預設 0.15 m/s）AUTO_MAX_S（一次最多幾秒，預設 30）AUTO_POLICY（模型，預設 outputs/policy/bc_v2/best.pt）
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -22,6 +24,9 @@ RUN="$ROOT/outputs/real/${RUN_NAME:-real}_$(date +%Y%m%d_%H%M%S)"
 mkdir -p "$RUN"
 echo "輸出目錄：$RUN"
 RECORD_ONLY="${RECORD_ONLY:-0}"
+AUTO="${AUTO:-0}"
+[[ "$AUTO" == 1 && "$RECORD_ONLY" != 1 ]] && { echo "AUTO=1 目前只支援 RECORD_ONLY=1" >&2; exit 1; }
+PIXI="$(command -v pixi || echo "$HOME/.pixi/bin/pixi")"
 RELOC="${RELOC:-1}"; LOOP="${LOOP:-1}"; LOOP_PG="${LOOP_PG:-1}"; SCAN_MATCH="${SCAN_MATCH:-2}"; EXCITE="${EXCITE:-1}"
 
 PIDS=()
@@ -75,12 +80,24 @@ python tools/check_topics.py "${CHECK_ARGS[@]}" | tee "$RUN/topic_check.json"
 
 BAG_TOPICS=(/imu/data /phone/imu /camera/image_raw /camera/camera_info /cmd_vel /tf_static)
 [[ "$WHEEL" == 1 ]] && BAG_TOPICS+=(/wheel/odom /wheel/ticks)
+if [[ "$AUTO" == 1 ]]; then
+  # 自動駕駛（073）：沒啟用時不發布 /cmd_vel，遙控網頁照常開；網頁按「開始自動駕駛」才開，一次最多 AUTO_MAX_S 秒
+  BAG_TOPICS+=(/auto_drive/status /auto_drive/enable)
+  start auto_drive.log env ROS_DOMAIN_ID="$ROS_DOMAIN_ID" OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE \
+    "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python drive/auto_drive.py --ros-args \
+    -p car:="${CAR:-$ROOT/hw/car.yaml}" -p v_fwd:="${AUTO_V:-0.15}" -p max_run_s:="${AUTO_MAX_S:-30.0}" \
+    -p policy_ckpt:="${AUTO_POLICY:-outputs/policy/bc_v2/best.pt}"
+  for _ in $(seq 1 60); do grep -q "就緒" "$RUN/auto_drive.log" 2>/dev/null && break; sleep 1; done
+  grep -q "就緒" "$RUN/auto_drive.log" || { echo "自動駕駛沒有啟動，看 $RUN/auto_drive.log" >&2; exit 1; }
+  echo "自動駕駛已就緒（待命，不會自己開）"
+fi
 if [[ "$RECORD_ONLY" == 1 ]]; then
   # 只錄感測器：遙控直接發 /cmd_vel（沒有 vio_guard）。回來後離線：MANIFEST=$RUN/car/car.json bash scripts/run_openvins.sh $RUN
   start record.log ros2 bag record -s mcap --storage-preset-profile zstd_fast -o "$RUN/bag" "${BAG_TOPICS[@]}"
   # pixi 啟動時會把 ROS_DOMAIN_ID 設回 61（pixi.toml activation），所以要在 pixi 裡面用 env 設（070）
   echo "錄影中。另開終端遙控：pixi run env ROS_DOMAIN_ID=$ROS_DOMAIN_ID python hw/teleop_key.py --topic /cmd_vel"
   echo "  或網頁遙控：pixi run env ROS_DOMAIN_ID=$ROS_DOMAIN_ID python hw/teleop_web.py --topic /cmd_vel ，瀏覽器開 http://<這台主機 IP>:8445"
+  [[ "$AUTO" == 1 ]] && echo "  自動駕駛：網頁按「開始自動駕駛」；推搖桿 / 按停車 / 關網頁就停"
   echo "Ctrl+C 結束"
   while true; do sleep 1; done
 fi
@@ -98,7 +115,6 @@ done' "$RUN/openvins/estimator_config.yaml"
 start tf_bridge.log python nav/slam_tf_bridge.py --ros-args -p use_sim_time:=false \
   -p imu_xyz_in_base:="[$(jget "m['imu']['xyz_in_base']" | tr ' ' ',')]" -p start_xy_yaw:="[0.0, 0.0, 0.0]" \
   -p base_height_m:="$(jget "m['base_height']")"
-PIXI="$(command -v pixi || echo "$HOME/.pixi/bin/pixi")"
 start depth_node.log env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE \
   "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python depth/live_depth_node.py --ros-args -p use_sim_time:=false
 MAP_WRITE=verified; NAV_LAYER=false

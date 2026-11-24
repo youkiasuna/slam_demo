@@ -140,6 +140,71 @@ def wheel_duties(v: float, w: float, track_width: float, max_wheel_speed: float,
     return out[0], out[1]
 
 
+class YawFeedback:
+    """轉速回授（073）：前進 / 倒退時用陀螺儀 z 修正角速度指令，讓直走真的直（不加編碼器、不改馬達參數）。
+
+    w_out = w + kp·e + ki·∫e，e = w − w_meas（w_meas 是扣掉零點、平均 avg_s 秒的陀螺儀 z）。
+    只在 |v| ≥ min_v 時作用：原地轉時馬達 duty 下限讓實際轉速遠大於指令（指令 0.19、實際 0.62 rad/s），回授會一直飽和。
+    積分只在接近直走（|w| < straight_w）時累積（轉彎時實際轉速和指令差很多，會把積分灌滿），
+    停車時保留（偏轉是車子本身的特性，下一段直接用學到的修正），前進和倒退各一個。
+    停著（指令為 0）超過 still_s 秒時更新陀螺儀零點。2026-11-20 直走時車頭往左偏 +0.48–0.59°/s（11-18 是 +0.01°/s）；
+    第一版停車就把積分清掉，走走停停時每段都從 0 累積、修正量追不上（space_s2b 直走平均修正 −0.057、仍偏 +0.0099 rad/s）。
+    """
+
+    def __init__(self, kp: float = 0.8, ki: float = 3.0, int_max: float = 0.3, min_v: float = 0.05,
+                 avg_s: float = 0.2, still_s: float = 1.0, bias: float = 0.0, straight_w: float = 0.05):
+        self.kp, self.ki, self.int_max, self.min_v, self.avg_s, self.still_s = kp, ki, int_max, min_v, avg_s, still_s
+        self.straight_w = straight_w
+        self.integ_fwd = self.integ_rev = 0.0
+        self.bias, self.bias_ready = bias, False
+        self.gyro: deque[tuple[float, float]] = deque()
+        self.lock = threading.Lock()   # add_gyro 在收封包的執行緒、command 在送指令的計時器
+        self.t_last: float | None = None
+        self.zero_since: float | None = None
+
+    def add_gyro(self, t: float, gz: float) -> None:
+        with self.lock:
+            self.gyro.append((t, gz))
+            while self.gyro and t - self.gyro[0][0] > max(self.avg_s, self.still_s):
+                self.gyro.popleft()
+
+    def measured(self, now: float, span: float) -> float | None:
+        with self.lock:
+            vals = [g for t, g in self.gyro if now - t <= span]
+        return sum(vals) / len(vals) if len(vals) >= 5 else None
+
+    def command(self, v: float, w: float, now: float) -> float:
+        dt = 0.0 if self.t_last is None else min(now - self.t_last, 0.2)
+        self.t_last = now
+        if abs(v) < 0.01 and abs(w) < 0.01:          # 停著：更新零點
+            self.zero_since = self.zero_since if self.zero_since is not None else now
+            if now - self.zero_since >= self.still_s:
+                g = self.measured(now, self.still_s)
+                if g is not None:   # 第一次停穩直接用（陀螺儀零點約 −0.012 rad/s，從 0 慢慢收斂會先修錯方向）
+                    self.bias = g if not self.bias_ready else 0.98 * self.bias + 0.02 * g
+                    self.bias_ready = True
+        else:
+            self.zero_since = None
+        if abs(v) < self.min_v:
+            return w
+        g = self.measured(now, self.avg_s)
+        if g is None:
+            return w
+        e = w - (g - self.bias)
+        integ = self.integ_fwd if v > 0 else self.integ_rev
+        if abs(w) < self.straight_w:
+            integ = max(-self.int_max, min(self.int_max, integ + e * dt))
+            if v > 0:
+                self.integ_fwd = integ
+            else:
+                self.integ_rev = integ
+        return w + self.kp * e + self.ki * integ
+
+    @property
+    def integ(self) -> float:
+        return self.integ_fwd
+
+
 class PingSync:
     """主機發起的往返量測，估計 host_time − esp_time（秒）。取視窗內往返最短的樣本。
     視窗短（10 s）是為了限制晶振漂移的影響（ESP32 約 ±20 ppm，10 s 內 < 0.2 ms）。"""
@@ -197,6 +262,9 @@ def main() -> int:
             p("sync_rate_hz", 10.0)
             p("imu_axes", "x,y,z")        # MPU6050 晶片軸 → 車身軸（見檔頭），照實際安裝方向填
             p("imu_rpy_deg", [0.0, 0.0, 0.0])   # 換軸後晶片相對車身的安裝角度（見檔頭，072）；car.yaml 的 imu.rpy_in_base_deg
+            p("yaw_feedback", True)       # 前進時用陀螺儀修正角速度，讓直走真的直（073，YawFeedback）
+            p("yaw_kp", 0.8)
+            p("yaw_ki", 3.0)
             p("wheel_radius", 0.0325)     # 後輪半徑（m），沒量過的初值，實測後填入
             p("counts_per_rev", 1320)     # 輪子轉一圈的脈衝數（每圈脈衝 × 減速比 × 4 倍頻；1320 是模擬用的值），照買到的馬達填
             p("wheel_window_s", 0.1)
@@ -210,6 +278,8 @@ def main() -> int:
                 self.get_logger().info(f"IMU 安裝角度補償 rpy {list(g('imu_rpy_deg'))}°")
             self.ticks = TickSpeed(int(g("counts_per_rev")), float(g("wheel_radius")), float(g("wheel_window_s")))
             self.kin = (g("track_width"), g("max_wheel_speed"), g("min_duty"))
+            self.yaw = YawFeedback(g("yaw_kp"), g("yaw_ki")) if g("yaw_feedback") else None
+            self.yaw_log = {"n": 0, "corr": 0.0}
             self.cmd_timeout = g("cmd_timeout_s")
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self.sock.bind(("0.0.0.0", g("local_port")))
@@ -240,6 +310,12 @@ def main() -> int:
 
         def send_cmd(self) -> None:
             v, w = self.cmd if time.monotonic() - self.cmd_time < self.cmd_timeout else (0.0, 0.0)
+            if self.yaw is not None:
+                w_out = self.yaw.command(v, w, time.monotonic())
+                if w_out != w:
+                    self.yaw_log["n"] += 1
+                    self.yaw_log["corr"] += w_out - w
+                w = w_out
             left, right = wheel_duties(v, w, *self.kin)
             self.sock.sendto(CMD.pack(b"C", self.next_seq(), left, right), self.esp)
 
@@ -302,6 +378,8 @@ def main() -> int:
                 msg.header.frame_id = self.frame
                 msg.linear_acceleration.x, msg.linear_acceleration.y, msg.linear_acceleration.z = apply(self.imu_m, a)
                 msg.angular_velocity.x, msg.angular_velocity.y, msg.angular_velocity.z = apply(self.imu_m, w)
+                if self.yaw is not None:
+                    self.yaw.add_gyro(time.monotonic(), msg.angular_velocity.z)
                 msg.orientation_covariance[0] = -1.0   # 不提供姿態
                 self.imu_pub.publish(msg)
                 self.stats["imu"] += 1
@@ -311,8 +389,12 @@ def main() -> int:
                 self.get_logger().warn(f"還沒收到 ESP32 的同步回覆（{self.esp[0]}:{self.esp[1]}）")
                 return
             wheel = f"、輪速 {self.stats['wheel'] / 5.0:.0f} Hz" if self.stats.get("wheel") else ""
+            yaw = ""
+            if self.yaw is not None and self.yaw_log["n"]:
+                yaw = f"、轉速回授平均修正 {self.yaw_log['corr'] / self.yaw_log['n']:+.3f} rad/s（{self.yaw_log['n']} 次）、積分（前進）{self.yaw.integ_fwd:+.3f}、陀螺儀零點 {self.yaw.bias:+.4f}"
+            self.yaw_log = {"n": 0, "corr": 0.0}
             self.get_logger().info(f"IMU {self.stats['imu'] / 5.0:.0f} Hz、遺失封包 {self.stats['lost_packets']}、"
-                                   f"異常旗標 {self.stats['flags']}、最短往返 {self.sync.min_rtt * 1e3:.1f} ms{wheel}")
+                                   f"異常旗標 {self.stats['flags']}、最短往返 {self.sync.min_rtt * 1e3:.1f} ms{wheel}{yaw}")
             if self.stats["imu"] == 0:
                 self.get_logger().warn("5 秒沒有 IMU 資料：MPU6050 停了（舊韌體不會自己恢復，按 ESP32 的 EN 重開；新韌體 100 ms 內會重新初始化）")
             elif self.stats["imu_reinit"]:

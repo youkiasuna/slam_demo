@@ -5,9 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Iterator
 
-import rosbag2_py
-from rclpy.serialization import deserialize_message
-from rosidl_runtime_py.utilities import get_message
+try:
+    import rosbag2_py
+    from rclpy.serialization import deserialize_message
+    from rosidl_runtime_py.utilities import get_message
+except ImportError:   # pixi 的 depth 環境沒有 rosbag2_py：read_timed 改用純 Python 的 rosbags（更新紀錄 073）
+    rosbag2_py = None
 
 
 def bag_topics(bag: Path) -> set[str]:
@@ -34,6 +37,9 @@ def read_messages(bag: Path, topics: list[str]) -> Iterator[tuple[str, object]]:
 
 def read_timed(bag: Path, topics: list[str]) -> Iterator[tuple[str, int, object]]:
     """和 read_messages 一樣，另外給錄影收到的時間（ns，主機時鐘）：沒有 header 的訊息（/cmd_vel 的 Twist）用這個。"""
+    if rosbag2_py is None:
+        yield from _read_timed_rosbags(bag, topics)
+        return
     reader = rosbag2_py.SequentialReader()
     reader.open(rosbag2_py.StorageOptions(uri=str(bag), storage_id="mcap"),
                 rosbag2_py.ConverterOptions("cdr", "cdr"))
@@ -43,6 +49,17 @@ def read_timed(bag: Path, topics: list[str]) -> Iterator[tuple[str, int, object]
     while reader.has_next():
         topic, data, t_ns = reader.read_next()
         yield topic, t_ns, deserialize_message(data, classes[topic])
+
+
+def _read_timed_rosbags(bag: Path, topics: list[str]) -> Iterator[tuple[str, int, object]]:
+    """rosbags 版的 read_timed：訊息欄位名稱和 rclpy 的相同（Image.data 是 numpy 陣列）。"""
+    from rosbags.rosbag2 import Reader
+    from rosbags.typesys import Stores, get_typestore
+    store = get_typestore(Stores.ROS2_JAZZY)
+    with Reader(bag) as reader:
+        conns = [c for c in reader.connections if c.topic in topics]
+        for conn, t_ns, raw in reader.messages(connections=conns):
+            yield conn.topic, t_ns, store.deserialize_cdr(raw, conn.msgtype)
 
 
 def stamp_s(msg) -> float:

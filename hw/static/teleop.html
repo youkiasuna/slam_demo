@@ -21,6 +21,7 @@
   #pad .hint { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted);
                font-size: 0.8rem; pointer-events: none; }
   button { font-size: 1.2rem; padding: 14px 20px; border: 0; border-radius: 8px; background: #c2410c; color: #fff; width: 100%; }
+  button.go { background: #15803d; }
   table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
   td { padding: 4px 0; } td:last-child { text-align: right; }
   label { display: block; margin: 8px 0 2px; font-size: 0.9rem; }
@@ -44,6 +45,17 @@
   </div>
 </div>
 <div class="card">
+  <button id="auto" class="go">開始自動駕駛</button>
+  <p class="muted">車子照模型的判斷開（一次有時間上限，預設 30 秒；前方太近時不會往前）。推搖桿、按鍵盤、按停車、切到別的分頁或關掉網頁都會立刻停止自動駕駛。</p>
+  <table>
+    <tr><td>狀態</td><td id="aState">—</td></tr>
+    <tr><td>模型判斷（左 / 直 / 右 的機率）</td><td id="aCls">—</td></tr>
+    <tr><td>指令（v, w）</td><td id="aCmd">—</td></tr>
+    <tr><td>前方障礙距離（左 / 中 / 右）</td><td id="aClear">—</td></tr>
+    <tr><td>剩餘時間</td><td id="aLeft">—</td></tr>
+  </table>
+</div>
+<div class="card">
   <label>最高速度 <span id="vVal"></span> m/s</label>
   <input id="vMax" type="range" min="0.05" max="0.25" step="0.01" value="0.25">
   <label>最高轉速 <span id="wVal"></span> rad/s</label>
@@ -59,13 +71,15 @@
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-let ws = null, joy = null, keys = new Set(), lastSent = [0, 0], camUrl = null;
+let ws = null, joy = null, keys = new Set(), lastSent = [0, 0], camUrl = null, autoOn = false;
+const STATE_NAMES = { idle: "待命（手動）", running: "自動駕駛中", stale: "畫面中斷，已停車", done: "時間到，已停車" };
+const CLS_NAMES = ["左轉", "直走", "右轉"];
 
 function connect() {
   ws = new WebSocket(`ws://${location.host}/ws`);
   ws.binaryType = "blob";
   ws.onopen = () => { $("sConn").textContent = "已連線"; $("sConn").className = ""; };
-  ws.onclose = () => { $("sConn").textContent = "已斷線，3 秒後重連"; $("sConn").className = "bad"; setTimeout(connect, 3000); };
+  ws.onclose = () => { $("sConn").textContent = "已斷線，3 秒後重連"; $("sConn").className = "bad"; showAuto(false); setTimeout(connect, 3000); };
   ws.onmessage = (e) => {
     if (typeof e.data !== "string") {   // 車上手機的畫面（JPEG）
       const url = URL.createObjectURL(e.data);
@@ -85,9 +99,33 @@ function connect() {
       alert(`另一台裝置（${m.active}）正在開車，同時只給一台開`);
     } else if (m.type === "info") {
       $("sInfo").textContent = m.text;
+    } else if (m.type === "auto_state") {
+      showAuto(m.on);
+    } else if (m.type === "auto_status") {
+      showAutoStatus(m);
     }
   };
 }
+
+function showAuto(on) {
+  autoOn = on;
+  $("auto").textContent = on ? "停止自動駕駛" : "開始自動駕駛";
+  $("auto").className = on ? "" : "go";
+}
+function showAutoStatus(m) {
+  const s = m.status;
+  if (m.age > 2) { $("aState").textContent = "自動駕駛程式沒有回應"; $("aState").className = "bad"; return; }
+  $("aState").textContent = STATE_NAMES[s.state] || s.state;
+  $("aState").className = s.state === "running" ? "" : (s.state === "idle" ? "" : "bad");
+  if (s.p_smooth) {
+    $("aCls").textContent = `${CLS_NAMES[s.cls]}（${s.p_smooth.map((x) => x.toFixed(2)).join(" / ")}）`;
+    $("aCmd").textContent = `${s.v.toFixed(2)}, ${s.w.toFixed(2)}${s.blocked ? "（前方太近，不往前）" : ""}${s.sent ? "" : "　未送出"}`;
+  }
+  const c = s.clearance;
+  $("aClear").textContent = c ? `${c.left.toFixed(2)} / ${c.center.toFixed(2)} / ${c.right.toFixed(2)} m（2 m = 沒看到）` : "沒有深度安全層";
+  $("aLeft").textContent = s.remaining_s == null ? "—" : `${s.remaining_s.toFixed(0)} 秒`;
+}
+$("auto").onclick = () => send({ type: "auto", on: !autoOn });
 
 function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
 function showLimits() { $("vVal").textContent = (+$("vMax").value).toFixed(2); $("wVal").textContent = (+$("wMax").value).toFixed(2); }

@@ -10,6 +10,10 @@
   - 同時只給一台裝置開車：別的 IP 連進來會被拒絕（網頁顯示原因），同一個 IP 重連就取代舊連線
   - 速度限制在 --max-v / --max-w 以內（網頁的滑桿只能調低）
 
+自動駕駛（drive/auto_drive.py，073）：網頁按「開始自動駕駛」後，每 50 ms 發布 /auto_drive/enable true（網頁斷線就不再送，
+自動駕駛 0.5 s 後停車）；推搖桿 / 按鍵 / 按停車 / 切到別的分頁 → 立刻送 false、改回手動。開始時遙控這邊馬上停止發布 /cmd_vel，
+不和自動駕駛搶。/auto_drive/status 轉給網頁顯示（模型判斷、前方距離、剩餘時間）；自動駕駛回報時間到時按鈕自己恢復。
+
 畫面：訂閱 /camera/image_raw，縮成 320×240、JPEG 傳給網頁（--preview-hz，0 表示不傳）。
 
   pixi run python hw/teleop_web.py [--topic /cmd_vel_safe] [--port 8445] [--max-v 0.25] [--max-w 0.8]
@@ -60,7 +64,8 @@ class TeleopWeb:
         from action_msgs.srv import CancelGoal
         from geometry_msgs.msg import Twist
         from sensor_msgs.msg import Image
-        self.Twist = Twist
+        from std_msgs.msg import Bool, String
+        self.Twist, self.Bool = Twist, Bool
         self.CancelGoal = CancelGoal
         self.cancel_cli = node.create_client(CancelGoal, "/navigate_to_pose/_action/cancel_goal")
         self.last_active = -1e9     # 最後一次送非 0 指令的時間
@@ -75,6 +80,27 @@ class TeleopWeb:
         self.frame_seq = 0
         if preview_hz > 0:
             node.create_subscription(Image, "/camera/image_raw", self.on_image, 2)
+        self.auto = False                   # 網頁有沒有按開始自動駕駛
+        self.auto_pub = node.create_publisher(Bool, "/auto_drive/enable", 10)
+        self.auto_status = None             # 最新的 /auto_drive/status（JSON 字串，rclpy 執行緒寫入）
+        self.auto_status_t = -1e9
+        self.auto_on_t = -1e9               # 最近一次按開始的時間（之前收到的「時間到」不算）
+        node.create_subscription(String, "/auto_drive/status", self.on_auto_status, 10)
+
+    def on_auto_status(self, msg) -> None:
+        self.auto_status, self.auto_status_t = msg.data, time.monotonic()
+
+    def set_auto(self, on: bool) -> None:
+        """開 / 關自動駕駛，馬上發布一次。開的時候遙控這邊停止發布 /cmd_vel（不送放開後那 1 秒的 0），不跟自動駕駛搶。"""
+        if on:
+            self.state.stop()
+            self.last_active = -1e9
+            if not self.auto:
+                self.auto_on_t = time.monotonic()
+        if on != self.auto:
+            self.node.get_logger().info(f"自動駕駛：{'開始' if on else '關閉'}")
+        self.auto = on
+        self.auto_pub.publish(self.Bool(data=on))
 
     def on_image(self, msg) -> None:
         self.frame, self.frame_seq = msg, self.frame_seq + 1
@@ -131,25 +157,59 @@ class TeleopWeb:
                 if m.get("type") == "cmd":
                     self.state.set(m.get("v", 0.0), m.get("w", 0.0), now)
                     if self.state.v or self.state.w:
+                        if self.auto:
+                            await self.auto_off(ws, "手動接手：自動駕駛已關閉")
                         if self.cancel_nav(now):
                             await ws.send_str(json.dumps({"type": "info", "text": "已取消導航目標，改由網頁控制"}))
                 elif m.get("type") == "stop":
                     self.state.stop()
                     self.last_active = now          # 再送 QUIET_AFTER_S 秒的 0
+                    if self.auto:
+                        await self.auto_off(ws, "已停車：自動駕駛已關閉")
                     if self.cancel_nav(now):
                         await ws.send_str(json.dumps({"type": "info", "text": "已取消導航目標"}))
+                elif m.get("type") == "auto":
+                    if m.get("on"):
+                        self.set_auto(True)
+                        await ws.send_str(json.dumps({"type": "auto_state", "on": True}))
+                    else:
+                        await self.auto_off(ws, "自動駕駛已關閉")
         finally:
             if self.active and self.active[0] is ws:
                 self.active = None
                 self.state.stop()
+                self.set_auto(False)
                 self.publish(time.monotonic(), force=True)
             self.node.get_logger().info(f"遙控網頁已斷線：{request.remote}（已停車）")
         return ws
 
+    async def auto_off(self, ws, text: str) -> None:
+        self.set_auto(False)
+        await ws.send_str(json.dumps({"type": "auto_state", "on": False}))
+        await ws.send_str(json.dumps({"type": "info", "text": text}))
+
     async def publish_loop(self, rate_hz: float = 20.0) -> None:
         while True:
             self.publish(time.monotonic())
+            if self.active is not None:     # 有網頁連著才送（斷線就不送，自動駕駛 0.5 s 後自己停）
+                self.auto_pub.publish(self.Bool(data=self.auto))
             await asyncio.sleep(1.0 / rate_hz)
+
+    async def auto_status_loop(self, rate_hz: float = 5.0) -> None:
+        """把自動駕駛的狀態轉給網頁；自動駕駛回報時間到（done）時把按鈕改回「開始」。"""
+        while True:
+            await asyncio.sleep(1.0 / rate_hz)
+            if self.active is None or self.auto_status is None:
+                continue
+            ws = self.active[0]
+            try:
+                st = json.loads(self.auto_status)
+                await ws.send_str(json.dumps({"type": "auto_status", "status": st, "on": self.auto,
+                                              "age": round(time.monotonic() - self.auto_status_t, 1)}))
+                if self.auto and st.get("state") == "done" and self.auto_status_t > self.auto_on_t + 0.1:
+                    await self.auto_off(ws, "自動駕駛時間到，已停車")
+            except ConnectionResetError:
+                pass
 
     async def preview_loop(self) -> None:
         import cv2
@@ -200,7 +260,7 @@ def main() -> int:
         runner = web.AppRunner(app)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", args.port).start()
-        tasks = [teleop.publish_loop()] + ([teleop.preview_loop()] if args.preview_hz > 0 else [])
+        tasks = [teleop.publish_loop(), teleop.auto_status_loop()] + ([teleop.preview_loop()] if args.preview_hz > 0 else [])
         await asyncio.gather(*tasks)
 
     try:
