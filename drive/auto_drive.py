@@ -4,7 +4,8 @@
   - 預設不開：要收到 /auto_drive/enable（std_msgs/Bool）true 才開；遙控網頁（hw/teleop_web.py）按「開始自動駕駛」後每 50 ms 送一次，
     enable_timeout_s 內沒收到（網頁關掉、斷線、手機鎖螢幕）就停
   - 一次最多開 max_run_s 秒，時間到停車；要先關掉再開才會重新計時
-  - 畫面超過 stale_s 沒更新（手機斷線、自動鎖定）就送 0
+  - 畫面超過 stale_s（1 s）沒更新（手機斷線、自動鎖定）就送 0；畫面晚到時（用拍攝時間算）只在上一張看到的前方空間內往前（autopilot.coast）
+    074：實車手機畫面開車時一陣一陣送到，平均晚 0.27 s、最多 0.67 s；原本 0.5 s 就停車，開起來一頓一頓
   - 沒啟用時不發布 /cmd_vel（遙控網頁可以直接開）；停下來那一刻送一次 0（ESP32 橋接 0.5 s 沒收到指令也會自己停）
 沒啟用時模型照樣跑，/auto_drive/status 照樣發布，遙控網頁可以先看模型的判斷和前方距離再決定要不要開。
 
@@ -27,13 +28,13 @@ import numpy as np
 import rclpy
 from geometry_msgs.msg import Twist
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
 from std_msgs.msg import Bool, String
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from drive.autopilot import PilotConfig, RunGate, load_pilot  # noqa: E402
+from drive.autopilot import PilotConfig, RunGate, SpinPulser, coast, load_pilot  # noqa: E402
 
 
 def resolve(path: str) -> Path | None:
@@ -55,13 +56,16 @@ class AutoDrive(Node):
         defaults = PilotConfig()
         for k in ("v_fwd", "turn_w", "turn_v", "ema_s", "margin", "stop_m", "release_m"):
             p(k, float(getattr(defaults, k)))
+        p("approach_m", 0.6)   # 實車第一次（074）模型離障礙很遠就一直原地轉；0 = 完全照模型
+        p("spin_on_s", 0.3)    # 原地轉「轉 0.3 s、停 0.4 s」（074：畫面晚到讓連續轉多轉 20–40°）；spin_off_s 0 = 連續轉
+        p("spin_off_s", 0.4)
         p("max_run_s", 30.0)
         p("enable_timeout_s", 0.5)
-        p("stale_s", 0.5)
+        p("stale_s", 1.0)
         p("rate_hz", 20.0)
         p("torch_threads", 2)
         g = lambda name: self.get_parameter(name).value
-        cfg = PilotConfig(**{k: float(g(k)) for k in ("v_fwd", "turn_w", "turn_v", "ema_s", "margin", "stop_m", "release_m")})
+        cfg = PilotConfig(**{k: float(g(k)) for k in ("v_fwd", "turn_w", "turn_v", "ema_s", "margin", "stop_m", "release_m", "approach_m")})
         import cv2
         import torch
         cv2.setNumThreads(1)
@@ -72,17 +76,22 @@ class AutoDrive(Node):
         self.gate = RunGate(float(g("enable_timeout_s")), float(g("max_run_s")), float(g("stale_s")))
         self.cmd = (0.0, 0.0)
         self.decision = None
+        self.frame_stamp: float | None = None   # 做這個決策的畫面的拍攝時間（主機時鐘，phone_bridge 對過時）
+        self.stop_m = cfg.stop_m
+        self.pulser = SpinPulser(float(g("spin_on_s")), float(g("spin_off_s")))
         self.latest = None
         self.lock = threading.Lock()
         self.cmd_pub = self.create_publisher(Twist, g("cmd_topic"), 10)
         self.status_pub = self.create_publisher(String, "/auto_drive/status", 10)
-        self.create_subscription(Image, g("image_topic"), self.on_image, qos_profile_sensor_data)
+        # 可靠傳送、只留最新一張：074 實車用盡力傳送（qos_profile_sensor_data）時 640×480 影像每秒只收到約 5 張、
+        # 常超過 0.5 s 沒有畫面（同時錄影的可靠訂閱收到 15 張 / 秒、最大間隔 112 ms）
+        self.create_subscription(Image, g("image_topic"), self.on_image, QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))
         self.create_subscription(Bool, "/auto_drive/enable", self.on_enable, 10)
         self.create_timer(1.0 / float(g("rate_hz")), self.tick)
         self.last_state = "idle"
         self.last_status = -1e9
         self.get_logger().info(f"就緒：等待 /auto_drive/enable（直走 {cfg.v_fwd} m/s、轉彎 {cfg.turn_w} rad/s、"
-                               f"前方 {cfg.stop_m} m 內不往前、一次最多 {g('max_run_s')} s）")
+                               f"前方 {cfg.approach_m} m 內才照模型轉（0 = 一直照模型）、{cfg.stop_m} m 內不往前、一次最多 {g('max_run_s')} s）")
 
     def on_image(self, msg: Image) -> None:
         with self.lock:
@@ -100,16 +109,22 @@ class AutoDrive(Node):
     def tick(self) -> None:
         with self.lock:
             msg, self.latest = self.latest, None
+        self.pilot.set_active(self.last_state == "running")
         if msg is not None:
             img = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step)[:, : msg.width * 3].reshape(msg.height, msg.width, 3)
             if msg.encoding.lower().startswith("rgb"):
                 img = img[..., ::-1]
-            self.decision = self.pilot.step(msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9, img)
+            self.frame_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+            self.decision = self.pilot.step(self.frame_stamp, img)
             self.cmd = (self.decision.v, self.decision.w)
         now = time.monotonic()
         state, stopped = self.gate.update(now)
         if state == "running":
-            self.publish_cmd(*self.cmd)
+            v, w = self.cmd
+            if self.frame_stamp is not None and self.decision is not None and self.decision.clearance is not None:
+                age = max(self.get_clock().now().nanoseconds * 1e-9 - self.frame_stamp, 0.0)
+                v, w = coast(v, w, self.decision.clearance.center, age, self.stop_m)
+            self.publish_cmd(*self.pulser.apply(now, v, w))
         elif state == "stale" or stopped:
             self.publish_cmd(0.0, 0.0)
         changed = state != self.last_state

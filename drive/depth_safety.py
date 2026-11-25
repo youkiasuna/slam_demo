@@ -28,13 +28,15 @@ class Geometry:
     cy: float
     cam_height: float     # 鏡頭離地（m）
     pitch_up: float       # 鏡頭往上仰（rad；car.yaml rpy 的 pitch 取負號）
-    half_width: float = 0.13   # 中區：車寬一半 0.08 + 0.05 餘裕
+    half_width: float = 0.13   # 中區：車寬一半 0.08 + 0.05 餘裕（以車身中線為準）
+    lat_offset: float = 0.0    # 鏡頭在車身中線左邊幾公尺（car.yaml camera.xyz_in_base 的 y）。074 之前沒算：
+                               # 鏡頭偏左 6.5 cm，中區以鏡頭為中心時車身右緣 1.5 cm 不在中區內，實車撞到的椅腳都在右邊
 
     @classmethod
     def from_manifest(cls, m: dict) -> "Geometry":
         c = m["camera"]
         return cls(c["fx"], c["fy"], c["cx"], c["cy"], m["camera_xyz_in_base"][2] + m["base_height"],
-                   math.radians(-c["rpy_in_base_deg"][1]))
+                   math.radians(-c["rpy_in_base_deg"][1]), lat_offset=m["camera_xyz_in_base"][1])
 
     def floor_depth(self, v: np.ndarray) -> np.ndarray:
         """第 v 列的地板在相機座標的深度 z（地平線以上為 inf）。"""
@@ -135,8 +137,9 @@ class Clearance:
 
 
 def clearance(depth: np.ndarray, g: Geometry, scale: float, stride: int = 4, max_range: float = 2.0,
-              obst_min_z: float = 0.04, obst_max_z: float = 0.40, side_width: float = 0.45) -> Clearance:
-    """校正後的深度 → 左 / 中 / 右 三區最近障礙的前方距離（沒有障礙時為 max_range）。"""
+              obst_min_z: float = 0.025, obst_max_z: float = 0.40, side_width: float = 0.45) -> Clearance:
+    """校正後的深度 → 左 / 中 / 右 三區最近障礙的前方距離（沒有障礙時為 max_range）。
+    左右以車身中線為準（鏡頭偏左 lat_offset）。離地下限 074 從 4 cm 降到 2.5 cm（實車撞到椅子底座；073 地板校正後地板高度在 ±1.5 cm 內）。"""
     h, w = depth.shape
     k = 640.0 / w if abs(g.cx * 2 - w) > 40 else 1.0    # 深度圖縮過時把像素座標換回內參的解析度
     vv, uu = np.mgrid[0:h:stride, 0:w:stride]
@@ -152,8 +155,9 @@ def clearance(depth: np.ndarray, g: Geometry, scale: float, stride: int = 4, max
     def near(mask):
         sel = fwd[obst & mask]
         return float(np.percentile(sel, 10)) if sel.size >= 8 else max_range
-    return Clearance(left=near((x < -g.half_width) & (x > -side_width)), center=near(np.abs(x) <= g.half_width),
-                     right=near((x > g.half_width) & (x < side_width)), scale=scale)
+    y = g.lat_offset - x      # 車身座標的左右（左正）：影像的 x 往右、鏡頭在中線左邊 lat_offset
+    return Clearance(left=near((y > g.half_width) & (y < side_width)), center=near(np.abs(y) <= g.half_width),
+                     right=near((y < -g.half_width) & (y > -side_width)), scale=scale)
 
 
 class ScaleFilter:

@@ -6,6 +6,8 @@
 #   沒有真值：不算 ATE，改報路程與終點離出發點的距離（建圖圈回到出發點時就是漂移）；OV_WHEEL=1 直接用錄到的 /wheel/odom（ESP32）。
 # 環境變數 OV_SET="key=value key=value" 可臨時覆蓋設定。
 # PLAY_START=<秒>：從錄影第幾秒開始播（實車錄影前面常有一大段靜止等待，OpenVINS 初始化只需要開車前幾秒靜止，070）。
+# PLAY_DURATION=<秒>：只播這麼久（074：一份錄影裡挑一段）。
+# OV_HINTS=rot | rot_still：依錄影裡的 /cmd_vel 送原地轉（與靜止）提示（tools/hint_replay.py，和實車即時跑時一樣，072 / 074）。
 # OV_STEREO=1：用錄影裡的雙目（cam0 + cam1，場景要用 STEREO_BASELINE 錄，更新紀錄 056）。
 # OV_DEGRADE=phone：影像先經過 tools/camera_degrade.py 變成像手機拍的（捲簾快門、動態模糊、雜訊、JPEG、時間偏移與抖動，
 #   更新紀錄 061）；可再加覆蓋，例如 OV_DEGRADE="phone readout_s=0 jpeg=0"。
@@ -74,7 +76,7 @@ if [[ -n "${OV_DEGRADE:-}" ]]; then
   degrade_args+=(-p "spec:=$OV_DEGRADE")
   python -c 'import sys; sys.path.insert(0, sys.argv[1]); from camera_degrade import parse_spec; parse_spec(sys.argv[2])' "$ROOT/tools" "$OV_DEGRADE"
 fi
-echo "${OV_SET:-} accel_scale=${OV_ACCEL_SCALE:-1 1 1} stereo=$STEREO wheel=$WHEEL cpr=${OV_WHEEL_CPR:-1320} window=${OV_WHEEL_WINDOW:-0.1} wheel_args=${OV_WHEEL_ARGS:-none} degrade=${OV_DEGRADE:-none}" > "$OUT/overrides.txt"
+echo "${OV_SET:-} hints=${OV_HINTS:-none} play=${START}+${PLAY_DURATION:-all} accel_scale=${OV_ACCEL_SCALE:-1 1 1} stereo=$STEREO wheel=$WHEEL cpr=${OV_WHEEL_CPR:-1320} window=${OV_WHEEL_WINDOW:-0.1} wheel_args=${OV_WHEEL_ARGS:-none} degrade=${OV_DEGRADE:-none}" > "$OUT/overrides.txt"
 [[ "$REAL" == 1 || -f "$RUN/truth.tum" ]] || python "$ROOT/tools/export_truth.py" --bag "$RUN/bag" --out "$RUN/truth.tum"
 
 # 注意：非互動式 bash 放到背景的程式會忽略 SIGINT，所以一律用 SIGTERM 讓它們正常收尾
@@ -113,11 +115,19 @@ PIDS+=("$SLAMBAG")
 sleep 3
 
 start_wall=$(date +%s.%N)
-ros2 bag play "$RUN/bag" --clock "${PLAY_CLOCK_HZ:-200}" --rate "$RATE" --start-offset "$START" \
+if [[ -n "${OV_HINTS:-}" ]]; then
+  setsid python "$ROOT/tools/hint_replay.py" "$RUN/bag" "$OV_HINTS" >"$OUT/hints.log" 2>&1 &
+  HINT_PID="$!"
+  PIDS+=("$HINT_PID")
+  sleep 2
+fi
+dur_args=(); [[ -n "${PLAY_DURATION:-}" ]] && dur_args=(--playback-duration "$PLAY_DURATION")
+ros2 bag play "$RUN/bag" --clock "${PLAY_CLOCK_HZ:-200}" --rate "$RATE" --start-offset "$START" "${dur_args[@]}" \
   --topics "${play_topics[@]}" "${play_remap[@]}" >"$OUT/play.log" 2>&1
 end_wall=$(date +%s.%N)
 sleep 2
 kill -TERM -- "-$LOGGER" "-$SLAMBAG" 2>/dev/null || true
+[[ -n "${HINT_PID:-}" ]] && { kill -INT -- "-$HINT_PID" 2>/dev/null || true; }
 for _ in $(seq 1 20); do kill -0 "$LOGGER" 2>/dev/null || kill -0 "$SLAMBAG" 2>/dev/null || break; sleep 0.5; done
 if [[ -n "${DEGRADE_PID:-}" ]]; then
   # 劣化節點先結束，讓它印出總張數（報告的 degrade_frames_ratio 用，更新紀錄 065）

@@ -46,7 +46,7 @@
 | 3 | 建圖：SLAM 位姿 + 深度 → occupancy grid，與真值比較 | 進行中：DA3 + VIO 尺度校正；蒸餾學生模型（精度勝老師、延遲 1/3） |
 | 4 | 導航：RViz 點目標 → Nav2 → 到達，5 個目標來回無碰撞 | 進行中：外圈走廊真值深度 5/5；VIO 失效恢復（靜止提示、原地掃描、多視角重新定位）；房間內部真值深度 seed 42 31/32、0 碰撞；6 個沒測過的場景加 seed 42：b33 28/28、到達點 0.2 m 內 21/28、0 接觸（b27 32/32、17/32；b25 28/32、10/32）；純相機在內部還不行，外圈到達率約 45% |
 | 5 | 故障注入：IMU 時間偏移與抖動、掉幀、WiFi 延遲 | 完成：抖動需 ≤ 5 ms；IMU 方案依實機量到的手機抖動決定 |
-| 6 | 實機：ESP32 IMU 韌體、手機串流、相機–IMU 校正、監督下試車 | 第一版硬體（手機單目 + ESP32：MPU6050、TT 馬達）的一鍵流程 `scripts/run_real.sh` 完成（只錄影 / 建圖圈 + 導航，空跑通過，060）；後輪霍爾編碼器韌體已接好；實車調參工具（IMU 軸向與雜訊、馬達、相機–IMU 角度與時間差、編碼器、VIO 參數掃描）完成（062）；實車上線（070）：iPhone 11 內參 rms 0.37 px、相機–IMU 角度與時間差、網頁遙控、兩段實車錄影；離線 OpenVINS 在 IMU 雜訊改成開車震動的等級後不再發散（沒有真值）；IMU 停掉時韌體會自己重新初始化（071）；直線 85 cm 來回單目尺度大 35% 且越來越偏（071）；暫不加編碼器，只用畫面 + MPU6050；072：MPU6050 安裝角度補償、實車即時 VIO 原地轉發散（離線加提示 205 → 2.6 m）、行為模仿第一版與單目深度安全層（還不能上車）、ESP32-CAM 韌體（未上機）；073：陀螺儀轉速回授修直線偏移、同一房間示範重訓（驗證 0.817）、看畫面自動行駛節點（遙控網頁開關、深度安全層改逆深度地板校正，離線與不接硬體測過，實車未測） |
+| 6 | 實機：ESP32 IMU 韌體、手機串流、相機–IMU 校正、監督下試車 | 第一版硬體（手機單目 + ESP32：MPU6050、TT 馬達）的一鍵流程 `scripts/run_real.sh` 完成（只錄影 / 建圖圈 + 導航，空跑通過，060）；後輪霍爾編碼器韌體已接好；實車調參工具（IMU 軸向與雜訊、馬達、相機–IMU 角度與時間差、編碼器、VIO 參數掃描）完成（062）；實車上線（070）：iPhone 11 內參 rms 0.37 px、相機–IMU 角度與時間差、網頁遙控、兩段實車錄影；離線 OpenVINS 在 IMU 雜訊改成開車震動的等級後不再發散（沒有真值）；IMU 停掉時韌體會自己重新初始化（071）；直線 85 cm 來回單目尺度大 35% 且越來越偏（071）；暫不加編碼器，只用畫面 + MPU6050；072：MPU6050 安裝角度補償、實車即時 VIO 原地轉發散（離線加提示 205 → 2.6 m）、行為模仿第一版與單目深度安全層（還不能上車）、ESP32-CAM 韌體（未上機）；073：陀螺儀轉速回授修直線偏移、同一房間示範重訓（驗證 0.817）、看畫面自動行駛節點（遙控網頁開關、深度安全層改逆深度地板校正，離線與不接硬體測過，實車未測）；074：實車監督測試自動駕駛、修 7 個問題（接近距離、可靠傳送、車身中線區塊、卡住脫困、轉一下停一下等）；即時與離線 SLAM 12 組設定 × 3 段全部發散（重新量的鏡頭角度也一樣）；行為模仿換一天的畫面 0.55–0.57（驗證 0.79–0.83） |
 
 ## 環境
 
@@ -73,7 +73,7 @@ pixi run test                     # 單元測試
 | --- | --- |
 | `pixi run record` | 產生場景 → Gazebo → 資料收集駕駛 → 錄影（含完整性檢查）。環境變數 `SEED`、`IMU_MOUNT`、`IMU_RATE`、`STYLE`、`SPEED`、`RECORD_DEPTH`、`CAMERA_RATE`、`STEREO_BASELINE`（m，> 0 時多錄右相機，056） |
 | `pixi run matrix` | 階段 2 測試矩陣：多份錄影 × OpenVINS / ORB-SLAM3，彙整到 `outputs/reports/` |
-| `bash scripts/run_openvins.sh <run>` | 對一份錄影跑 OpenVINS 並評估（`OV_SET` 可臨時覆蓋參數；`OV_STEREO=1` 用雙目錄影的左右相機；`OV_DEGRADE=phone` 影像先變成像手機拍的，061；`OV_WHEEL_ARGS` 模擬編碼器的輪徑 / 時間戳 / 打滑誤差，063） |
+| `bash scripts/run_openvins.sh <run>` | 對一份錄影跑 OpenVINS 並評估（`OV_SET` 可臨時覆蓋參數；`OV_STEREO=1` 用雙目錄影的左右相機；`OV_DEGRADE=phone` 影像先變成像手機拍的，061；`OV_WHEEL_ARGS` 模擬編碼器的輪徑 / 時間戳 / 打滑誤差，063；`PLAY_START` / `PLAY_DURATION` 只播一段、`OV_HINTS=rot_still` 依錄影的指令重送原地轉 / 靜止提示，074） |
 | `pixi run bash scripts/run_stereo_compare.sh` | 單目 vs 雙目 OpenVINS：錄雙目（65 mm、15 Hz），同一份錄影跑單目（左相機）與雙目，強 / 弱激勵各 3 個種子（056） |
 | `pixi run bash scripts/run_stereo_nav.sh` | 閉環導航單目 vs 雙目：每個種子依序跑單目、雙目（b59 設定、房間內部目標、7 種子），彙整到 `outputs/nav_bench/`（057）；`MODES` 可加 `mono_wheel`、`stereo_wheel`（058） |
 | `pixi run bash scripts/run_wheel_compare.sh` | 單目 / 單目 + 編碼器（霍爾、20 格碼盤）/ 雙目 / 雙目 + 編碼器 OpenVINS 離線比較，強 / 弱激勵各 3 種子（058）；標籤加 `_phone` 用手機影像劣化（061） |
@@ -85,6 +85,8 @@ pixi run test                     # 單元測試
 | `pixi run bash depth/distill/prepare.sh`、`depth/distill/train.py` | 單目深度蒸餾：老師標註（模擬錄影名稱或實車 `outputs/real/<run>`，069；實車只取開車段，070）、訓練學生、`eval_student.sh` 在 seed 42 測試；即時節點用 `DEPTH_STUDENT_CKPT` 切換（模擬 + 實車：`outputs/distill/student_real`） |
 | `pixi run fault-matrix` | 階段 5：對錄影注入時間偏移、抖動、掉幀、延遲，離線跑 OpenVINS 並彙整 |
 | `ESP32_IP=<IP> [RECORD_ONLY=1] pixi run bash scripts/run_real.sh` | 實車：量測填 `hw/car.yaml` 後一鍵啟動。`RECORD_ONLY=1` 只錄感測器（之後 `run_openvins.sh outputs/real/<run>` 離線看漂移）；完整模式遙控建圖圈（`hw/teleop_key.py`）→ Enter → Nav2，RViz 指定目標。`FAKE_ESP32=1` 可空跑（見 [docs/HARDWARE.md](docs/HARDWARE.md)，060）；組好車後的參數校正見 [docs/TUNING.md](docs/TUNING.md)（062）。遙控：`pixi run env ROS_DOMAIN_ID=70 python hw/teleop_key.py --topic /cmd_vel`，或網頁 `hw/teleop_web.py`（瀏覽器開 `http://<主機 IP>:8445`，070） |
+| `pixi run bash scripts/view_vio_live.sh outputs/real/<run>` | 實車只錄影模式跑著時，在主機開即時 OpenVINS + RViz（`MAP=1` 預設再加即時深度與柵格建圖，結束時存地圖；不發布 `/cmd_vel`，074） |
+| `PLAY_START=<秒> PLAY_DURATION=<秒> pixi run bash scripts/offline_map.sh outputs/real/<run> <標籤>` | 實車錄影的一段離線建圖：OpenVINS + 即時深度 + 柵格建圖，存地圖並畫上 VIO 軌跡（074） |
 | `pixi run python hw/esp32_selftest.py --ip <IP>` | 實機：ESP32 上線自檢（見 [docs/HARDWARE.md](docs/HARDWARE.md)）；`hw/fake_esp32.py` 可在沒有硬體時試跑 |
 | `pixi run python tools/calibrate_camera.py` | 實機：棋盤格相機內參校正 |
 | `pixi run python hw/esp32_bridge.py` | 實機：ESP32 小車 UDP ↔ ROS（`-p esp32_ip:=...`），韌體見 `firmware/esp32_car/` |

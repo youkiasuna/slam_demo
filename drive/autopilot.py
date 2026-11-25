@@ -5,8 +5,22 @@
   1. 模型 → 三類機率；指數平滑（時間常數 ema_s），要換類別時新類別的機率要比目前的多 margin（遲滯），不會左右來回抖。
   2. 類別 → 指令：直 = (v_fwd, 0)；左 / 右 = (turn_v, ±turn_w)。人遙控的轉彎幾乎都是原地轉（data_v2：v 中位數 0、|w| 0.5），
      所以預設 turn_v 0、turn_w 0.5。
+  2b. 接近距離（approach_m > 0，074）：前方中間比 approach_m 遠時一律直走，比它近才照模型的方向原地轉；轉向一開始方向就固定，
+     轉到前方比 approach_m + release_m 遠才停。2026-11-24 實車第一次：模型在前方 2 m 內沒東西時也一直原地轉（送出的指令 409 筆原地轉、
+     134 筆直走，第二次全是原地轉、左右交替），因為示範時人多半離障礙 1–2 m 就轉，使用者要它靠近一點再轉。
   3. 深度安全層：學生深度模型 → 地板校正（逆深度兩參數，depth_safety.floor_fit）→ 前方 左 / 中 / 右 最近障礙；中間比 stop_m 近就不准往前（只留轉向，
      模型說直走時轉向較空的一側，被擋住期間方向固定），離開要比 stop_m 再遠 release_m 才放行。
+
+074 實車第一天後加的：
+  - 轉向選邊：要轉的那一側 side_min_m 內有東西、另一側比較空時改轉另一側（原地轉時車角會掃到旁邊的椅腳）
+  - 卡住偵測（StuckDetector）：一直在直走、畫面 0.5 s 前後幾乎沒變（80×60 灰階平均差 < 4，連續 3 張）→ 原地轉向較空的一側
+    escape_s 秒。2026-11-24 頂住反光金屬櫃時深度估 0.66–0.95 m、IMU 減速度和平常直走分不出來，停住後畫面差 2.4
+    （正常直走 822 張的 1% 分位 7.3）
+  - SpinPulser：原地轉改成「轉 on_s、停 off_s」。畫面平均晚 0.26 s（90% 0.54 s）、實際轉速約 65°/s，連續轉時看到「前方空了」
+    已經多轉 20–40°；停的時候拍的畫面清楚、較新，多轉的角度約一個「轉」的長度
+  - 卡住偵測只在真的送出指令時算（set_active）：待命時車子沒動、模型照樣說直走，第一次上車時一按開始就誤判卡住、左轉 55°
+  - coast()：畫面晚到時（手機 WiFi 一陣一陣，平均晚 0.27 s、最多 0.67 s），只有「上一張看到的前方空間 − 這段時間走的距離」
+    還大於 stop_m 才繼續往前
 
 RunGate：啟用訊號的 deadman（遙控網頁每 50 ms 送一次，enable_timeout 內沒收到就停）、單次時間上限、畫面中斷時停車。
 """
@@ -19,6 +33,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,6 +53,10 @@ class PilotConfig:
     margin: float = 0.15      # 換類別的遲滯
     stop_m: float = 0.35      # 前方中間比這個近：不准往前
     release_m: float = 0.10   # 被擋住後，要比 stop_m 再遠這麼多才放行
+    approach_m: float = 0.0   # > 0：前方中間比這個遠時直走，近了才照模型轉（0 = 完全照模型）
+    side_min_m: float = 0.30  # 要轉的那一側這麼近有東西、另一側較空時改轉另一側
+    stuck_diff: float = 4.0   # 卡住偵測：0.5 s 前後畫面平均差（0–255）低於這個
+    escape_s: float = 1.5     # 卡住後原地轉幾秒
 
 
 class SteerSmoother:
@@ -67,6 +86,59 @@ class SteerSmoother:
         return self.cls
 
 
+def coast(v: float, w: float, center: float | None, age_s: float, stop_m: float) -> tuple[float, float]:
+    """畫面已經舊了 age_s 秒：往前走的話，上一張看到的前方空間扣掉這段時間走的距離要還大於 stop_m，否則只留轉向。"""
+    if v > 0 and center is not None and center - v * age_s < stop_m:
+        return 0.0, w
+    return v, w
+
+
+class SpinPulser:
+    """原地轉（v = 0、|w| > 0.05）時「轉 on_s 秒、停 off_s 秒」交替；off_s ≤ 0 時不變。"""
+
+    def __init__(self, on_s: float = 0.3, off_s: float = 0.4):
+        self.on, self.off = on_s, off_s
+        self.start: float | None = None
+        self.side = 0.0
+
+    def apply(self, now: float, v: float, w: float) -> tuple[float, float]:
+        spinning = abs(v) < 1e-6 and abs(w) > 0.05
+        if not spinning or self.off <= 0:
+            self.start = None
+            return v, w
+        if self.start is None or (w > 0) != (self.side > 0):
+            self.start, self.side = now, w
+        return (v, w) if (now - self.start) % (self.on + self.off) < self.on else (0.0, 0.0)
+
+
+class StuckDetector:
+    """一直在直走、畫面卻幾乎不變 → 卡住（頂到偵測不到的東西）。"""
+
+    def __init__(self, thresh: float = 4.0, lag_s: float = 0.5, min_fwd_s: float = 0.6, need: int = 3):
+        self.thresh, self.lag, self.min_fwd, self.need = thresh, lag_s, min_fwd_s, need
+        self.hist: list[tuple[float, np.ndarray]] = []
+        self.fwd_since: float | None = None
+        self.count = 0
+
+    def reset(self) -> None:
+        self.hist, self.fwd_since, self.count = [], None, 0
+
+    def update(self, t: float, gray: np.ndarray, forward: bool) -> bool:
+        """gray：80×60 灰階；forward：上一個送出的指令是不是往前。"""
+        self.hist.append((t, gray.astype(np.float32)))
+        while len(self.hist) > 2 and self.hist[1][0] <= t - self.lag:
+            self.hist.pop(0)
+        if not forward:
+            self.fwd_since, self.count = None, 0
+            return False
+        self.fwd_since = t if self.fwd_since is None else self.fwd_since
+        old_t, old = self.hist[0]
+        if t - self.fwd_since < self.min_fwd or t - old_t < self.lag * 0.8:
+            return False
+        self.count = self.count + 1 if float(np.abs(gray - old).mean()) < self.thresh else 0
+        return self.count >= self.need
+
+
 def class_command(cls: int, cfg: PilotConfig) -> tuple[float, float]:
     if cls == 0:
         return cfg.turn_v, cfg.turn_w
@@ -85,13 +157,15 @@ class Decision:
     p_smooth: list[float]
     clearance: Clearance | None = None
     blocked: bool = False         # 安全層有沒有改指令
+    held: bool = False            # 接近距離：模型說轉彎但前方還空，改成直走
+    stuck: bool = False           # 卡住偵測觸發、正在原地轉脫困
     floor: tuple[float, float] | None = None   # 地板校正 (a, b)：1/真實 = a/模型 + b
     ms: dict = field(default_factory=dict)
 
     def as_dict(self) -> dict:
         d = {"v": round(self.v, 3), "w": round(self.w, 3), "raw_cls": self.raw_cls, "cls": self.cls,
              "p": [round(x, 3) for x in self.p], "p_smooth": [round(x, 3) for x in self.p_smooth],
-             "blocked": self.blocked, "ms": {k: round(v, 1) for k, v in self.ms.items()}}
+             "blocked": self.blocked, "held": self.held, "stuck": self.stuck, "ms": {k: round(v, 1) for k, v in self.ms.items()}}
         if self.clearance is not None:
             d["clearance"] = {k: round(getattr(self.clearance, k), 3) for k in ("left", "center", "right")}
             d["floor"] = [round(x, 3) for x in self.floor]
@@ -107,16 +181,54 @@ class AutoPilot:
         self.smoother = SteerSmoother(self.cfg.ema_s, self.cfg.margin)
         self.floor = FloorFitFilter()
         self.block_side: float | None = None    # 被擋住期間的轉向（固定，不會左右換）
+        self.turn_side: float | None = None     # 接近距離內開始轉向後的方向（固定到前方夠空）
+        self.stuck = StuckDetector(self.cfg.stuck_diff)
+        self.escape_until = -1e9
+        self.escape_side = 1.0
+        self.last_forward = False
+        self.active = True        # 指令有沒有真的送出（即時節點在待命時設 False；離線重播一直是 True）
+
+    def set_active(self, active: bool) -> None:
+        """待命時：卡住偵測、轉向方向、脫困都歸零（車子沒動、畫面不變不是卡住）。"""
+        self.active = active
+        if not active:
+            self.stuck.reset()
+            self.last_forward = False
+            self.escape_until = -1e9
+            self.turn_side = self.block_side = None
 
     def reset(self) -> None:
         self.smoother.reset()
         self.block_side = None
+        self.turn_side = None
+        self.stuck.reset()
+        self.escape_until = -1e9
+        self.last_forward = False
+
+    def pick_side(self, want: float, cl: Clearance) -> float:
+        """想轉 want（+1 左、−1 右）；那一側 side_min_m 內有東西、另一側較空時改轉另一側。"""
+        mine, other = (cl.left, cl.right) if want > 0 else (cl.right, cl.left)
+        return -want if mine < self.cfg.side_min_m and other > mine else want
+
+    def approach(self, v: float, w: float, cls: int, cl: Clearance) -> tuple[float, float, bool]:
+        """接近距離：回傳 (v, w, 是否把模型的轉彎改成直走)。"""
+        limit = self.cfg.approach_m + (self.cfg.release_m if self.turn_side is not None else 0.0)
+        if cl.center >= limit:
+            self.turn_side = None
+            return self.cfg.v_fwd, 0.0, cls != 1
+        if self.turn_side is None:
+            if cls == 1:                    # 近了但模型說直走：照走，stop_m 由安全層接手
+                return v, w, False
+            self.turn_side = self.pick_side(1.0 if cls == 0 else -1.0, cl)
+        return self.cfg.turn_v, self.turn_side * self.cfg.turn_w, False
 
     def guard(self, v: float, w: float, cl: Clearance) -> tuple[float, float, bool]:
         stop = self.cfg.stop_m + (self.cfg.release_m if self.block_side is not None else 0.0)
         if cl.center < stop and v > 0:
             if self.block_side is None:
                 self.block_side = 1.0 if cl.left >= cl.right else -1.0
+            if abs(w) > 0.05:                # 模型自己要轉：方向一樣避開旁邊很近的東西
+                w = self.pick_side(1.0 if w > 0 else -1.0, cl) * abs(w)
             return safe_command(v, w, cl, stop, self.cfg.turn_w, self.block_side)
         if cl.center >= stop:
             self.block_side = None
@@ -129,16 +241,28 @@ class AutoPilot:
         cls = self.smoother.update(t, p)
         v, w = class_command(cls, self.cfg)
         ms = {"policy": 1000 * (t1 - t0)}
-        cl, blocked, ab = None, False, None
+        cl, blocked, held, ab, stuck = None, False, False, None, False
+        small = cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), (80, 60), interpolation=cv2.INTER_AREA)
+        if self.stuck.update(t, small, self.last_forward and self.active):
+            self.stuck.reset()
+            self.escape_until = t + self.cfg.escape_s
+            self.escape_side = None
         if self.depth is not None:
             d = self.depth(np.ascontiguousarray(bgr[..., ::-1]))
             t2 = time.perf_counter()
             ab = self.floor.update(floor_fit(d, self.geo))
             cl = clearance(apply_floor_fit(d, *ab), self.geo, 1.0)
+            if self.cfg.approach_m > 0:
+                v, w, held = self.approach(v, w, cls, cl)
             v, w, blocked = self.guard(v, w, cl)
             ms["depth"] = 1000 * (t2 - t1)
             ms["clearance"] = 1000 * (time.perf_counter() - t2)
-        return Decision(v, w, int(raw), cls, [float(x) for x in p], [float(x) for x in self.smoother.p], cl, blocked, ab, ms)
+        if t < self.escape_until:
+            if self.escape_side is None:
+                self.escape_side = 1.0 if cl is None or cl.left >= cl.right else -1.0
+            v, w, stuck, held = self.cfg.turn_v, self.escape_side * self.cfg.turn_w, True, False
+        self.last_forward = v > 0
+        return Decision(v, w, int(raw), cls, [float(x) for x in p], [float(x) for x in self.smoother.p], cl, blocked, held, stuck, ab, ms)
 
 
 class RunGate:

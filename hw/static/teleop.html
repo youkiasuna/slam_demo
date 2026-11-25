@@ -119,7 +119,7 @@ function showAutoStatus(m) {
   $("aState").className = s.state === "running" ? "" : (s.state === "idle" ? "" : "bad");
   if (s.p_smooth) {
     $("aCls").textContent = `${CLS_NAMES[s.cls]}（${s.p_smooth.map((x) => x.toFixed(2)).join(" / ")}）`;
-    $("aCmd").textContent = `${s.v.toFixed(2)}, ${s.w.toFixed(2)}${s.blocked ? "（前方太近，不往前）" : ""}${s.sent ? "" : "　未送出"}`;
+    $("aCmd").textContent = `${s.v.toFixed(2)}, ${s.w.toFixed(2)}${s.blocked ? "（前方太近，不往前）" : ""}${s.held ? "（前方還空，先直走）" : ""}${s.stuck ? "（畫面不動，判定卡住，轉向脫困）" : ""}${s.sent ? "" : "　未送出"}`;
   }
   const c = s.clearance;
   $("aClear").textContent = c ? `${c.left.toFixed(2)} / ${c.center.toFixed(2)} / ${c.right.toFixed(2)} m（2 m = 沒看到）` : "沒有深度安全層";

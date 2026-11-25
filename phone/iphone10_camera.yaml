@@ -1,0 +1,3 @@
+# iPhone X（iPhone 10）後鏡頭 640×480 的相機內參（tools/calibrate_camera.py --out phone/iphone10_camera.yaml 產生）。
+# 2026-11-24 校正前：只有水平視角估計（iPhone 11 校正後是 67°，先猜 63°），phone_bridge 不去畸變、送原始畫面給校正工具（074）。
+hfov_deg_guess: 63.0

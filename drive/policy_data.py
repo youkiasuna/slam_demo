@@ -4,6 +4,7 @@
 沒有指令（遙控網頁閒置時不發布，070 之前的版本閒置時發 0）、或 v < min_v 且 |w| < turn_w → 停著，不收；倒車也不收（鏡頭看不到後面，學不到）。
 轉向分三類：左（w ≥ turn_w）、直（|w| < turn_w）、右（w ≤ −turn_w）；線速度另外存，之後可以做回歸。
 驗證集用時間區塊切（每段錄影切成 block_s 秒的塊，每 val_every 塊取 1 塊），相鄰影格不會同時出現在訓練與驗證。
+自動駕駛開著的時段（錄影裡有 /auto_drive/enable 且最近 0.5 s 是 true）不收：那時的 /cmd_vel 是模型自己送的，不是人的示範（074）。
 
 輸出：<out>/frames/<run>/<ns>.jpg（縮成 --size）與 <out>/labels.csv（run, t, v, w, cls, split, path）
 
@@ -77,9 +78,17 @@ def extract(run: Path, out: Path, size: tuple[int, int], delay: float, turn_w: f
     for _, t_ns, m in read_timed(bag, ["/cmd_vel"]):
         cmd_t.append(t_ns * 1e-9)
         cmd.append((m.linear.x, m.angular.z))
-    stats = {"run": run.name, "frames": 0, "kept": 0, "idle": 0, "reverse": 0, "not_moving": 0, "by_class": [0, 0, 0]}
+    stats = {"run": run.name, "frames": 0, "kept": 0, "idle": 0, "reverse": 0, "not_moving": 0, "auto": 0, "by_class": [0, 0, 0]}
     if not cmd_t:
         return stats
+    en_t, en_v = [], []
+    for _, t_ns, m in read_timed(bag, ["/auto_drive/enable"]):
+        en_t.append(t_ns * 1e-9)
+        en_v.append(bool(m.data))
+
+    def auto_on(t: float) -> bool:
+        i = bisect.bisect_right(en_t, t) - 1
+        return i >= 0 and t - en_t[i] < 0.5 and en_v[i]
     moving = motion_detector(bag, vib_thresh)
     fdir = out / "frames" / run.name
     fdir.mkdir(parents=True, exist_ok=True)
@@ -89,6 +98,9 @@ def extract(run: Path, out: Path, size: tuple[int, int], delay: float, turn_w: f
         t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
         t0 = t if t0 is None else t0
         lab = label_at(t, cmd_t, cmd, delay)
+        if en_t and (auto_on(t) or auto_on(t + delay)):
+            stats["auto"] += 1
+            continue
         if lab is None or (abs(lab[0]) < min_v and abs(lab[1]) < turn_w):   # 搖桿的小雜訊（v 0.005、w 0.03）也算停著
             stats["idle"] += 1
             continue
@@ -132,7 +144,7 @@ def main() -> int:
             s = extract(run, a.out, size, a.label_delay_s, a.turn_w, a.block_s, a.val_every, w)
             total = [x + y for x, y in zip(total, s["by_class"])]
             print(f"{s['run']}：影像 {s['frames']}、收 {s['kept']}（左 {s['by_class'][0]} 直 {s['by_class'][1]} 右 {s['by_class'][2]}）、"
-                  f"停著 {s['idle']}、倒車 {s['reverse']}、有指令但車沒動 {s['not_moving']}", flush=True)
+                  f"停著 {s['idle']}、倒車 {s['reverse']}、有指令但車沒動 {s['not_moving']}、自動駕駛 {s['auto']}", flush=True)
     print(f"合計 左 {total[0]} 直 {total[1]} 右 {total[2]}，寫入 {a.out / 'labels.csv'}")
     return 0
 

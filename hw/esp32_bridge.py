@@ -149,12 +149,16 @@ class YawFeedback:
     停車時保留（偏轉是車子本身的特性，下一段直接用學到的修正），前進和倒退各一個。
     停著（指令為 0）超過 still_s 秒時更新陀螺儀零點。2026-11-20 直走時車頭往左偏 +0.48–0.59°/s（11-18 是 +0.01°/s）；
     第一版停車就把積分清掉，走走停停時每段都從 0 累積、修正量追不上（space_s2b 直走平均修正 −0.057、仍偏 +0.0099 rad/s）。
+    轉彎（含原地轉）結束後 settle_s 秒內不修正也不累積（074）：2026-11-24 自動駕駛原地轉（實際約 65°/s）一改成直走，
+    平均窗裡還是轉彎時的轉速，P 項往反方向修，頭 0.25 s 陀螺儀 −18 – −32°/s（倒轉約 5–8°，看起來像「轉過頭再轉回去」）。
     """
 
     def __init__(self, kp: float = 0.8, ki: float = 3.0, int_max: float = 0.3, min_v: float = 0.05,
-                 avg_s: float = 0.2, still_s: float = 1.0, bias: float = 0.0, straight_w: float = 0.05):
+                 avg_s: float = 0.2, still_s: float = 1.0, bias: float = 0.0, straight_w: float = 0.05,
+                 settle_s: float = 0.4):
         self.kp, self.ki, self.int_max, self.min_v, self.avg_s, self.still_s = kp, ki, int_max, min_v, avg_s, still_s
-        self.straight_w = straight_w
+        self.straight_w, self.settle_s = straight_w, settle_s
+        self.turn_t = -1e9      # 最後一次有轉彎指令的時間
         self.integ_fwd = self.integ_rev = 0.0
         self.bias, self.bias_ready = bias, False
         self.gyro: deque[tuple[float, float]] = deque()
@@ -185,8 +189,12 @@ class YawFeedback:
                     self.bias_ready = True
         else:
             self.zero_since = None
+        if abs(w) >= self.straight_w:
+            self.turn_t = now
         if abs(v) < self.min_v:
             return w
+        if abs(w) < self.straight_w and now - self.turn_t < self.settle_s:
+            return w                                   # 剛轉完彎：殘留的轉速不是偏移
         g = self.measured(now, self.avg_s)
         if g is None:
             return w

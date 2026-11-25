@@ -7,6 +7,9 @@
 
 訂閱：/camera/image_raw、/camera/camera_info、/ov_msckf/points_slam、/ov_msckf/points_msckf、TF、/vio_guard/reset
 校正用最近 points_window_s 秒累積的 VIO 3D 點（只用最新一筆時每張只有 4–8 個點投影得進畫面，更新紀錄 015）。
+floor_manifest（074）：給 car.json 時改用地板逆深度校正（drive/depth_safety.floor_fit：鏡頭高度、俯仰已知，每張用地板擬合
+  1/真實 = a/模型 + b），不靠 VIO 特徵點。2026-11-24 實車即時跑時車子靜止初始化，VIO 特徵點算出的比例 0.16（地板校正約 0.65–0.75），
+  照它畫地圖障礙物會在實際距離的 1/4 處。
 發布：/camera/depth_est（32FC1，frame camera_optical_frame，時間戳與輸入影像相同）
       /camera/depth_est/status（std_msgs/String，JSON：推論時間、校正係數、使用的特徵點數）
 """
@@ -14,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import threading
@@ -25,7 +29,7 @@ import numpy as np
 import rclpy
 from rclpy.duration import Duration
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image, PointCloud2
 from sensor_msgs_py import point_cloud2
@@ -58,6 +62,7 @@ class LiveDepth(Node):
         # 空字串：DA3 Metric Large；否則用 depth/distill 訓練的學生模型。預設取環境變數，讓 run_nav_sim.sh 不用改就能切換
         p("student_ckpt", os.environ.get("DEPTH_STUDENT_CKPT", ""))
         p("torch_threads", 2)   # PyTorch 預設用滿所有核心，會和 OpenVINS 搶 CPU（更新紀錄 013）
+        p("floor_manifest", "")
         g = lambda name: self.get_parameter(name).value
         self.camera_frame, self.vio_frame = g("camera_frame"), g("vio_frame")
         self.process_res, self.rescale, self.smoothing = g("process_res"), g("rescale"), g("smoothing")
@@ -83,18 +88,33 @@ class LiveDepth(Node):
             self.get_logger().info("載入 DA3 Metric Large…")
             model = load_da3()
             self.predict = lambda rgb: predict_metric_depth(model, rgb, self.k, self.process_res)
+        self.floor = None
+        if g("floor_manifest"):
+            from drive.depth_safety import FloorFitFilter, Geometry
+            self.geo = Geometry.from_manifest(json.loads(Path(g("floor_manifest")).read_text(encoding="utf-8")))
+            self.floor = FloorFitFilter()
+            self.get_logger().info(f"尺度：地板逆深度校正（鏡頭離地 {self.geo.cam_height:.3f} m、往上仰 {math.degrees(self.geo.pitch_up):.2f}°）")
         self.tf_buffer = Buffer(cache_time=Duration(seconds=10.0))
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.pub = self.create_publisher(Image, g("output_topic"), qos_profile_sensor_data)
         self.status_pub = self.create_publisher(String, g("output_topic") + "/status", 10)
         self.create_subscription(CameraInfo, g("camera_info_topic"), self.on_info, 10)
-        self.create_subscription(Image, g("image_topic"), self.on_image, qos_profile_sensor_data)
+        # 可靠傳送、只留最新一張（074：盡力傳送時 640×480 影像在實車上掉很多，見 drive/auto_drive.py）
+        self.create_subscription(Image, g("image_topic"), self.on_image, QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))
         for topic in ("/ov_msckf/points_slam", "/ov_msckf/points_msckf"):
             self.create_subscription(PointCloud2, topic, self.on_points, 10)
         # VIO 重啟後座標系換了，累積的點不能再用
         self.create_subscription(Empty, "/vio_guard/reset", lambda _m: self.points.clear(), 10)
         self.create_timer(1.0 / g("rate_hz"), self.tick)
         self.get_logger().info("就緒")
+
+    def publish_depth(self, msg: Image, depth: np.ndarray) -> None:
+        out = Image()
+        out.header.stamp, out.header.frame_id = msg.header.stamp, self.camera_frame
+        out.height, out.width = depth.shape
+        out.encoding, out.is_bigendian, out.step = "32FC1", 0, depth.shape[1] * 4
+        out.data = depth.astype(np.float32).tobytes()
+        self.pub.publish(out)
 
     def on_info(self, msg: CameraInfo) -> None:
         if self.k is None:
@@ -123,6 +143,14 @@ class LiveDepth(Node):
             rgb = rgb[..., ::-1]
         depth = self.predict(np.ascontiguousarray(rgb))
         infer_ms = 1000 * (time.perf_counter() - t0)
+        if self.floor is not None:
+            from drive.depth_safety import apply_floor_fit, floor_fit
+            fit = floor_fit(depth, self.geo)
+            a, b = self.floor.update(fit)
+            self.publish_depth(msg, apply_floor_fit(depth, a, b))
+            self.status_pub.publish(String(data=json.dumps({"infer_ms": round(infer_ms, 1), "floor_a": round(a, 3), "floor_b": round(b, 3),
+                                                            "fit_ok": fit is not None})))
+            return
         raw, n = None, 0
         if self.rescale and self.points:
             try:
@@ -140,12 +168,7 @@ class LiveDepth(Node):
             self.status_pub.publish(String(data=json.dumps({"infer_ms": round(infer_ms, 1), "waiting_for_scale": True})))
             return
         scale = self.scale if self.rescale else 1.0
-        out = Image()
-        out.header.stamp, out.header.frame_id = msg.header.stamp, self.camera_frame
-        out.height, out.width = depth.shape
-        out.encoding, out.is_bigendian, out.step = "32FC1", 0, depth.shape[1] * 4
-        out.data = (depth * scale).astype(np.float32).tobytes()
-        self.pub.publish(out)
+        self.publish_depth(msg, depth * scale)
         status = {"infer_ms": round(infer_ms, 1), "scale": None if self.scale is None else round(float(self.scale), 4),
                   "raw_scale": None if raw is None else round(raw, 4), "points": n}
         self.status_pub.publish(String(data=json.dumps(status)))

@@ -44,8 +44,11 @@ def read_timed(bag: Path, topics: list[str]) -> Iterator[tuple[str, int, object]
     reader.open(rosbag2_py.StorageOptions(uri=str(bag), storage_id="mcap"),
                 rosbag2_py.ConverterOptions("cdr", "cdr"))
     types = {t.name: t.type for t in reader.get_all_topics_and_types()}
-    reader.set_filter(rosbag2_py.StorageFilter(topics=[t for t in topics if t in types]))
-    classes = {t: get_message(types[t]) for t in topics if t in types}
+    present = [t for t in topics if t in types]
+    if not present:     # 一個都沒有時不能 set_filter（空的篩選 = 全部訊息，074 在舊錄影讀 /auto_drive/enable 時當掉）
+        return
+    reader.set_filter(rosbag2_py.StorageFilter(topics=present))
+    classes = {t: get_message(types[t]) for t in present}
     while reader.has_next():
         topic, data, t_ns = reader.read_next()
         yield topic, t_ns, deserialize_message(data, classes[topic])
@@ -58,6 +61,8 @@ def _read_timed_rosbags(bag: Path, topics: list[str]) -> Iterator[tuple[str, int
     store = get_typestore(Stores.ROS2_JAZZY)
     with Reader(bag) as reader:
         conns = [c for c in reader.connections if c.topic in topics]
+        if not conns:
+            return
         for conn, t_ns, raw in reader.messages(connections=conns):
             yield conn.topic, t_ns, store.deserialize_cdr(raw, conn.msgtype)
 

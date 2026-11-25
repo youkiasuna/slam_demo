@@ -40,12 +40,18 @@ def load_resnet18_weights() -> dict:
     return torch.load(RESNET18, map_location="cpu", weights_only=False)
 
 
-def build_model(pretrained: bool = True) -> nn.Module:
+def build_model(pretrained: bool = True, freeze: int = 0) -> nn.Module:
+    """freeze：凍結前幾段（1 = conv1 + layer1、2 = 再加 layer2 …，074 調參用）。"""
     import torchvision
     m = torchvision.models.resnet18()
     if pretrained:
         m.load_state_dict(load_resnet18_weights())
     m.fc = nn.Linear(m.fc.in_features, 3)
+    stages = [[m.conv1, m.bn1, m.layer1], [m.layer2], [m.layer3], [m.layer4]]
+    for st in stages[:freeze]:
+        for mod in st:
+            for prm in mod.parameters():
+                prm.requires_grad = False
     return m
 
 
@@ -96,9 +102,53 @@ class SteerPolicy:
         return int(p.argmax()), p
 
 
+class GpuFrames:
+    """--gpu-cache（074）：整份資料解碼一次放 GPU（uint8、RGB），增強（左右翻轉換標籤、亮度 / 對比、水平動態模糊）也在 GPU 上做。
+    CPU 解 JPEG 是原本的瓶頸，同時跑離線 OpenVINS 時也會搶它的 CPU。模糊：每批隨機選一種核寬（3 / 5 / 7）給 30% 的張。"""
+
+    def __init__(self, data: Path, rows: list[dict], device):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(4) as ex:
+            imgs = list(ex.map(lambda r: cv2.imread(str(data / r["path"]))[..., ::-1], rows))
+        self.x = torch.from_numpy(np.stack(imgs)).permute(0, 3, 1, 2).contiguous().to(device)
+        self.y = torch.tensor([int(r["cls"]) for r in rows], device=device)
+        self.mean = torch.tensor(MEAN, device=device).view(1, 3, 1, 1)
+        self.std = torch.tensor(STD, device=device).view(1, 3, 1, 1)
+        self.device = device
+
+    def __len__(self) -> int:
+        return len(self.y)
+
+    def batches(self, batch: int, train: bool):
+        import torch.nn.functional as F
+        n = len(self.y)
+        idx = torch.randperm(n, device=self.device) if train else torch.arange(n, device=self.device)
+        stop = n - batch + 1 if train else n
+        for i in range(0, max(stop, 0), batch):
+            b = idx[i:i + batch]
+            x = self.x[b].float() / 255.0
+            y = self.y[b].clone()
+            if train:
+                m = len(b)
+                flip = torch.rand(m, device=self.device) < 0.5
+                x[flip] = x[flip].flip(-1)
+                y[flip] = 2 - y[flip]                       # 左 ↔ 右（FLIP = (2, 1, 0)）
+                a = torch.empty(m, 1, 1, 1, device=self.device).uniform_(0.7, 1.3)
+                c = torch.empty(m, 1, 1, 1, device=self.device).uniform_(-25 / 255, 25 / 255)
+                x = (x * a + c).clamp(0, 1)
+                blur = torch.rand(m, device=self.device) < 0.3
+                if blur.any():
+                    k = random.choice((3, 5, 7))
+                    kern = torch.full((3, 1, 1, k), 1.0 / k, device=self.device)
+                    x[blur] = F.conv2d(F.pad(x[blur], (k // 2, k // 2, 0, 0), mode="replicate"), kern, groups=3)
+            yield (x - self.mean) / self.std, y
+
+
 def evaluate(model, loader, device) -> dict:
     model.eval()
     conf = np.zeros((3, 3), int)
+    if isinstance(loader, GpuFrames):
+        loader = ((x, y.cpu()) for x, y in loader.batches(256, False))
     with torch.no_grad():
         for x, y in loader:
             pred = model(x.to(device)).argmax(1).cpu().numpy()
@@ -117,6 +167,12 @@ def main() -> int:
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--wd", type=float, default=1e-4, help="AdamW 權重衰減")
+    ap.add_argument("--label-smoothing", type=float, default=0.0)
+    ap.add_argument("--freeze", type=int, default=0, help="凍結 ResNet 前幾段（0–3）")
+    ap.add_argument("--gpu-cache", action="store_true", help="資料放 GPU、增強在 GPU 上做、混合精度（074）")
+    ap.add_argument("--test-data", type=Path, action="append", default=[],
+                    help="另一份資料（policy_data 的輸出，全部畫面）：訓練完用最好的 checkpoint 評估，寫進 metrics.json 的 test（074）")
     a = ap.parse_args()
     random.seed(a.seed); np.random.seed(a.seed); torch.manual_seed(a.seed)
     rows = list(csv.DictReader(open(a.data / "labels.csv")))
@@ -129,21 +185,30 @@ def main() -> int:
     va_counts = np.bincount([int(r["cls"]) for r in va], minlength=3)
     print(f"訓練 {len(tr)} 張（左 {counts[0]} 直 {counts[1]} 右 {counts[2]}）、驗證 {len(va)} 張（{va_counts.tolist()}）", flush=True)
     device = torch.device("cuda")
-    model = build_model().to(device)
-    dl_tr = torch.utils.data.DataLoader(FrameSet(a.data, tr, True), batch_size=a.batch, shuffle=True, num_workers=4, drop_last=True)
-    dl_va = torch.utils.data.DataLoader(FrameSet(a.data, va, False), batch_size=a.batch, num_workers=4)
-    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, a.epochs * len(dl_tr))
-    loss_fn = nn.CrossEntropyLoss(weight=weight.to(device))
+    model = build_model(freeze=a.freeze).to(device)
+    if a.gpu_cache:
+        torch.backends.cudnn.benchmark = True
+        dl_tr, dl_va = GpuFrames(a.data, tr, device), GpuFrames(a.data, va, device)
+        steps = len(dl_tr) // a.batch
+    else:
+        dl_tr = torch.utils.data.DataLoader(FrameSet(a.data, tr, True), batch_size=a.batch, shuffle=True, num_workers=4, drop_last=True)
+        dl_va = torch.utils.data.DataLoader(FrameSet(a.data, va, False), batch_size=a.batch, num_workers=4)
+        steps = len(dl_tr)
+    scaler = torch.amp.GradScaler("cuda", enabled=a.gpu_cache)
+    opt = torch.optim.AdamW([p_ for p_ in model.parameters() if p_.requires_grad], lr=a.lr, weight_decay=a.wd)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, a.epochs * steps)
+    loss_fn = nn.CrossEntropyLoss(weight=weight.to(device), label_smoothing=a.label_smoothing)
     a.out.mkdir(parents=True, exist_ok=True)
     size = list(cv2.imread(str(a.data / tr[0]["path"])).shape[1::-1])
     best, history = -1.0, []
     for ep in range(a.epochs):
         model.train()
         t0, tot, n = time.time(), 0.0, 0
-        for x, y in dl_tr:
-            loss = loss_fn(model(x.to(device)), y.to(device))
-            opt.zero_grad(); loss.backward(); opt.step(); sched.step()
+        it = dl_tr.batches(a.batch, True) if a.gpu_cache else dl_tr
+        for x, y in it:
+            with torch.autocast("cuda", dtype=torch.float16, enabled=a.gpu_cache):
+                loss = loss_fn(model(x.to(device)), y.to(device))
+            opt.zero_grad(); scaler.scale(loss).backward(); scaler.step(opt); scaler.update(); sched.step()
             tot += loss.item() * len(y); n += len(y)
         ev = evaluate(model, dl_va, device)
         history.append({"epoch": ep + 1, "train_loss": round(tot / max(n, 1), 4), **ev})
@@ -153,8 +218,18 @@ def main() -> int:
             best = ev["balanced_accuracy"]
             torch.save({"model": model.state_dict(), "size": size, "classes": ["left", "straight", "right"]}, a.out / "best.pt")
     majority = float(va_counts.max() / max(va_counts.sum(), 1))
+    test = {}
+    if a.test_data:
+        model.load_state_dict(torch.load(a.out / "best.pt", map_location="cpu")["model"])
+        for td in a.test_data:
+            trows = list(csv.DictReader(open(td / "labels.csv")))
+            dl_te = (GpuFrames(td, trows, device) if a.gpu_cache else
+                     torch.utils.data.DataLoader(FrameSet(td, trows, False), batch_size=a.batch, num_workers=4))
+            test[str(td)] = evaluate(model, dl_te, device)
+            print(f"測試 {td}：{len(trows)} 張，平衡準確率 {test[str(td)]['balanced_accuracy']:.3f} 召回 {test[str(td)]['recall_left_straight_right']}", flush=True)
     summary = {"train": len(tr), "val": len(va), "train_counts": counts.tolist(), "val_counts": va_counts.tolist(),
-               "majority_baseline_accuracy": round(majority, 3), "best_balanced_accuracy": round(best, 3), "history": history}
+               "majority_baseline_accuracy": round(majority, 3), "best_balanced_accuracy": round(best, 3), "history": history,
+               "args": {k: str(v) for k, v in vars(a).items()}, "test": test}
     (a.out / "metrics.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"最好的平衡準確率 {best:.3f}（隨機 0.333）；全猜最多類的準確率 {majority:.3f}；存在 {a.out}")
     return 0

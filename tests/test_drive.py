@@ -172,3 +172,82 @@ def test_floor_fit_filter():
     for _ in range(3):
         assert f.update((5.0, 0.0)) == pytest.approx((2.1, -1.0))     # 差太多：不採用
     assert f.update((5.0, 0.0)) == (5.0, 0.0)                         # 連續 3 張都不採用：改採新的
+
+
+def test_autopilot_approach_distance():
+    """074 接近距離：前方空時模型說轉彎也直走；進到 approach_m 內才照模型轉、方向固定到前方比 approach_m + release_m 遠。"""
+    from drive.autopilot import AutoPilot, PilotConfig
+    probs = {"p": [0.9, 0.05, 0.05]}
+    wall = {"m": None}
+    ap = AutoPilot(lambda bgr: (int(np.argmax(probs["p"])), np.array(probs["p"])),
+                   lambda rgb: synthetic_depth(G, wall_m=wall["m"]), G,
+                   PilotConfig(v_fwd=0.15, turn_w=0.5, ema_s=0.0, stop_m=0.35, release_m=0.1, approach_m=0.6))
+    img = np.zeros((480, 640, 3), np.uint8)
+    d = ap.step(0.0, img)
+    assert (d.cls, d.v, d.w, d.held) == (0, 0.15, 0.0, True)       # 模型說左、前方空：直走
+    wall["m"] = 0.5
+    d = ap.step(0.1, img)
+    assert (d.v, d.w, d.held) == (0.0, 0.5, False)                   # 0.6 m 內：照模型往左轉
+    probs["p"] = [0.05, 0.05, 0.9]
+    wall["m"] = 0.65                                                 # 模型改說右、前方 0.65 < 0.7：繼續往左
+    d = ap.step(0.2, img)
+    assert d.cls == 2 and (d.v, d.w) == (0.0, 0.5)
+    wall["m"] = 0.8
+    d = ap.step(0.3, img)
+    assert (d.v, d.w, d.held) == (0.15, 0.0, True)                   # 夠空了：直走
+    probs["p"] = [0.05, 0.9, 0.05]
+    wall["m"] = 0.5
+    d = ap.step(0.4, img)
+    assert (d.v, d.w, d.blocked) == (0.15, 0.0, False)               # 近了但模型說直走：照走
+    wall["m"] = 0.3
+    d = ap.step(0.5, img)
+    assert d.v == 0.0 and d.blocked                                  # 0.35 m 內安全層接手
+
+
+def test_clearance_zones_follow_car_centre_not_camera():
+    """074：鏡頭在中線左邊 6.5 cm。車身右緣前方 0.5 m 的柱子要算在中區（以鏡頭為中心時會被分到右區）。"""
+    import dataclasses
+    g = dataclasses.replace(G, lat_offset=0.065)
+    d = synthetic_depth(G, scale_err=1.0)
+    z = 0.5
+    u_right_edge = int(G.cx + (0.065 + 0.075) / z * G.fx)          # 車身座標 y = −0.075（右緣內 5 mm）
+    d[:300, u_right_edge - 3:u_right_edge + 3] = z
+    assert clearance(d, G, 1.0).center == 2.0 and clearance(d, G, 1.0).right < 0.6    # 舊算法：右區
+    cl = clearance(d, g, 1.0)
+    assert cl.center == pytest.approx(0.5, abs=0.05) and cl.right == 2.0
+
+
+def test_pick_side_stuck_and_coast():
+    from drive.autopilot import AutoPilot, PilotConfig, StuckDetector, coast
+    ap = AutoPilot(None, cfg=PilotConfig(side_min_m=0.3))
+    assert ap.pick_side(-1.0, Clearance(left=1.0, center=0.5, right=0.25, scale=1.0)) == 1.0   # 右邊 0.25 m 有東西：改往左
+    assert ap.pick_side(-1.0, Clearance(left=0.2, center=0.5, right=0.25, scale=1.0)) == -1.0  # 左邊更近：照原本
+    assert ap.pick_side(1.0, Clearance(left=0.5, center=0.5, right=0.2, scale=1.0)) == 1.0
+    rng = np.random.default_rng(0)
+    sd = StuckDetector(thresh=4.0, lag_s=0.5, min_fwd_s=0.6, need=3)
+    moving = [sd.update(i / 10, rng.uniform(0, 255, (60, 80)), True) for i in range(20)]
+    assert not any(moving)                                           # 畫面一直在變：沒卡住
+    still = np.full((60, 80), 120.0)
+    res = [sd.update(2.0 + i / 10, still + rng.normal(0, 1, still.shape), True) for i in range(12)]
+    assert not res[4] and any(res)                                   # 畫面不動 0.5 s 以上、連續 3 張才判定
+    assert not sd.update(3.5, still, False)                          # 沒在往前：不判定
+    assert coast(0.15, 0.0, 0.5, 0.3, 0.35) == (0.15, 0.0)           # 0.5 − 0.045 > 0.35：繼續
+    assert coast(0.15, 0.0, 0.4, 0.5, 0.35) == (0.0, 0.0)            # 0.4 − 0.075 < 0.35：停
+    assert coast(0.0, 0.5, 0.2, 1.0, 0.35) == (0.0, 0.5)             # 原地轉不受影響
+
+
+def test_spin_pulser_and_inactive_stuck():
+    from drive.autopilot import AutoPilot, PilotConfig, SpinPulser
+    sp = SpinPulser(on_s=0.3, off_s=0.4)
+    out = [sp.apply(i * 0.05, 0.0, 0.5) for i in range(15)]
+    assert [w for _, w in out] == [0.5] * 6 + [0.0] * 8 + [0.5]          # 轉 0.3 s、停 0.4 s、再轉
+    assert sp.apply(0.75, 0.15, 0.0) == (0.15, 0.0)                     # 直走不受影響
+    assert sp.apply(0.80, 0.0, -0.5) == (0.0, -0.5)                     # 換方向重新計時
+    assert SpinPulser(0.3, 0.0).apply(5.0, 0.0, 0.5) == (0.0, 0.5)      # off 0 = 連續轉
+    probs = np.array([0.05, 0.9, 0.05])
+    ap = AutoPilot(lambda bgr: (1, probs), cfg=PilotConfig(v_fwd=0.15))
+    img = np.full((480, 640, 3), 100, np.uint8)
+    ap.set_active(False)
+    assert not any(ap.step(i / 10, img).stuck for i in range(30))       # 待命：畫面不動不算卡住
+    ap.set_active(True)
+    assert any(ap.step(3.0 + i / 10, img).stuck for i in range(20))     # 真的在開、畫面不動 → 卡住

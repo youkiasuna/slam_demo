@@ -429,3 +429,24 @@ def test_yaw_feedback_straightens_and_learns_bias():
     run(1.0, 0.25, 0.5)                                       # 邊走邊轉：積分不變
     assert y.integ_fwd == pytest.approx(integ_before)
     assert y.command(0.0, 0.5, t + 0.05) == 0.5               # 原地轉不介入
+
+
+def test_yaw_feedback_settles_after_turn():
+    """074：原地轉後改直走，0.4 s 內陀螺儀還是轉彎的轉速，不修正（不然會往反方向倒轉）；之後照常修正。"""
+    from hw.esp32_bridge import YawFeedback
+    fb = YawFeedback(kp=0.8, ki=3.0, settle_s=0.4)
+    fb.bias_ready = True
+    t = 0.0
+    for _ in range(40):                       # 原地轉 1 s：陀螺儀 +1.1 rad/s
+        t += 0.025
+        fb.add_gyro(t, 1.1)
+        assert fb.command(0.0, 0.5, t) == 0.5
+    for _ in range(12):                       # 改直走 0.3 s，殘留轉速還在
+        t += 0.025
+        fb.add_gyro(t, 1.1)
+        assert fb.command(0.15, 0.0, t) == 0.0
+    assert fb.integ_fwd == 0.0
+    for _ in range(8):
+        t += 0.025
+        fb.add_gyro(t, 0.05)
+    assert fb.command(0.15, 0.0, t) < 0       # 0.4 s 後：照常修正往左偏的 0.05 rad/s

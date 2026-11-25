@@ -1,0 +1,91 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+  - Class: rviz_common/Views
+    Name: Views
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid（1 m）
+      Enabled: true
+      Cell Size: 1
+      Plane Cell Count: 20
+      Reference Frame: global
+      Color: 160; 160; 164
+    - Class: rviz_default_plugins/TF
+      Name: TF
+      Enabled: true
+      Show Names: false
+      Marker Scale: 0.3
+    - Class: rviz_default_plugins/Path
+      Name: VIO 軌跡（/ov_msckf/pathimu）
+      Enabled: true
+      Topic:
+        Value: /ov_msckf/pathimu
+      Color: 25; 255; 0
+      Line Width: 0.02
+      Line Style: Billboards
+    - Class: rviz_default_plugins/PointCloud2
+      Name: SLAM 特徵點（長期）
+      Enabled: true
+      Topic:
+        Value: /ov_msckf/points_slam
+      Size (m): 0.03
+      Style: Points
+      Size (Pixels): 4
+      Color Transformer: FlatColor
+      Color: 255; 85; 0
+      Decay Time: 0
+    - Class: rviz_default_plugins/PointCloud2
+      Name: MSCKF 特徵點（最近）
+      Enabled: true
+      Topic:
+        Value: /ov_msckf/points_msckf
+      Size (m): 0.02
+      Style: Points
+      Size (Pixels): 3
+      Color Transformer: FlatColor
+      Color: 0; 170; 255
+      Decay Time: 3
+    - Class: rviz_default_plugins/Odometry
+      Name: VIO 位姿（/ov_msckf/odomimu）
+      Enabled: true
+      Topic:
+        Value: /ov_msckf/odomimu
+      Keep: 1
+      Position Tolerance: 0.05
+      Angle Tolerance: 0.1
+      Shape:
+        Value: Arrow
+        Shaft Length: 0.25
+        Shaft Radius: 0.02
+        Head Length: 0.08
+        Head Radius: 0.05
+        Color: 255; 25; 0
+    - Class: rviz_default_plugins/Image
+      Name: 特徵追蹤（/ov_msckf/trackhist）
+      Enabled: true
+      Topic:
+        Value: /ov_msckf/trackhist
+        Reliability Policy: Best Effort
+  Global Options:
+    Fixed Frame: global
+    Background Color: 48; 48; 48
+    Frame Rate: 15
+  Tools:
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Measure
+  Value: true
+  Views:
+    Current:
+      Class: rviz_default_plugins/TopDownOrtho
+      Name: 俯視
+      Scale: 80
+      X: 0
+      Y: 0
+      Target Frame: imu
+Window Geometry:
+  Width: 1500
+  Height: 950
