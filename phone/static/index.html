@@ -25,6 +25,9 @@
   <label>影像頻率 <select id="fps"><option>10</option><option selected>15</option><option>20</option></select> Hz</label>
   <label>IMU 要求頻率 <select id="imuHz"><option>60</option><option>100</option><option selected>200</option></select> Hz</label>
   <label>解析度 <select id="res"><option value="640x480" selected>640×480</option></select></label>
+  <label>傳送方式 <select id="sendMode"><option value="all" selected>全部送（網路卡住時排隊，晚到可到 0.6 s 以上）</option>
+    <option value="latest">只送最新（前一張還沒送完就跳過，晚到有上限、卡住時少幾張）</option></select></label>
+  <label>JPEG 品質 <select id="jpegQ"><option>0.6</option><option>0.7</option><option selected>0.85</option></select></label>
   <button id="btn">開始</button>
   <p class="muted">手機請固定在車上、使用後鏡頭。螢幕需保持開啟。iPhone 會先詢問動作感測器權限。</p>
 </div>
@@ -37,6 +40,8 @@
     <tr><td>IMU 來源</td><td id="sImuSrc">—</td></tr>
     <tr><td>往返延遲（最小）</td><td id="sRtt">—</td></tr>
     <tr><td>影像時間來源</td><td id="sTime">—</td></tr>
+    <tr><td>JPEG 編碼（中位 / 最大）</td><td id="sEnc">—</td></tr>
+    <tr><td>傳送緩衝最大、跳過張數</td><td id="sBuf">—</td></tr>
   </table>
 </div>
 <script>
@@ -46,6 +51,8 @@ let ws = null, stream = null, running = false;
 let imuBuf = [], frameCount = 0, imuCount = 0, lastStatT = performance.now(), minRtt = Infinity;
 let sensors = [];
 let lastGyro = [0, 0, 0];
+let timeSourceSent = false;   // 畫面時間用哪一種（captureTime / 到達時間）回報一次給電腦（079）
+let encMs = [], bufMax = 0, skipped = 0, sentKB = 0;   // 每秒回報給電腦（079）：卡在手機（編碼慢）還是網路（緩衝堆積）
 let motionHandler = null, imuTimer = null;   // devicemotion 的監聽；停止時要拿掉，否則每按一次開始就多一份重複的 IMU（2026-11-05 iPhone 11 實測）
 
 function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
@@ -88,6 +95,7 @@ async function startImu(hz, motionPerm) {
 }
 
 function startFrames(video, fps) {
+  const latestOnly = $("sendMode").value === "latest", quality = +$("jpegQ").value;
   const canvas = document.createElement("canvas");
   const ctx = canvas.getContext("2d");
   const period = 1000 / fps;
@@ -97,22 +105,39 @@ function startFrames(video, fps) {
     if (!running) return;
     // 影像時間：有 captureTime 就用（感光時間），否則用畫面到達時間；剩下的固定延遲由 VIO 的時間偏移估計吸收
     const t = (meta && meta.captureTime) ? meta.captureTime : now;
+    if (!timeSourceSent) { send({ type: "camera", timeSource: (meta && meta.captureTime) ? "captureTime" : (meta ? "rvfc_now" : "raf_now") }); timeSourceSent = true; }
     $("sTime").textContent = (meta && meta.captureTime) ? "captureTime（感光時間）" : "到達時間（含固定延遲）";
     if (t >= nextT) {
       nextT = t + period * 0.9;
       canvas.width = video.videoWidth; canvas.height = video.videoHeight;
       ctx.drawImage(video, 0, 0);
+      const tEnc = performance.now();
       canvas.toBlob(async (blob) => {
-        if (!blob || !ws || ws.readyState !== 1 || ws.bufferedAmount > 2e6) return;   // 網路塞住就丟這張
+        encMs.push(performance.now() - tEnc);
+        if (!blob || !ws || ws.readyState !== 1) return;
+        bufMax = Math.max(bufMax, ws.bufferedAmount);
+        // 網路塞住就丟這張；「只送最新」時前一張還沒送出（緩衝 > 64 KB）就跳過，晚到不會一直排隊
+        if (ws.bufferedAmount > (latestOnly ? 64e3 : 2e6)) { skipped++; return; }
         const head = new DataView(new ArrayBuffer(16));
         head.setFloat64(0, t, true); head.setUint32(8, canvas.width, true); head.setUint32(12, canvas.height, true);
         ws.send(new Blob([head.buffer, blob]));
-        frameCount++;
-      }, "image/jpeg", 0.85);
+        frameCount++; sentKB += blob.size / 1024;
+      }, "image/jpeg", quality);
     }
     if (hasRvfc) video.requestVideoFrameCallback(onFrame); else requestAnimationFrame((n) => onFrame(n, null));
   };
   if (hasRvfc) video.requestVideoFrameCallback(onFrame); else requestAnimationFrame((n) => onFrame(n, null));
+}
+
+async function reportCamera(stream) {
+  // 只回報、不改設定（079）：相機支援哪些控制（對焦 / 曝光 / 白平衡 / 變焦…）、目前設定、有哪些鏡頭，電腦記在 phone.log
+  const tr = stream.getVideoTracks()[0];
+  let cameras = [];
+  try {
+    cameras = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput").map((d) => d.label || "(no label)");
+  } catch (e) { cameras = ["enumerateDevices 失敗：" + e]; }
+  send({ type: "camera", capabilities: tr.getCapabilities ? tr.getCapabilities() : null, settings: tr.getSettings(),
+         constraints: tr.getConstraints ? tr.getConstraints() : null, cameras, label: tr.label });
 }
 
 function stats() {
@@ -120,6 +145,13 @@ function stats() {
   const now = performance.now(), dt = (now - lastStatT) / 1000;
   $("sFps").textContent = (frameCount / dt).toFixed(1) + " Hz";
   $("sImu").textContent = (imuCount / dt).toFixed(0) + " Hz";
+  const enc = encMs.slice().sort((a, b) => a - b);
+  const encMed = enc.length ? enc[Math.floor(enc.length / 2)] : 0, encMax = enc.length ? enc[enc.length - 1] : 0;
+  $("sEnc").textContent = enc.length ? `${encMed.toFixed(0)} / ${encMax.toFixed(0)} ms` : "—";
+  $("sBuf").textContent = `${(bufMax / 1024).toFixed(0)} KB、${skipped} 張`;
+  send({ type: "camera_stats", fps: +(frameCount / dt).toFixed(1), enc_ms_med: +encMed.toFixed(1), enc_ms_max: +encMax.toFixed(1),
+         buf_max_kb: +(bufMax / 1024).toFixed(0), skipped, kb_per_s: +(sentKB / dt).toFixed(0), send_mode: $("sendMode").value, jpeg_q: +$("jpegQ").value });
+  encMs = []; bufMax = 0; skipped = 0; sentKB = 0;
   frameCount = 0; imuCount = 0; lastStatT = now;
   setTimeout(stats, 1000);
 }
@@ -148,6 +180,8 @@ async function start() {
       alert(`手機相機給了 ${track.width}×${track.height}，要 ${w}×${h}：手機轉回橫放，按停止再開始`);
     send({ type: "hello", userAgent: navigator.userAgent, imuSource, video: { width: track.width, height: track.height, frameRate: track.frameRate },
            timeOrigin: performance.timeOrigin });
+    timeSourceSent = false;
+    reportCamera(stream);
     startSync(); startFrames(video, fps); stats();
     imuTimer = setInterval(() => { if (imuBuf.length) { send({ type: "imu", samples: imuBuf }); imuBuf = []; } }, 20);
   };

@@ -127,3 +127,52 @@ def test_websocket_rejects_second_phone_and_resyncs_on_reconnect():
             assert bridge.active is None
 
     asyncio.run(run())
+
+
+def test_websocket_logs_camera_report():
+    """網頁回報的相機能力 / 鏡頭列表 / 時間來源（079）記到日誌，不影響其他訊息。"""
+    import asyncio
+    import json
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from phone_bridge import PhoneBridge
+
+    async def run():
+        node = _Node()
+        bridge = PhoneBridge(node, {})
+        app = web.Application()
+        app.router.add_get("/ws", bridge.websocket)
+        async with TestClient(TestServer(app)) as client:
+            ws = await client.ws_connect("/ws")
+            await ws.send_str(json.dumps({"type": "camera", "capabilities": {"focusMode": ["continuous", "manual"]},
+                                          "cameras": ["後置相機", "後置超廣角相機"]}))
+            await ws.send_str(json.dumps({"type": "camera", "timeSource": "captureTime"}))
+            await asyncio.sleep(0.05)
+            await ws.close()
+        lines = [s for s in node.log.lines if s.startswith("手機相機：")]
+        assert len(lines) == 2 and "後置超廣角相機" in lines[0] and "captureTime" in lines[1]
+
+    asyncio.run(run())
+
+
+def test_report_loop_includes_phone_side_stats():
+    """網頁每秒的 camera_stats（079）：report_loop 印最差的編碼時間、緩衝與跳過總數，印完清空。"""
+    import asyncio
+    from phone_bridge import PhoneBridge, report_loop
+
+    async def run():
+        node = _Node()
+        bridge = PhoneBridge(node, {})
+        bridge.stats["frames"] = 0
+        task = asyncio.create_task(report_loop(bridge, period=0.05))
+        await asyncio.sleep(0)                      # 讓 report_loop 先記下起始的張數
+        bridge.cam_stats += [{"enc_ms_max": 12, "buf_max_kb": 40, "skipped": 0, "kb_per_s": 700, "send_mode": "all", "jpeg_q": 0.85},
+                             {"enc_ms_max": 30, "buf_max_kb": 600, "skipped": 3, "kb_per_s": 650, "send_mode": "all", "jpeg_q": 0.85}]
+        bridge.stats["frames"] = 10
+        await asyncio.sleep(0.08)
+        task.cancel()
+        line = next(s for s in node.log.lines if s.startswith("影像"))
+        assert "編碼最大 30 ms" in line and "緩衝最大 600 KB" in line and "跳過 3 張" in line
+        assert bridge.cam_stats == []
+
+    asyncio.run(run())

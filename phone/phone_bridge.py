@@ -116,6 +116,7 @@ class PhoneBridge:
         self.last_imu_t = -math.inf
         self.last_frame_t = -math.inf
         self.stats = {"frames": 0, "imu": 0, "dropped_before_sync": 0, "out_of_order": 0, "wrong_size": 0, "rejected": 0}
+        self.cam_stats: list[dict] = []   # 網頁每秒回報的手機端狀態（079）
         self.expect_size = expect_size
         self.size = None      # 這次連線的影像大小
         self.active = None    # (WebSocketResponse, IP)：目前連線的手機
@@ -231,6 +232,10 @@ class PhoneBridge:
                     self.on_imu(m["samples"])
                 elif kind == "hello":
                     self.node.get_logger().info(f"手機資訊：{json.dumps(m, ensure_ascii=False)}")
+                elif kind == "camera":   # 網頁回報的相機能力 / 設定 / 鏡頭列表 / 畫面時間來源（079，只記錄）
+                    self.node.get_logger().info(f"手機相機：{json.dumps(m, ensure_ascii=False)}")
+                elif kind == "camera_stats":   # 網頁每秒的 JPEG 編碼時間、傳送緩衝、跳過張數（079），report_loop 每 5 s 印一次最差的
+                    self.cam_stats.append(m)
 
     async def status(self, request: web.Request) -> web.Response:
         body = dict(self.stats)
@@ -247,8 +252,13 @@ async def report_loop(bridge: PhoneBridge, period: float = 5.0) -> None:
         fps = (now["frames"] - last["frames"]) / period
         imu = (now["imu"] - last["imu"]) / period
         rtt = f"{1000 * bridge.sync.min_rtt:.1f} ms" if bridge.sync.ready else "—"
+        cam = ""
+        if bridge.cam_stats:
+            cs, bridge.cam_stats = bridge.cam_stats, []
+            cam = (f"；手機端 JPEG 編碼最大 {max(c.get('enc_ms_max', 0) for c in cs):.0f} ms、傳送緩衝最大 {max(c.get('buf_max_kb', 0) for c in cs):.0f} KB、"
+                   f"跳過 {sum(c.get('skipped', 0) for c in cs)} 張、{cs[-1].get('kb_per_s', 0)} KB/s（{cs[-1].get('send_mode', '?')}、品質 {cs[-1].get('jpeg_q', '?')}）")
         if fps or imu:
-            bridge.node.get_logger().info(f"影像 {fps:.1f} Hz、IMU {imu:.0f} Hz、最小往返 {rtt}")
+            bridge.node.get_logger().info(f"影像 {fps:.1f} Hz、IMU {imu:.0f} Hz、最小往返 {rtt}{cam}")
         last = now
 
 
