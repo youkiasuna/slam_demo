@@ -21,6 +21,10 @@
 
 MPU6050 沒和底盤平行時（072）：車子放平地靜止，`pixi run python hw/calib_imu.py tilt --esp32-ip <IP>`，同一位置原地轉 180° 再跑一次加 `--pair <第一次的 JSON> --write`，寫進 `imu.rpy_in_base_deg`（run_real.sh / esp32_bridge 會轉回車身方向；要先關 run_real，同一個埠）。
 每次重新夾手機，鏡頭角度會差幾度（072：兩次夾上差約 5°）→ 先錄一段有轉彎的暖身錄影跑 `hw/calib_cam_imu.py --write`。
+MPU6050 的軸向（075）：看晶片小板印的 X / Y 箭頭。目前這台 Y 箭頭朝車頭、晶片面朝上 → `imu.axes: "y,-x,z"`（075 之前填 `x,y,z`，錯 90°，
+陀螺儀 z 不受影響所以一直沒發現，VIO 因此從起步就估錯尺度）。重新固定 MPU6050 後先跑 TUNING 第 1 步 `hw/calib_imu.py axes` 確認。
+`hw/calib_cam_imu.py` 只有原地轉時量不到 yaw，也會把 IMU 晶片本身的傾斜算進鏡頭角度（工具假設 IMU = 車身）：074 量到的鏡頭仰 10.4–11.3° 不採用，
+地板投影一致性顯示鏡頭仍是 car.yaml 的約 3°（075）。
 實車測試前：iPhone「自動鎖定」設「永不」（鎖定後網頁停止送資料）；比對 phone.log 的 userAgent 確認是校正過內參的那支手機。
 ESP32-CAM 當相機（072，未上機）：見 [firmware/esp32_cam/README.md](../firmware/esp32_cam/README.md)。
 

@@ -8,6 +8,9 @@
 # PLAY_START=<秒>：從錄影第幾秒開始播（實車錄影前面常有一大段靜止等待，OpenVINS 初始化只需要開車前幾秒靜止，070）。
 # PLAY_DURATION=<秒>：只播這麼久（074：一份錄影裡挑一段）。
 # OV_HINTS=rot | rot_still：依錄影裡的 /cmd_vel 送原地轉（與靜止）提示（tools/hint_replay.py，和實車即時跑時一樣，072 / 074）。
+# OV_FLOOR=1：地板視覺里程計（tools/floor_odom.py）當輪速計發 /wheel/odom、開 use_wheel（075）；存 <輸出>/floor_odom.csv。
+# OV_IMU_YAW=<度>：播放時把 /imu/data 繞 z 轉回車身方向（tools/imu_rotate.py）。2026-11-26 前的實車錄影晶片 Y 朝前、
+#   axes 卻填 "x,y,z"，要給 -90（075）；輪速更新假設 IMU 座標 = 車身座標，所以不能只靠 manifest 的 imu.data_yaw_deg。
 # OV_STEREO=1：用錄影裡的雙目（cam0 + cam1，場景要用 STEREO_BASELINE 錄，更新紀錄 056）。
 # OV_DEGRADE=phone：影像先經過 tools/camera_degrade.py 變成像手機拍的（捲簾快門、動態模糊、雜訊、JPEG、時間偏移與抖動，
 #   更新紀錄 061）；可再加覆蓋，例如 OV_DEGRADE="phone readout_s=0 jpeg=0"。
@@ -64,19 +67,28 @@ if [[ "$WHEEL" == 1 ]]; then
   ww="$(awk -v w="${OV_WHEEL_WINDOW:-0.1}" 'BEGIN { if (w > 0.1) print w / 2 + 0.05 }')"
   [[ -n "$ww" ]] && set_args+=(--set "wheel_window=$ww")
 fi
+FLOOR="${OV_FLOOR:-0}"
+if [[ "$FLOOR" == 1 ]]; then
+  [[ "$WHEEL" == 1 ]] && { echo "OV_FLOOR 和 OV_WHEEL 不能同時開（都發 /wheel/odom）" >&2; exit 1; }
+  # 地板速度蓋在兩張畫面的中點（比新畫面早 33 ms）；OpenVINS 處理新畫面時那筆可能還沒送到，只剩早 100 ms 的前一筆，
+  # 預設配對容許 0.05 s 會漏掉約 2/3 的更新（075 第一次：A 段只更新約 600 次）→ 放寬到 0.12 s（放在最前面，OV_SET 可覆蓋）
+  set_args=(--set wheel_window=0.12 "${set_args[@]}" --set use_wheel=true)
+fi
 python "$ROOT/tools/make_openvins_config.py" --manifest "$MANIFEST" --out "$OUT/config" "${set_args[@]}" \
   ${OV_ACCEL_SCALE:+--accel-scale $OV_ACCEL_SCALE} >/dev/null
-play_remap=()
+remaps=()
 degrade_args=()
+[[ -n "${OV_IMU_YAW:-}" ]] && remaps+=(/imu/data:=/imu/data_raw)
 if [[ -n "${OV_DEGRADE:-}" ]]; then
-  play_remap=(--remap /camera/image_raw:=/camera/image_clean)
-  [[ "$STEREO" == 1 ]] && play_remap+=(/camera_right/image_raw:=/camera_right/image_clean)
+  remaps+=(/camera/image_raw:=/camera/image_clean)
+  [[ "$STEREO" == 1 ]] && remaps+=(/camera_right/image_raw:=/camera_right/image_clean)
   degrade_args=(-p fx:="$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["camera"]["fx"])' "$MANIFEST")")
   # 覆蓋參數整串交給節點解析（同一個鍵各給一個 -p 時，型別不同的第二次不會生效，更新紀錄 067）
   degrade_args+=(-p "spec:=$OV_DEGRADE")
   python -c 'import sys; sys.path.insert(0, sys.argv[1]); from camera_degrade import parse_spec; parse_spec(sys.argv[2])' "$ROOT/tools" "$OV_DEGRADE"
 fi
-echo "${OV_SET:-} hints=${OV_HINTS:-none} play=${START}+${PLAY_DURATION:-all} accel_scale=${OV_ACCEL_SCALE:-1 1 1} stereo=$STEREO wheel=$WHEEL cpr=${OV_WHEEL_CPR:-1320} window=${OV_WHEEL_WINDOW:-0.1} wheel_args=${OV_WHEEL_ARGS:-none} degrade=${OV_DEGRADE:-none}" > "$OUT/overrides.txt"
+play_remap=(); [[ ${#remaps[@]} -gt 0 ]] && play_remap=(--remap "${remaps[@]}")
+echo "${OV_SET:-} floor=$FLOOR imu_yaw=${OV_IMU_YAW:-0} hints=${OV_HINTS:-none} play=${START}+${PLAY_DURATION:-all} accel_scale=${OV_ACCEL_SCALE:-1 1 1} stereo=$STEREO wheel=$WHEEL cpr=${OV_WHEEL_CPR:-1320} window=${OV_WHEEL_WINDOW:-0.1} wheel_args=${OV_WHEEL_ARGS:-none} degrade=${OV_DEGRADE:-none}" > "$OUT/overrides.txt"
 [[ "$REAL" == 1 || -f "$RUN/truth.tum" ]] || python "$ROOT/tools/export_truth.py" --bag "$RUN/bag" --out "$RUN/truth.tum"
 
 # 注意：非互動式 bash 放到背景的程式會忽略 SIGINT，所以一律用 SIGTERM 讓它們正常收尾
@@ -97,6 +109,16 @@ if [[ "$WHEEL" == 1 && "$REAL" == 0 ]]; then
     -p counts_per_rev:="${OV_WHEEL_CPR:-1320}" -p window_s:="${OV_WHEEL_WINDOW:-0.1}" \
     $(for kv in ${OV_WHEEL_ARGS:-}; do printf -- '-p %s ' "${kv/=/:=}"; done) >"$OUT/wheel_encoder.log" 2>&1 &
   PIDS+=("$!")
+fi
+if [[ -n "${OV_IMU_YAW:-}" ]]; then
+  setsid python "$ROOT/tools/imu_rotate.py" --ros-args -p use_sim_time:=true -p yaw_deg:="$OV_IMU_YAW" >"$OUT/imu_rotate.log" 2>&1 &
+  PIDS+=("$!")
+fi
+if [[ "$FLOOR" == 1 ]]; then
+  setsid python "$ROOT/tools/floor_odom.py" --ros-args -p use_sim_time:=true -p manifest:="$MANIFEST" \
+    -p csv:="$OUT/floor_odom.csv" >"$OUT/floor_odom.log" 2>&1 &
+  FLOOR_PID="$!"
+  PIDS+=("$FLOOR_PID")
 fi
 if [[ -n "${OV_DEGRADE:-}" ]]; then
   setsid python "$ROOT/tools/camera_degrade.py" --ros-args -p use_sim_time:=true "${degrade_args[@]}" >"$OUT/camera_degrade.log" 2>&1 &
@@ -128,6 +150,10 @@ end_wall=$(date +%s.%N)
 sleep 2
 kill -TERM -- "-$LOGGER" "-$SLAMBAG" 2>/dev/null || true
 [[ -n "${HINT_PID:-}" ]] && { kill -INT -- "-$HINT_PID" 2>/dev/null || true; }
+if [[ -n "${FLOOR_PID:-}" ]]; then   # 地板里程收到 INT 才會存 floor_odom.csv
+  kill -INT -- "-$FLOOR_PID" 2>/dev/null || true
+  for _ in $(seq 1 10); do kill -0 "$FLOOR_PID" 2>/dev/null || break; sleep 0.5; done
+fi
 for _ in $(seq 1 20); do kill -0 "$LOGGER" 2>/dev/null || kill -0 "$SLAMBAG" 2>/dev/null || break; sleep 0.5; done
 if [[ -n "${DEGRADE_PID:-}" ]]; then
   # 劣化節點先結束，讓它印出總張數（報告的 degrade_frames_ratio 用，更新紀錄 065）

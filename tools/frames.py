@@ -35,7 +35,10 @@ def _se3(r: np.ndarray, p) -> np.ndarray:
 
 
 def t_base_imu(manifest: dict) -> np.ndarray:
-    return _se3(np.eye(3), manifest["imu"]["xyz_in_base"])
+    """IMU 資料座標 → base_link。橋接已把晶片轉成車身軸向，預設只有平移；
+    imu.data_yaw_deg（075）：錄到的 IMU 資料其實繞 z 轉了這麼多（車身 = Rz(data_yaw) · 資料），給舊錄影修正用。"""
+    yaw = math.radians(manifest["imu"].get("data_yaw_deg", 0.0))
+    return _se3(rot_rpy(0.0, 0.0, yaw), manifest["imu"]["xyz_in_base"])
 
 
 def t_base_camera(manifest: dict) -> np.ndarray:

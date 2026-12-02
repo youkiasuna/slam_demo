@@ -131,7 +131,9 @@ pixi run python hw/calib_wheels.py track --run outputs/real/<run> --write
 要用新的設定就先 `pixi run python hw/make_car_manifest.py --out <run>/car_新` 再給 `MANIFEST`（070 的做法）。
 
 注意：掃描用的是**目前的** `car.yaml`（第 1–5 步的結果會套到舊錄影上），只有相機內參沿用錄影當時的。
-改了 `imu.axes` 的話舊錄影不能用，要重錄。
+改了 `imu.axes` 的話舊錄影的 IMU 方向就和新設定不一樣。只差繞 z 轉（例如 075 的 `x,y,z` → `y,-x,z`）時舊錄影還能用：
+manifest 加 `imu.data_yaw_deg`（錄到的資料繞 z 轉了幾度，車身 = Rz(data_yaw) · 資料；075 之前的錄影是 −90），
+或 `run_openvins.sh` 的 `OV_IMU_YAW=-90`（播放時把 `/imu/data` 轉回車身方向）。其他情況要重錄。
 
 ### 深度模型（選用）
 
