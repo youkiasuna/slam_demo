@@ -25,6 +25,7 @@ MPU6050 的軸向（075）：看晶片小板印的 X / Y 箭頭。目前這台 Y
 陀螺儀 z 不受影響所以一直沒發現，VIO 因此從起步就估錯尺度）。重新固定 MPU6050 後先跑 TUNING 第 1 步 `hw/calib_imu.py axes` 確認。
 `hw/calib_cam_imu.py` 只有原地轉時量不到 yaw，也會把 IMU 晶片本身的傾斜算進鏡頭角度（工具假設 IMU = 車身）：074 量到的鏡頭仰 10.4–11.3° 不採用，
 地板投影一致性顯示鏡頭仍是 car.yaml 的約 3°（075）。
+地板里程用的鏡頭角度可以只用畫面 + 陀螺儀估（`tools/floor_calib.py`，078）：錄靜止 5 s → 原地左轉整數圈停回同一個畫面 → 右轉同樣圈數 → 直線前進、倒退各 1.5 m 三次（捲尺量）。11-24 套用的結果還不採用，見 078。
 實車測試前：iPhone「自動鎖定」設「永不」（鎖定後網頁停止送資料）；比對 phone.log 的 userAgent 確認是校正過內參的那支手機。
 ESP32-CAM 當相機（072，未上機）：見 [firmware/esp32_cam/README.md](../firmware/esp32_cam/README.md)。
 

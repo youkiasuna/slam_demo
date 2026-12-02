@@ -35,26 +35,40 @@ class FloorGeometry:
     height: float            # 鏡頭離地（m）
     cam_x: float = 0.0       # 鏡頭在 base_link 的位置（m），換算車身中心的速度用
     cam_y: float = 0.0
+    roll: float = 0.0        # camera_link 相對 base_link 的 roll / yaw（rad，URDF rpy）；都是 0 時用只有俯仰的公式（075 的行為）
+    yaw: float = 0.0
 
     @classmethod
     def from_manifest(cls, m: dict) -> "FloorGeometry":
+        """俯仰取 camera.rpy_in_base_deg（模擬：pitch_deg），roll / yaw 不用（075：car.yaml 的 roll −1.22° 是相機–IMU 校正量的，
+        混了 IMU 傾斜，算進地板投影時直走側向偏差 −1.3% → −5%）。camera.floor_rpy_deg（078，地板自我校正）有的話整組用它。"""
         c = m["camera"]
-        pitch = c["rpy_in_base_deg"][1] if c.get("rpy_in_base_deg") is not None else c["pitch_deg"]
         x, y, z = m["camera_xyz_in_base"]
-        return cls(c["fx"], c["fy"], c["cx"], c["cy"], math.radians(-pitch), m.get("base_height", 0.0) + z, x, y)
+        h = m.get("base_height", 0.0) + z
+        if c.get("floor_rpy_deg") is not None:
+            r, pch, yw = (math.radians(v) for v in c["floor_rpy_deg"])
+            return cls(c["fx"], c["fy"], c["cx"], c["cy"], -pch, h, x, y, r, yw)
+        pitch = c["rpy_in_base_deg"][1] if c.get("rpy_in_base_deg") is not None else c["pitch_deg"]
+        return cls(c["fx"], c["fy"], c["cx"], c["cy"], math.radians(-pitch), h, x, y)
 
     @property
     def horizon_v(self) -> float:
         return self.cy + self.fy * math.tan(self.pitch_up)
 
     def to_ground(self, uv: np.ndarray) -> np.ndarray:
-        """像素 (N, 2) → 鏡頭正下方為原點的地面座標 (N, 2)：（前, 左），m。地平線以上的點給 NaN。"""
+        """像素 (N, 2) → 鏡頭正下方為原點的地面座標 (N, 2)：（前, 左），m（base_link 軸向）。地平線以上的點給 NaN。"""
         xc = (uv[:, 0] - self.cx) / self.fx
         yc = (uv[:, 1] - self.cy) / self.fy
-        down = yc * math.cos(self.pitch_up) - math.sin(self.pitch_up)
-        fwd = yc * math.sin(self.pitch_up) + math.cos(self.pitch_up)
+        if self.roll == 0.0 and self.yaw == 0.0:
+            down = yc * math.cos(self.pitch_up) - math.sin(self.pitch_up)
+            fwd = yc * math.sin(self.pitch_up) + math.cos(self.pitch_up)
+            s = np.where(down > 1e-3, self.height / np.maximum(down, 1e-3), np.nan)
+            return np.c_[s * fwd, -s * xc]
+        from frames import R_BASE_OPTICAL, rot_rpy
+        rb = np.c_[xc, yc, np.ones(len(xc))] @ (rot_rpy(self.roll, -self.pitch_up, self.yaw) @ R_BASE_OPTICAL).T
+        down = -rb[:, 2]
         s = np.where(down > 1e-3, self.height / np.maximum(down, 1e-3), np.nan)
-        return np.c_[s * fwd, -s * xc]
+        return np.c_[s * rb[:, 0], s * rb[:, 1]]
 
 
 @dataclass
