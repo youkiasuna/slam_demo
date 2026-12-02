@@ -19,11 +19,18 @@
   python tools/planar_ekf.py --run outputs/real/<run> [--est <VIO estimate.tum>（取同一段時間並比較）| --start 秒 --duration 秒]
                              [--manifest <car.json>] [--out <輸出資料夾>]
   輸出 floor_ekf.tum（x y 0 + 航向四元數，IMU 時間）、floor_ekf.json（路程、零點、地板採用 / 丟掉筆數、和 VIO 比）
+即時 ROS 節點（訂 floor_odom.py 發的 /wheel/odom 與 /imu/data，發 /floor_ekf/odom）：
+  python tools/planar_ekf.py --ros-args -p manifest:=<car.json> [-p tum:=<輸出.tum>] [-p reorder_s:=0.8] [-p publish_tf:=false]
+  手機畫面送到主機晚（074：開車時中位 0.26 s、最多 0.67 s），地板量測要等：正式狀態落後 reorder_s，發布時再把緩衝區已到的量測
+  暫時套上、推到最新陀螺儀時間（odom 不會因為緩衝變舊）。結束時印出地板量測實際晚多少，緩衝不夠時「晚到丟掉」會變多。
+  地板量測只有 floor_odom 節點輸出的（RANSAC 內點 ≥ 30）；離線另外要求內點 ≥ 60（11-24 一段 280 s 只差 10–115 筆）。
+  frame：odom_frame（預設 floor_odom）→ base_frame（預設 base_link）；publish_tf 預設關（和 slam_tf_bridge 的 odom → base_link 分開）
 """
 
 from __future__ import annotations
 
 import argparse
+import heapq
 import json
 import math
 from dataclasses import dataclass
@@ -145,6 +152,88 @@ class PlanarEkf:
         return True
 
 
+class OrderedFusion:
+    """依時間排序後餵 EKF，離線和即時共用（結果一致）。
+    即時時地板速度比陀螺儀晚到（t_mid 比新畫面早約 33 ms，加上影像處理），先放緩衝區，只處理到「最新陀螺儀時間 − reorder_s」；
+    比已處理時間還舊的量測丟掉並計數（n_late）。時間相同時陀螺儀先處理。"""
+
+    def __init__(self, p: EkfParams | None = None, t0: float = 0.0, td: float = 0.0, cam_yaw: float = 0.0):
+        self.ekf = PlanarEkf(p, t0=t0)
+        self.td, self.cam_yaw = td, cam_yaw
+        self.heap: list = []
+        self.seq = 0
+        self.n_late = 0
+        self.rows: list[list[float]] = []      # 每筆地板量測後的狀態 (t, x, y, θ, vx, vy, ω, b, used)
+
+    def _push(self, t: float, kind: int, data: tuple) -> None:
+        heapq.heappush(self.heap, (t, kind, self.seq, data))
+        self.seq += 1
+
+    def add_gyro(self, t: float, gz: float) -> None:
+        self._push(t, 0, (gz,))
+
+    def add_floor(self, t_cam: float, vx: float, vy: float, w: float, inliers: float = math.inf) -> None:
+        """地板量測（相機時間，floor_odom 的車身速度）；換成 IMU 時間、轉鏡頭 yaw。"""
+        if self.cam_yaw:
+            c, s = math.cos(self.cam_yaw), math.sin(self.cam_yaw)
+            vx, vy = c * vx - s * vy, s * vx + c * vy
+        self._push(t_cam + self.td, 1, (vx, vy, w, inliers))
+
+    def predict_ahead(self, t_now: float) -> np.ndarray:
+        """發布用：從正式狀態（落後 reorder_s）把緩衝區已到的量測（≤ t_now）套上、推到 t_now，只推平均值、不動正式狀態。
+        陀螺儀 → ω = gz − b；地板 → vx, vy 直接換成量測值；地板斷掉超過 decay_after 一樣讓速度衰減。
+        複製整個 EKF 重算的話 20 Hz 發布要吃約 25% CPU（緩衝 0.8 s ≈ 170 筆），這樣約 0.1 ms 一次。"""
+        e, p = self.ekf, self.ekf.p
+        st = e.s.copy()
+        t, last_floor = e.t, e.last_floor
+
+        def advance(t_to: float) -> float:
+            dt = t_to - t
+            if dt <= 0:
+                return t
+            c, sn = math.cos(st[TH]), math.sin(st[TH])
+            st[X] += (st[VX] * c - st[VY] * sn) * dt
+            st[Y] += (st[VX] * sn + st[VY] * c) * dt
+            st[TH] += st[W] * dt
+            if t_to - last_floor > p.decay_after:
+                k = math.exp(-dt / p.decay_tau)
+                st[VX] *= k
+                st[VY] *= k
+            return t_to
+
+        for ti, kind, _, d in sorted(self.heap):
+            if ti > t_now:
+                break
+            if ti < t:
+                continue
+            t = advance(ti)
+            if kind == 0:
+                st[W] = d[0] - st[B]
+            elif d[3] >= p.min_inliers:
+                st[VX], st[VY] = d[0], d[1]
+                last_floor = ti
+        advance(t_now)
+        return st
+
+    def process_until(self, t_until: float) -> int:
+        """處理時間 ≤ t_until 的量測，回傳處理了幾筆地板量測。"""
+        n = 0
+        ekf = self.ekf
+        while self.heap and self.heap[0][0] <= t_until:
+            t, kind, _, d = heapq.heappop(self.heap)
+            if t < ekf.t - 1e-9:
+                self.n_late += 1
+                continue
+            if kind == 0:
+                ekf.update_gyro(t, d[0])
+            else:
+                used = ekf.update_floor(t, *d)
+                ekf.predict(t)
+                self.rows.append([t, *ekf.s, float(used)])
+                n += 1
+        return n
+
+
 def run_offline(floor: np.ndarray, imu: np.ndarray, td: float = 0.0, cam_yaw: float = 0.0,
                 p: EkfParams | None = None, t0: float | None = None, t1: float | None = None) -> dict:
     """floor：CSV 陣列（t_mid, dt, v_fwd, v_lat, yaw_rate, inliers, points），時間是相機時間；imu：(t, gz, ...)。
@@ -152,32 +241,17 @@ def run_offline(floor: np.ndarray, imu: np.ndarray, td: float = 0.0, cam_yaw: fl
     ft = floor[:, 0] + td
     lo = max(ft[0], imu[0, 0]) if t0 is None else t0
     hi = min(ft[-1], imu[-1, 0]) if t1 is None else t1
-    fm = (ft >= lo) & (ft <= hi)
-    im = (imu[:, 0] >= lo) & (imu[:, 0] <= hi)
-    fl, ig = floor[fm], imu[im]
-    ft = ft[fm]
-    vel = np.c_[fl[:, 2], fl[:, 3]]
-    if cam_yaw:
-        c, s = math.cos(cam_yaw), math.sin(cam_yaw)
-        vel = np.c_[c * vel[:, 0] - s * vel[:, 1], s * vel[:, 0] + c * vel[:, 1]]
-    times = np.concatenate([ig[:, 0], ft])
-    kind = np.concatenate([np.zeros(len(ig), dtype=np.int8), np.ones(len(ft), dtype=np.int8)])
-    idx = np.concatenate([np.arange(len(ig)), np.arange(len(ft))])
-    order = np.lexsort((kind, times))
-    ekf = PlanarEkf(p, t0=lo)
-    out = np.zeros((len(ft), 9))
-    k = 0
-    for o in order:
-        i = idx[o]
-        if kind[o] == 0:
-            ekf.update_gyro(ig[i, 0], ig[i, 1])
-        else:
-            used = ekf.update_floor(ft[i], vel[i, 0], vel[i, 1], fl[i, 4], fl[i, 5])
-            ekf.predict(ft[i])
-            out[k, :8] = [ft[i], *ekf.s]
-            out[k, 8] = used
-            k += 1
-    return {"traj": out[:k], "n_floor": ekf.n_floor, "n_rejected": ekf.n_rejected, "n_gyro": ekf.n_gyro, "n_still": ekf.n_still,
+    fl = floor[(ft >= lo) & (ft <= hi)]
+    ig = imu[(imu[:, 0] >= lo) & (imu[:, 0] <= hi)]
+    fu = OrderedFusion(p, t0=lo, td=td, cam_yaw=cam_yaw)
+    for t, gz in ig[:, :2]:
+        fu.add_gyro(float(t), float(gz))
+    for r in fl:
+        fu.add_floor(float(r[0]), float(r[2]), float(r[3]), float(r[4]), float(r[5]))
+    fu.process_until(math.inf)
+    ekf = fu.ekf
+    traj = np.array(fu.rows).reshape(-1, 9)
+    return {"traj": traj, "n_floor": ekf.n_floor, "n_rejected": ekf.n_rejected, "n_gyro": ekf.n_gyro, "n_still": ekf.n_still,
             "n_floor_low_inliers": int(np.sum(fl[:, 5] < ekf.p.min_inliers)), "t0": lo, "t1": hi}
 
 
@@ -280,5 +354,125 @@ def main() -> int:
     return 0
 
 
+def main_node() -> int:
+    import rclpy
+    from geometry_msgs.msg import TransformStamped
+    from nav_msgs.msg import Odometry
+    from rcl_interfaces.msg import ParameterDescriptor
+    from rclpy.node import Node
+    from rclpy.qos import QoSProfile, ReliabilityPolicy
+    from sensor_msgs.msg import Imu
+    from tf2_ros import TransformBroadcaster
+
+    dyn = ParameterDescriptor(dynamic_typing=True)     # 命令列 reorder_s:=0 會被當成整數
+
+    class FloorEkfNode(Node):
+        def __init__(self) -> None:
+            super().__init__("floor_ekf")
+            man_path = self.declare_parameter("manifest", "").value
+            man = json.loads(Path(man_path).read_text()) if man_path else {}
+            cam = man.get("camera", {})
+            self.td = float(cam.get("time_offset_s", 0.0))
+            self.cam_yaw = math.radians((cam.get("rpy_in_base_deg") or [0, 0, 0])[2])
+            self.reorder = float(self.declare_parameter("reorder_s", 0.8, dyn).value)
+            self.pub_period = float(self.declare_parameter("publish_period_s", 0.05, dyn).value)
+            self.tum = self.declare_parameter("tum", "").value
+            self.odom_frame = self.declare_parameter("odom_frame", "floor_odom").value
+            self.base_frame = self.declare_parameter("base_frame", "base_link").value
+            self.tf = TransformBroadcaster(self) if self.declare_parameter("publish_tf", False).value else None
+            self.fu: OrderedFusion | None = None
+            self.last_pub = -math.inf
+            self.n_floor_msgs = 0
+            self.newest_imu = -math.inf
+            self.delays: list[float] = []      # 地板量測（IMU 時間）比最新陀螺儀晚多少
+            self.pub = self.create_publisher(Odometry, "/floor_ekf/odom", 20)
+            qos = QoSProfile(depth=400, reliability=ReliabilityPolicy.RELIABLE)
+            self.create_subscription(Imu, "/imu/data", self.on_imu, qos)
+            self.create_subscription(Odometry, "/wheel/odom", self.on_floor, QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE))
+            self.get_logger().info(f"平面 EKF 就緒：td {self.td:+.4f} s、緩衝 {self.reorder:.2f} s、鏡頭 yaw {math.degrees(self.cam_yaw):.1f}°")
+
+        @staticmethod
+        def stamp(m) -> float:
+            return m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
+
+        def on_floor(self, m: Odometry) -> None:
+            if self.fu is None:
+                return
+            tw = m.twist.twist
+            self.fu.add_floor(self.stamp(m), tw.linear.x, tw.linear.y, tw.angular.z)
+            self.delays.append(self.newest_imu - (self.stamp(m) + self.td))
+            self.n_floor_msgs += 1
+
+        def on_imu(self, m: Imu) -> None:
+            t = self.stamp(m)
+            if self.fu is None:
+                self.fu = OrderedFusion(t0=t, td=self.td, cam_yaw=self.cam_yaw)
+            self.newest_imu = max(self.newest_imu, t)
+            self.fu.add_gyro(t, m.angular_velocity.z)
+            self.fu.process_until(t - self.reorder)
+            if t - self.last_pub >= self.pub_period:
+                # 落後 reorder_s 的正式狀態 + 緩衝區已到的量測，推到最新陀螺儀時間；協方差用正式狀態的
+                self.publish(t, self.fu.predict_ahead(t), self.fu.ekf.P)
+                self.last_pub = t
+
+        def publish(self, t: float, s: np.ndarray, P: np.ndarray) -> None:
+            sec = int(t)
+            o = Odometry()
+            o.header.stamp.sec, o.header.stamp.nanosec = sec, int((t - sec) * 1e9)
+            o.header.frame_id, o.child_frame_id = self.odom_frame, self.base_frame
+            o.pose.pose.position.x, o.pose.pose.position.y = float(s[X]), float(s[Y])
+            o.pose.pose.orientation.z, o.pose.pose.orientation.w = math.sin(s[TH] / 2), math.cos(s[TH] / 2)
+            o.twist.twist.linear.x, o.twist.twist.linear.y, o.twist.twist.angular.z = float(s[VX]), float(s[VY]), float(s[W])
+            pc = [0.0] * 36
+            pc[0], pc[1], pc[6], pc[7] = P[X, X], P[X, Y], P[Y, X], P[Y, Y]
+            pc[35], pc[5], pc[30] = P[TH, TH], P[X, TH], P[TH, X]
+            pc[11], pc[31] = P[Y, TH], P[TH, Y]
+            pc[14] = pc[21] = pc[28] = 1e6                 # z、roll、pitch 不估
+            o.pose.covariance = [float(v) for v in pc]
+            tc = [0.0] * 36
+            tc[0], tc[7], tc[35] = P[VX, VX], P[VY, VY], P[W, W]
+            tc[14] = tc[21] = tc[28] = 1e6
+            o.twist.covariance = [float(v) for v in tc]
+            self.pub.publish(o)
+            if self.tf is not None:
+                tfm = TransformStamped()
+                tfm.header = o.header
+                tfm.child_frame_id = self.base_frame
+                tfm.transform.translation.x, tfm.transform.translation.y = o.pose.pose.position.x, o.pose.pose.position.y
+                tfm.transform.rotation = o.pose.pose.orientation
+                self.tf.sendTransform(tfm)
+
+        def save(self) -> None:
+            if self.fu is None:
+                self.get_logger().info("沒有收到 IMU")
+                return
+            ekf = self.fu.ekf
+            self.get_logger().info(f"地板訊息 {self.n_floor_msgs}、採用 {ekf.n_floor}（靜止 {ekf.n_still}）、門檻丟掉 {ekf.n_rejected}、"
+                                   f"晚到丟掉 {self.fu.n_late}、陀螺儀 {ekf.n_gyro}、零點 {ekf.s[B]:+.4f}")
+            if self.delays:
+                d = np.array(self.delays)
+                self.get_logger().info(f"地板量測比最新陀螺儀晚：中位 {np.median(d):.3f}、95% {np.percentile(d, 95):.3f}、最大 {d.max():.3f} s"
+                                       f"（緩衝 {self.reorder:.2f} s）")
+            if self.tum and self.fu.rows:
+                tr = np.array(self.fu.rows)
+                np.savetxt(self.tum, np.c_[tr[:, 0], tr[:, 1], tr[:, 2], np.zeros(len(tr)), yaw_quat(tr[:, 3])], fmt="%.6f")
+
+    rclpy.init()
+    node = FloorEkfNode()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, Exception):
+        pass
+    finally:
+        node.save()
+        try:
+            node.destroy_node()
+            rclpy.try_shutdown()
+        except Exception:
+            pass
+    return 0
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    import sys
+    raise SystemExit(main_node() if "--ros-args" in sys.argv else main())

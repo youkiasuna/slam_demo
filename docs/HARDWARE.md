@@ -113,6 +113,7 @@ pixi run env ROS_DOMAIN_ID=70 python hw/teleop_web.py --topic /cmd_vel     # 另
   還是要有人跟在車旁，急停就直接切馬達電源。
 - 換模型：`AUTO_POLICY=outputs/policy/<名稱>/best.pt`。
 - 想同時在主機看 SLAM：`pixi run bash scripts/view_vio_live.sh outputs/real/<run>`（只看、不影響開車；074 即時跑 4 次都發散，建圖改用錄影離線跑 `scripts/offline_map.sh`）。
+  077 起預設 `FLOOR=1`：地板視覺里程當輪速計給 OpenVINS、平面 EKF（地板 + 陀螺儀）另外發 `/floor_ekf/odom`，輸出夾裡有 `floor_odom.csv`、`floor_ekf.tum`；結束時 `floor_ekf.log` 會印地板量測實際晚多少（緩衝 0.8 s 不夠時「晚到丟掉」會變多）。`FLOOR=0` 回到純 VIO。完整模式（建圖圈 + 導航）要用地板里程時 `run_real.sh` 加 `FLOOR=1`（預設 0，還沒實車測過）。
 
 ## 6. 建圖圈 + 導航（有人在旁監督）
 

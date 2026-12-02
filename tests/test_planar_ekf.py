@@ -9,7 +9,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
-from planar_ekf import align_se2, compare_vio, run_offline, rot2  # noqa: E402
+from planar_ekf import OrderedFusion, align_se2, compare_vio, run_offline, rot2  # noqa: E402
 
 BIAS = -0.012
 
@@ -97,3 +97,45 @@ def test_align_and_compare_vio():
     r = compare_vio(traj, est)
     assert r["aligned_err_rms_m"] < 1e-6 and r["vio_ekf_path_ratio"] == 1.0
 
+
+def test_live_reorder_matches_offline():
+    """即時：地板量測晚 0.1 s 才到、每筆陀螺儀後處理到「最新 − 0.15 s」→ 和離線一樣；晚超過緩衝的丟掉並計數。"""
+    rng = np.random.default_rng(5)
+    floor, imu, _ = simulate([(4.0, 0.2, 0.0), (2.0, 0.0, 0.8), (3.0, 0.15, -0.2)], rng)
+    ref = run_offline(floor, imu)["traj"]
+    t0 = max(floor[0, 0], imu[0, 0])
+    fu = OrderedFusion(t0=t0)
+    fi = 0
+    for t, gz in imu[imu[:, 0] >= t0]:
+        while fi < len(floor) and floor[fi, 0] + 0.1 <= t:          # 地板晚 0.1 s 送到
+            fu.add_floor(floor[fi, 0], floor[fi, 2], floor[fi, 3], floor[fi, 4], floor[fi, 5])
+            fi += 1
+        fu.add_gyro(t, gz)
+        fu.process_until(t - 0.15)
+    fu.process_until(math.inf)
+    live = np.array(fu.rows)
+    n = min(len(live), len(ref))
+    assert fu.n_late == 0 and abs(len(live) - len(ref)) <= 1
+    assert np.abs(live[:n, :4] - ref[:n, :4]).max() < 1e-9
+    fu.add_floor(fu.ekf.t - 1.0, 0.2, 0.0, 0.0)                     # 比已處理時間舊
+    fu.process_until(math.inf)
+    assert fu.n_late == 1
+
+
+def test_predict_ahead_uses_buffer_without_touching_state():
+    """發布用的往前推：緩衝區的陀螺儀（轉 0.5 rad/s）與地板速度（0.2 m/s）推到 t_now；正式狀態不變。"""
+    fu = OrderedFusion(t0=0.0)
+    for k in range(400):                                   # 前 2 s 停著：學零點、正式狀態處理到 2 s
+        fu.add_gyro(k * 0.005, BIAS)
+    for k in range(30):
+        fu.add_floor(k / 15, 0.0, 0.0, 0.0)
+    fu.process_until(2.0)
+    s0, t0 = fu.ekf.s.copy(), fu.ekf.t
+    for k in range(1, 101):                                # 緩衝區：之後 0.5 s 前進 + 左轉
+        fu.add_gyro(2.0 + k * 0.005, 0.5 + BIAS)
+    for k in range(1, 8):
+        fu.add_floor(2.0 + k / 15, 0.2, 0.0, 0.5)
+    st = fu.predict_ahead(2.5)
+    assert np.array_equal(fu.ekf.s, s0) and fu.ekf.t == t0
+    assert abs(st[2] - s0[2] - 0.25) < 0.01                # 航向 +0.5 rad/s × 0.5 s
+    assert 0.08 < math.hypot(st[0] - s0[0], st[1] - s0[1]) < 0.11    # 0.2 m/s，第一筆地板在 2.067 s

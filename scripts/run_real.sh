@@ -15,6 +15,8 @@
 #   GUARD（預設 1；0 = 不用 nav/vio_guard.py，指令直接轉給馬達，見 nav/cmd_passthrough.py，072）
 #   AUTO（只錄影模式用，預設 0；1 = 同時開自動駕駛 drive/auto_drive.py，從遙控網頁按「開始自動駕駛」，073）
 #     AUTO_V（直走速度，預設 0.15 m/s）AUTO_MAX_S（一次最多幾秒，預設 30）AUTO_POLICY（模型，預設 outputs/policy/bc_v2/best.pt）
+#   FLOOR（完整模式用，預設 0；1 = 地板視覺里程 tools/floor_odom.py 當輪速計給 OpenVINS（use_wheel、配對 0.12 s，075），
+#     另開平面 EKF tools/planar_ekf.py 發 /floor_ekf/odom 並存 floor_ekf.tum（只記錄、不給 Nav2，076）；不能和編碼器同時開）
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -56,6 +58,9 @@ python hw/make_car_manifest.py --car "${CAR:-$ROOT/hw/car.yaml}" --out "$RUN/car
 M="$RUN/car/car.json"
 jget() { python -c "import json,sys; m=json.load(open('$M')); v=eval(sys.argv[1], {}, {'m': m}); print(*v) if isinstance(v, list) else print(v)" "$1"; }
 WHEEL="$(jget "int(m['encoder'].get('enabled', False))")"
+FLOOR="${FLOOR:-0}"
+[[ "$FLOOR" == 1 && "$WHEEL" == 1 ]] && { echo "FLOOR=1 和編碼器（encoder.enabled）不能同時開（都發 /wheel/odom）" >&2; exit 1; }
+[[ "$FLOOR" == 1 && "$RECORD_ONLY" == 1 ]] && echo "RECORD_ONLY=1 時 FLOOR 不作用：即時看用 scripts/view_vio_live.sh（預設開地板里程），離線用 tools/floor_odom.py --bag"
 
 # --- 感測器 -----------------------------------------------------------------
 if [[ "${FAKE_ESP32:-0}" == 1 ]]; then
@@ -104,6 +109,8 @@ fi
 
 # --- SLAM、TF、深度、建圖 ---------------------------------------------------
 OV_ARGS=(); [[ "$WHEEL" == 1 ]] && OV_ARGS=(--set use_wheel=true)
+# 地板速度蓋在兩張畫面中點，OpenVINS 處理新畫面時常只有前一筆（早約 100 ms），配對容許放寬到 0.12 s（075）
+[[ "$FLOOR" == 1 ]] && OV_ARGS=(--set use_wheel=true --set wheel_window=0.12)
 python tools/make_openvins_config.py --manifest "$M" --out "$RUN/openvins" "${OV_ARGS[@]}" >/dev/null
 export OV_BIAS_FILE="$RUN/openvins/bias.txt"
 start openvins.log bash -c 'while true; do
@@ -112,6 +119,11 @@ start openvins.log bash -c 'while true; do
     -p publish_global_to_imu_tf:=false -p publish_calibration_tf:=false -p config_path:="$0"
   echo "OpenVINS 結束，1 秒後重啟"; sleep 1
 done' "$RUN/openvins/estimator_config.yaml"
+if [[ "$FLOOR" == 1 ]]; then
+  start floor_odom.log python tools/floor_odom.py --ros-args -p use_sim_time:=false -p manifest:="$M" -p csv:="$RUN/floor_odom.csv"
+  start floor_ekf.log python tools/planar_ekf.py --ros-args -p use_sim_time:=false -p manifest:="$M" -p tum:="$RUN/floor_ekf.tum"
+  BAG_TOPICS+=(/wheel/odom /floor_ekf/odom)
+fi
 start tf_bridge.log python nav/slam_tf_bridge.py --ros-args -p use_sim_time:=false \
   -p imu_xyz_in_base:="[$(jget "m['imu']['xyz_in_base']" | tr ' ' ',')]" -p start_xy_yaw:="[0.0, 0.0, 0.0]" \
   -p base_height_m:="$(jget "m['base_height']")"

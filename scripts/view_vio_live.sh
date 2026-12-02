@@ -6,6 +6,9 @@
 #   - 不發布 /cmd_vel、不影響錄影與自動駕駛；VIO 只拿來看，不拿來開車
 #   - 提示：nav/cmd_passthrough.py 改聽 /cmd_vel（自動駕駛與遙控網頁都發到這裡），它轉送的指令改送 /vio_live/cmd_echo（不進馬達）
 #   - OpenVINS 結束（發散時可以手動 kill 它）會自己在 1 秒後重啟；位姿存 <輸出>/vio.tum
+#   - FLOOR=1（預設，075 / 076）：地板視覺里程 tools/floor_odom.py 發 /wheel/odom 當輪速計給 OpenVINS（配對 0.12 s），
+#     平面 EKF tools/planar_ekf.py（地板 + 陀螺儀，不靠 VIO）發 /floor_ekf/odom；存 floor_odom.csv、floor_ekf.tum（正式）、
+#     floor_ekf_live.tum（即時發布的）。FLOOR=0 = 074 的純 VIO。car.json 開了編碼器時不能用
 # 用法（pixi 環境內）：
 #   pixi run bash scripts/view_vio_live.sh outputs/real/<run_real 的輸出目錄>
 #   VIEW=0：不開 RViz；DISPLAY 預設 :0；MAP_SIZE_M（地圖邊長，預設 20，車子出發點在中間）
@@ -44,7 +47,11 @@ set +u
 source "$ROOT/third_party/ws/install/setup.bash"
 set -u
 
-python tools/make_openvins_config.py --manifest "$RUN/car/car.json" --out "$OUT/openvins" >/dev/null
+FLOOR="${FLOOR:-1}"
+ENC="$(python -c "import json; print(int(json.load(open('$RUN/car/car.json'))['encoder'].get('enabled', False)))")"
+[[ "$FLOOR" == 1 && "$ENC" == 1 ]] && { echo "car.json 開了編碼器（/wheel/odom），不能再開地板里程：FLOOR=0" >&2; exit 1; }
+OV_ARGS=(); [[ "$FLOOR" == 1 ]] && OV_ARGS=(--set use_wheel=true --set wheel_window=0.12)
+python tools/make_openvins_config.py --manifest "$RUN/car/car.json" --out "$OUT/openvins" "${OV_ARGS[@]}" >/dev/null
 export OV_BIAS_FILE="$OUT/openvins/bias.txt"
 
 MAP="${MAP:-1}"
@@ -58,6 +65,13 @@ start openvins.log bash -c 'while true; do
 done' "$OUT/openvins/estimator_config.yaml" "$OV_TF"
 start hints.log python nav/cmd_passthrough.py --ros-args -r /cmd_vel_safe:=/cmd_vel -r /cmd_vel:=/vio_live/cmd_echo
 start pose.log python tools/pose_logger.py --topic /ov_msckf/poseimu --type pose_cov --out "$OUT/vio.tum" --stats "$OUT/pose_stats.json"
+FLOOR_TOPICS=()
+if [[ "$FLOOR" == 1 ]]; then
+  start floor_odom.log python tools/floor_odom.py --ros-args -p use_sim_time:=false -p manifest:="$RUN/car/car.json" -p csv:="$OUT/floor_odom.csv"
+  start floor_ekf.log python tools/planar_ekf.py --ros-args -p use_sim_time:=false -p manifest:="$RUN/car/car.json" -p tum:="$OUT/floor_ekf.tum"
+  start floor_ekf_pose.log python tools/pose_logger.py --topic /floor_ekf/odom --type odometry --out "$OUT/floor_ekf_live.tum"
+  FLOOR_TOPICS=(/wheel/odom /floor_ekf/odom)
+fi
 RVIZ_CFG="$ROOT/nav/config/vio_live.rviz"
 if [[ "$MAP" == 1 ]]; then
   M="$RUN/car/car.json"
@@ -76,7 +90,8 @@ if [[ "$MAP" == 1 ]]; then
   start mapper.log python nav/live_mapper.py --ros-args -p use_sim_time:=false -p depth_topic:=/camera/depth_est \
     -p origin_xy:="[$HALF, $HALF]" -p size_xy:="[$CELLS, $CELLS]" -p depth_dump:="$OUT/nav_depth.npz"
   start slam_bag.log ros2 bag record -s mcap --storage-preset-profile zstd_fast -o "$OUT/slam_bag" \
-    /slam/odom /map /tf /tf_static /ov_msckf/poseimu /ov_msckf/points_slam /camera/depth_est/status /ov_msckf/rotating_hint /ov_msckf/stationary_hint
+    /slam/odom /map /tf /tf_static /ov_msckf/poseimu /ov_msckf/points_slam /camera/depth_est/status /ov_msckf/rotating_hint /ov_msckf/stationary_hint \
+    "${FLOOR_TOPICS[@]}"
   RVIZ_CFG="$ROOT/nav/config/slam_demo.rviz"
 fi
 if [[ "${VIEW:-1}" == 1 ]]; then

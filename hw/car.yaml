@@ -59,4 +59,6 @@ encoder:                 # 後輪 TT 霍爾編碼器（零件到了、韌體 USE
 
 # OpenVINS 參數覆蓋（OV_SET 的格式 "key=value key=value"）：tools/tune_openvins.py 在實車錄影上找到比較好的組合後填這裡，
 # run_real.sh 與離線 run_openvins.sh 都會套用（模擬不受影響）。更新紀錄 062
-openvins_set: ""
+# 077：ZUPT 視差門檻 0.5（預設較寬）。074：提示 + ZUPT 0.5 讓靜止時 VIO 速度 32.5 → 0.00–0.08 m/s；075 / 077 離線不發散的設定
+# （地板速度當輪速計，A / B / C 各 4 次）都用 0.5。IMU 雜訊 ×1（上面的值）和 ×3 在 077 一樣 6 / 6 不發散，雜訊維持不變
+openvins_set: "zupt_max_disparity=0.5"
