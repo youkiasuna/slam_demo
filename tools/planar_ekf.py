@@ -57,6 +57,10 @@ class EkfParams:
     bias0: float = 0.0
     bias0_sigma: float = 0.03
     gate_chi2: float = 16.27        # 3 自由度 99.9%
+    gate_chi2_2: float = 13.82      # 2 自由度 99.9%（動的時候只用速度）
+    # 080：動的時候地板轉速不用（航向只靠陀螺儀；停車時仍用地板轉速做零速更新、學零點）。12-02 第 2 輪繞一圈回原處（累計轉 1836°）
+    # 和畫面參考比：用地板轉速航向差 +27.8°、不用 +0.8°（陀螺儀單獨 −0.5°）。地板轉速的誤差隨運動方式不同（078）
+    floor_yaw_moving: bool = False
     floor_timeout: float = 0.5      # s
     decay_after: float = 0.15       # 地板斷掉多久開始衰減（s；畫面 15 Hz）
     decay_tau: float = 0.5          # 衰減時間常數（s）
@@ -133,15 +137,21 @@ class PlanarEkf:
         if inliers < self.p.min_inliers:
             return False
         self.predict(t)
-        H = np.zeros((3, 7))
-        H[0, VX] = H[1, VY] = H[2, W] = 1.0
         p = self.p
         still = bool(abs(vx) < p.still_v and abs(vy) < p.still_v and abs(w) < p.still_w)
-        R = np.diag([p.still_sigma ** 2] * 3) if still else np.diag([p.floor_sigma_v ** 2, p.floor_sigma_v ** 2, p.floor_sigma_w ** 2])
-        r = np.array([vx - self.s[VX], vy - self.s[VY], w - self.s[W]])
+        use_w = still or p.floor_yaw_moving
+        H = np.zeros((3 if use_w else 2, 7))
+        H[0, VX] = H[1, VY] = 1.0
+        if use_w:
+            H[2, W] = 1.0
+        if still:
+            R = np.diag([p.still_sigma ** 2] * 3)
+        else:
+            R = np.diag([p.floor_sigma_v ** 2, p.floor_sigma_v ** 2, p.floor_sigma_w ** 2][:len(H)])
+        r = np.array([vx - self.s[VX], vy - self.s[VY], w - self.s[W]][:len(H)])
         if not still and t - self.last_floor <= p.floor_timeout:
             S = H @ self.P @ H.T + R
-            if float(r @ np.linalg.solve(S, r)) > self.p.gate_chi2:
+            if float(r @ np.linalg.solve(S, r)) > (self.p.gate_chi2 if use_w else self.p.gate_chi2_2):
                 self.n_rejected += 1
                 return False
         self.still = still

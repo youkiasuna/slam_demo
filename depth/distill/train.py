@@ -140,11 +140,13 @@ def train(args) -> int:
     runs = sorted(p.name for p in teacher_root.iterdir() if (p / ".done").exists())
     print("訓練錄影：", runs, "老師：", args.teacher)
     hw = tuple(args.hw)
-    x, y = load_split([frame_root / r for r in runs], [teacher_root / r for r in runs], hw, dev)
+    # 先放 CPU、在 CPU 上切訓練 / 驗證再搬上 GPU：整份放上 GPU 後再切會同時有兩份
+    # （080：加 12-02 實車 3578 張後整份約 12 GB，切的時候要 24 GB 以上，CUDA out of memory）
+    x, y = load_split([frame_root / r for r in runs], [teacher_root / r for r in runs], hw, torch.device("cpu"))
     n = len(x)
     # 每 10 張取 1 張當驗證（與老師比較，用來選模型；真值測試只在最後做一次）
-    val = torch.arange(n, device=dev) % 10 == 0
-    xt, yt, xv, yv = x[~val], y[~val], x[val], y[val]
+    val = torch.arange(n) % 10 == 0
+    xt, yt, xv, yv = x[~val].to(dev), y[~val].to(dev), x[val].to(dev), y[val].to(dev)
     if args.phone_aug > 0:
         # 每張事先壓一份 JPEG（CPU 做一次、存快取），訓練時以機率 phone_aug 換成這份再加模糊、雜訊（驗證集保持乾淨，和之前可比）
         jcache = cache_dir([teacher_root / r for r in runs], hw) / "x_jpeg.npy"

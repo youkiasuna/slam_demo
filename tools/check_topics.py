@@ -49,7 +49,8 @@ class TopicProbe(Node):
 
     def on_msg(self, name, msg, raw: bool) -> None:
         self.stamps[name].append(raw_stamp_s(msg) if raw else stamp_s(msg))
-        if name == "/camera/image_raw" and self.image_ok is None:
+        # 前 30 張裡有一張有內容就算有（2026-12-02：手機相機剛開始的第一張是全黑，只看第一張時整個 run_real 失敗）
+        if name == "/camera/image_raw" and not self.image_ok and len(self.stamps[name]) <= 30:
             image = deserialize_message(msg, Image)
             data = bytes(image.data[:: max(1, len(image.data) // 4096)])
             self.image_ok = len(set(data)) > 8
