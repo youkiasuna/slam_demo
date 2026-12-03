@@ -70,6 +70,7 @@ def main() -> int:
     clr = [float(d.flat[np.argmin(np.hypot(xx - g[0], yy - g[1]))]) for g in goals]
     out = {"說明": f"seed {manifest['seed']}：tools/interior_goals.py 自動選的房間內部目標（間隙 "
                    f"{', '.join(f'{c:.2f}' for c in clr)} m），最後回到出發點。需要 ALLOW_UNKNOWN=1",
+           "seed": manifest["seed"],   # run_nav_sim.sh 檢查和這次的 SEED 一樣（更新紀錄 085）
            "goals": goals}
     args.out.write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(out, ensure_ascii=False))

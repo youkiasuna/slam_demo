@@ -14,6 +14,13 @@ cd "$ROOT"
 SEED="${SEED:-42}"
 GOALS="${GOALS:-$ROOT/nav/config/goals_loop.json}"
 DEPTH_TOPIC="${DEPTH_TOPIC:-/sim/depth}"
+# 目標檔記的場景種子（tools/interior_goals.py 的 "seed"）要和這次的 SEED 一樣。057–084 的批次腳本沒傳 SEED，
+# 每一輪都在 seed 42 的場景跑別的種子選的目標，有的離障礙物只有 0.08 m（更新紀錄 085）
+goals_seed=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("seed", ""))' "$GOALS" 2>/dev/null || true)
+if [[ -n "$goals_seed" && "$goals_seed" != "$SEED" ]]; then
+  echo "目標檔 $GOALS 是 seed $goals_seed 的場景選的，這次 SEED=$SEED，停止" >&2
+  exit 4
+fi
 RUN="$ROOT/outputs/nav/${RUN_NAME:-seed${SEED}}_$(date +%Y%m%d_%H%M%S)"
 mkdir -p "$RUN"
 echo "輸出目錄：$RUN"

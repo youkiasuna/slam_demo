@@ -289,6 +289,27 @@ def test_interior_goals_avoid_obstacles_and_corridor():
     assert min(np.linalg.norm(a - b), np.linalg.norm(a - c), np.linalg.norm(b - c)) >= 1.5
 
 
+def test_goals_record_world_seed_and_run_nav_sim_rejects_mismatch(tmp_path, monkeypatch):
+    """interior_goals 的輸出記下場景種子；run_nav_sim.sh 的 SEED 和目標檔不同時，建輸出目錄前就停（exit 4）。
+    057–084 的批次腳本沒傳 SEED，每一輪都在 seed 42 的場景跑別的種子的目標（更新紀錄 085）。"""
+    import json
+    import subprocess
+    import interior_goals
+    manifest = {"seed": 3, "room_half_m": 4.0, "start_xy_yaw": [-2.8, -2.8, 1.57],
+                "loop_route_world": [[-2.8, -2.8], [-2.8, 2.8], [2.8, 2.8], [2.8, -2.8], [-2.8, -2.8]],
+                "obstacles": [{"x": 0.0, "y": 0.0, "sx": 1.0, "sy": 1.0}]}
+    (tmp_path / "w.json").write_text(json.dumps(manifest))
+    goals_file = tmp_path / "goals.json"
+    monkeypatch.setattr(sys, "argv", ["ig", "--manifest", str(tmp_path / "w.json"), "--out", str(goals_file)])
+    interior_goals.main()
+    assert json.loads(goals_file.read_text())["seed"] == 3
+    name = f"pytest_seed_mismatch_{tmp_path.name}"
+    env = {**__import__("os").environ, "SEED": "42", "GOALS": str(goals_file), "RUN_NAME": name}
+    r = subprocess.run(["bash", str(ROOT / "scripts" / "run_nav_sim.sh")], env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 4 and "seed 3" in r.stderr
+    assert not list((ROOT / "outputs" / "nav").glob(name + "_*"))   # 沒有建輸出目錄
+
+
 def test_camera_degrade_rolling_shutter_and_blur():
     """手機相機劣化（061）：不轉、關掉雜訊與 JPEG 時影像不變；左轉時上下兩端的列往相反方向偏（捲簾快門），
     模糊只在橫向（垂直的邊不受影響）。"""
