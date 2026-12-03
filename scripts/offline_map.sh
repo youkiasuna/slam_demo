@@ -10,7 +10,7 @@
 # FLOOR=1（080）：地板視覺里程 tools/floor_odom.py 當 OpenVINS 輪速計（use_wheel、配對 0.12 s），存 floor_odom.csv
 # DEPTH=da3（080）：深度改用 DA3 Metric Large（GPU；預設 student = outputs/distill/student_real/best.pt）
 # FULL=1（080）：用 run_real.sh 完整模式的建圖（掃描比對 scan_match 2、只寫對準過的格子）+ nav/relocalizer.py（迴環修正 + 位姿圖），
-#   播完前 CLOSE_BEFORE_S 秒（預設 15，車子要已經停回出發點）呼叫 /relocalizer/close_loop，播完等 8 s 讓地圖重建再存
+#   播完前 CLOSE_BEFORE_S 秒（預設 25；080 是 15，但播放器啟動要幾秒，只剩約 5 s 畫面，081 沒回起點時的備援要 6 s）呼叫 /relocalizer/close_loop，播完等 8 s 讓地圖重建再存
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -85,12 +85,20 @@ ros2 bag play "$RUN/bag" --clock 200 --rate "${PLAY_RATE:-1.0}" --start-offset "
   --topics /camera/image_raw /camera/camera_info /imu/data >"$OUT/play.log" 2>&1 &
 PLAY_PID=$!
 if [[ "$FULL" == 1 && -n "${PLAY_DURATION:-}" ]]; then
-  CLOSE_AT="$(python -c "print(max(0.0, ${PLAY_DURATION} / ${PLAY_RATE:-1.0} - ${CLOSE_BEFORE_S:-15}))")"
+  CLOSE_AT="$(python -c "print(max(0.0, ${PLAY_DURATION} / ${PLAY_RATE:-1.0} - ${CLOSE_BEFORE_S:-25}))")"
   ( sleep "$CLOSE_AT"; timeout 30 ros2 service call /relocalizer/close_loop std_srvs/srv/Trigger >"$OUT/close_loop.log" 2>&1 ) &
 fi
 wait "$PLAY_PID"
 sleep 3
-[[ "$FULL" == 1 ]] && sleep 8   # 迴環修正後 live_mapper 重建地圖
+if [[ "$FULL" == 1 ]]; then
+  # 有發布迴環修正時等 live_mapper 重建完（12-02 第 3 輪 2318 張要 31 s，固定等 8 s 時存到的是重建前的地圖，081）；
+  # 播完 8 s 還沒有迴環修正就不等
+  for i in $(seq 1 120); do
+    grep -q "重建地圖" "$OUT/mapper.log" 2>/dev/null && { sleep 2; break; }
+    if ! grep -q -E "迴環修正完成|沒有回到起點，只用途中的迴環" "$OUT/reloc.log" 2>/dev/null && (( i >= 8 )); then break; fi
+    sleep 1
+  done
+fi
 timeout 40 ros2 run nav2_map_server map_saver_cli -f "$OUT/map" --ros-args -p save_map_timeout:=20.0 -p use_sim_time:=true \
   >"$OUT/map_saver.log" 2>&1 || echo "存地圖失敗，看 $OUT/map_saver.log" >&2
 python - "$OUT" <<'EOF'

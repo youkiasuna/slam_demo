@@ -24,6 +24,11 @@ VIO 重啟後的全域模式（收到 /vio_guard/reset）：VIO 換了新座標�
 連續 anchor_votes 次一致後得到整圈累積的漂移 D；關鍵幀依走過的距離比例套用部分修正，map → odom 一次修正到位
 （/reloc/anchor），並發布 /reloc/loop_closed（JSON）讓 live_mapper 用同樣的比例重建地圖。
 
+外觀迴環（loop_detect，更新紀錄 081）：建圖圈每存一個關鍵幀，就對走過距離差 ≥ loop_min_gap_m 的所有舊關鍵幀比 ORB、前幾名做 PnP
+（nav/posegraph.py detect_loops，不看 VIO 位置），存起來給位姿圖用（PnP 內點 ≥ loop_edge_min_inliers、通過 loop_support 的連續性檢查）。
+預設不再用 050 的 VIO 位置篩選（漂移大時真的迴環被擋掉；模擬裡錯的邊也比較多）。
+close_loop 開始後 loop_fallback_s 秒還沒成功（車子沒停回出發的位置和方向），改用途中的迴環跑位姿圖（沒有迴環量測那一條）。
+
 切換：ros2 service call /relocalizer/localize std_srvs/srv/SetBool "{data: true}"
 深度來源與建圖相同（模擬時為真值深度，部署時為校正後的單目深度）。
 """
@@ -56,7 +61,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mapping.occupancy import GridSpec  # noqa: E402
 from mapping.scan_match import LikelihoodField, ScanMatchParams, correction_matrix, match, scan_points  # noqa: E402
 from nav.hamming import RatioMatcher  # noqa: E402
-from nav.posegraph import correction2, correction_matrix2, lap_graph, pose2  # noqa: E402
+from nav.posegraph import correction2, correction_matrix2, detect_loops, lap_graph, pose2  # noqa: E402
 from nav.live_mapper import scan_ok, transform_to_matrix  # noqa: E402
 from nav.slam_tf_bridge import matrix_to_quat, partial_loop_correction, quat_to_matrix, rot_z, se3, yaw_of  # noqa: E402
 
@@ -515,6 +520,14 @@ class Relocalizer(Node):
         p("corr_free_radius_m", 0.15)     # 一般重新定位的修正同理（見 correction_into_obstacle）
         p("loop_early_frac", 0.3)      # 迴環修正只比對建圖圈前段（走過距離的前 30%）的關鍵幀
         p("loop_max_m", 2.0)           # 整圈漂移超過這個值視為誤匹配
+        p("loop_detect", True)         # 建圖圈每個關鍵幀找外觀迴環（位姿圖用，loop_posegraph 開才有作用）
+        p("loop_top_k", 5)             # 外觀分數前幾名做 PnP
+        p("loop_min_gap_m", 3.0)       # 走過距離差這麼多以上才算迴環
+        p("loop_support_min", 1)       # 外觀迴環要有幾條相鄰的邊互相支持（nav/posegraph.py loop_support）
+        p("loop_edge_min_inliers", 100)  # 外觀迴環的 PnP 內點下限（模擬 148 圈：全部配對 ≥ 30 時錯 30%，前 5 名 ≥ 100 + 支持時 1.4%，更新紀錄 081）
+        p("loop_vio_gate", False)      # 位姿圖也用 050 的 VIO 位置篩選找迴環（和外觀迴環合用時錯的邊變多，預設不用）
+        p("loop_fallback_s", 6.0)      # close_loop 這麼久還沒成功就只用途中的迴環跑位姿圖；0 關閉
+        p("loop_open_min_edges", 2)    # 只用途中迴環時至少要有幾條迴環邊
         p("rollback_s", 5.0)           # VIO 失效時丟掉這麼多秒內建立的關鍵幀（與 live_mapper 相同）
         # 導航關鍵幀：建圖圈只繞外圈，房間內部沒有關鍵幀，一般重新定位接受率很低（b7：12/95）。一次小而一致的修正被接受後
         # nav_kf_window_s 秒內定位可信（殘差 < 修正量），這段時間在離既有關鍵幀夠遠的地方補存（更新紀錄 022）
@@ -535,12 +548,18 @@ class Relocalizer(Node):
                                       "scan_recover_agree_deg",
                                       "mv_min_spread_deg", "mv_max_rms_px", "mv_max_sigma_m", "mv_max_sigma_deg", "mv_narrow_max_sigma_m", "anchor_free_radius_m", "corr_free_radius_m",
                                       "loop_early_frac", "loop_max_m", "nav_kf_window_s", "nav_kf_max_shift_m",
+                                      "loop_detect", "loop_top_k", "loop_min_gap_m", "loop_support_min", "loop_fallback_s",
+                                      "loop_open_min_edges", "loop_edge_min_inliers", "loop_vio_gate",
                                       "nav_kf_max_deg", "nav_kf_dist_m", "nav_kf_max")}
         self.nav_kf_until = -1.0
         self.nav_kf_from = -math.inf   # 補存導航關鍵幀的時段起點（錨定後要等 tf_bridge 套用新錨點）
         self.global_mode = False
         self.loop_mode = False
         self.loop_votes: list[tuple[np.ndarray, float]] = []
+        self.loop_started = None        # close_loop 開始的時間（影像時間戳），loop_fallback_s 用
+        self.loop_fallback_done = False
+        # 外觀迴環：(新的關鍵幀, 舊的關鍵幀, 新的在舊的座標系的平面位姿, 內點數)；用物件比對，回滾丟掉的關鍵幀自然不用
+        self.loop_edges: list[tuple[Keyframe, Keyframe, np.ndarray, int]] = []
         self.global_stats: Counter[str] = Counter()
         self.local_reasons: Counter[str] = Counter()   # 一般重新定位每次的結果
         self.chain_views: list[tuple] = []   # 這串恢復（含連續重啟）每個視角：(VIO 段的 reset 時間, base 在 map 的 xy)
@@ -615,6 +634,7 @@ class Relocalizer(Node):
 
     def on_close_loop(self, _request, response):
         self.loop_mode, self.loop_votes = True, []
+        self.loop_started, self.loop_fallback_done = None, False
         response.success = True
         response.message = f"開始迴環修正（關鍵幀 {len(self.keyframes)} 個，建圖圈 {self.traveled:.1f} m）"
         self.get_logger().info(response.message)
@@ -624,6 +644,7 @@ class Relocalizer(Node):
         """暖機繞完、迴環修正後重新開始建圖：只留起點關鍵幀，走過的距離歸零（更新紀錄 023）。"""
         n = len(self.keyframes)
         self.keyframes = [kf for kf in self.keyframes if kf.origin]
+        self.loop_edges = []
         for kf in self.keyframes:
             kf.traveled = 0.0
         self.traveled = 0.0
@@ -1140,6 +1161,25 @@ class Relocalizer(Node):
         pts_map[~valid] = np.nan
         self.keyframes.append(Keyframe(t_map_cam.copy(), uv, desc, pts_map, self.traveled, stamp))
         self.last_kf_pose = t_map_cam
+        if self.cfg["loop_detect"] and self.cfg["loop_posegraph"] and not self.localizing:
+            self.detect_lap_loops(self.keyframes[-1])
+
+    def detect_lap_loops(self, new: Keyframe) -> None:
+        """新關鍵幀對走過距離差夠大的舊關鍵幀找外觀迴環（不看 VIO 位置），結果留給位姿圖。"""
+        older = [kf for kf in self.keyframes[:-1] if not kf.nav and new.traveled - kf.traveled >= self.cfg["loop_min_gap_m"]]
+        if not older:
+            return
+        try:
+            found = detect_loops(new, older, self.ratio_matcher, self.intr, self.cfg["loop_top_k"], self.cfg["min_inliers"])
+        except Exception as e:   # 偵測出錯不能影響建圖
+            self.get_logger().warn(f"外觀迴環偵測出錯：{e!r}")
+            return
+        for k, meas, inl, _score in found:
+            self.loop_edges.append((new, older[k], meas, inl))
+        if found:
+            best = max(found, key=lambda f: f[2])
+            self.get_logger().info(f"外觀迴環：關鍵幀（走了 {new.traveled:.1f} m）對 {len(found)} 個舊關鍵幀通過 PnP，"
+                                   f"最多內點 {best[2]}（走了 {older[best[0]].traveled:.1f} m 時存的）；累計 {len(self.loop_edges)} 條")
 
     def maybe_add_nav_keyframe(self, gray, depth, t_map_cam, stamp: float) -> None:
         n_nav = sum(kf.nav for kf in self.keyframes)
@@ -1189,6 +1229,16 @@ class Relocalizer(Node):
         """對建圖圈前段的關鍵幀定位，求整圈漂移並修正關鍵幀、map → odom，通知 live_mapper 重建地圖。"""
         if not self.keyframes:
             return
+        now = stamp.sec + stamp.nanosec * 1e-9
+        if self.loop_started is None:
+            self.loop_started = now
+        elapsed, wait = now - self.loop_started, self.cfg["loop_fallback_s"]
+        # 迴環量測正在累積一致票時多等一倍時間
+        if (self.cfg["loop_posegraph"] and wait > 0 and not self.loop_fallback_done
+                and elapsed >= wait and (not self.loop_votes or elapsed >= 2 * wait)):
+            self.loop_fallback_done = True   # 只試一次；失敗就繼續照原本的方式等迴環量測
+            if self.open_lap(t_map_cam_vio, stamp):
+                return
         early = [kf for kf in self.keyframes if kf.traveled <= self.cfg["loop_early_frac"] * self.traveled]
         here = t_map_cam_vio[:3, 3]
         fwd = t_map_cam_vio[:3, 2]
@@ -1226,28 +1276,68 @@ class Relocalizer(Node):
         yaw = float(np.mean([v[1] for v in self.loop_votes]))
         center = (float(here[0]), float(here[1]))
         total = max(self.traveled, 1e-6)
+        t_map_odom = self.lookup_map_odom(stamp)
+        if t_map_odom is None:
+            self.loop_votes = []
+            return
         self.dump_keyframes(center, shift_xy, yaw, t_map_cam_vio, stamp)
         loop_frame = partial_loop_correction(center, shift_xy, yaw, 1.0)   # 迴環量測那一幀的修正（左乘）
-        node_corr = self.lap_posegraph(t_map_cam_vio, loop_frame, stamp) if self.cfg["loop_posegraph"] else None
+        node_corr = self.lap_posegraph(stamp, t_map_cam_vio, loop_frame) if self.cfg["loop_posegraph"] else None
         if node_corr is not None:
             # 位姿圖：每個關鍵幀各自的修正；迴環量測那一幀（最後一個節點）的修正決定新的錨點
-            for kf, (_t, *c) in zip(self.keyframes, node_corr[:-1]):
-                m = correction_matrix2(c)
-                kf.t_map_cam = m @ kf.t_map_cam
-                kf.points_map = kf.points_map @ m[:3, :3].T + m[:3, 3]
+            self.apply_node_corrections(node_corr[:-1])
             loop_frame = correction_matrix2(node_corr[-1][1:])
         else:
             for kf in self.keyframes:
                 c = partial_loop_correction(center, shift_xy, yaw, min(kf.traveled / total, 1.0))
                 kf.t_map_cam = c @ kf.t_map_cam
                 kf.points_map = kf.points_map @ c[:3, :3].T + c[:3, 3]
+        loop_msg = {"center": center, "shift_xy": [float(v) for v in shift_xy], "yaw": yaw, "traveled": float(self.traveled)}
+        if node_corr is not None:
+            loop_msg["keyframes"] = node_corr   # [[時間戳, tx, ty, yaw], ...]：live_mapper 依時間內插修正每張深度
+        self.publish_loop(loop_frame, t_map_odom, stamp, loop_msg)
+        self.get_logger().info(f"迴環修正完成：整圈漂移 {np.linalg.norm(shift_xy):.2f} m、{math.degrees(yaw):.1f}°，"
+                               f"已修正 {len(self.keyframes)} 個關鍵幀")
+
+    def open_lap(self, t_map_cam_vio, stamp) -> bool:
+        """close_loop 一直沒成功（沒停回出發的位置和方向）：只用途中的迴環跑位姿圖並發布。成功回傳 True。"""
+        t_map_odom = self.lookup_map_odom(stamp)
+        if t_map_odom is None:
+            return False
+        here = t_map_cam_vio[:3, 3]
+        node_corr = self.lap_posegraph(stamp)
+        if node_corr is None:
+            self.dump_keyframes((float(here[0]), float(here[1])), np.zeros(2), 0.0, t_map_cam_vio, stamp, open_lap=True)
+            return False
+        loop_frame = correction_matrix2(node_corr[-1][1:])   # 最後一個關鍵幀的修正當作現在的修正
+        shift_xy = (loop_frame @ np.array([here[0], here[1], here[2], 1.0]))[:2] - here[:2]
+        yaw = yaw_of(loop_frame[:3, :3])
+        center = (float(here[0]), float(here[1]))
+        self.dump_keyframes(center, shift_xy, yaw, t_map_cam_vio, stamp, open_lap=True)
+        self.apply_node_corrections(node_corr)
+        loop_msg = {"center": center, "shift_xy": [float(v) for v in shift_xy], "yaw": yaw, "traveled": float(self.traveled),
+                    "keyframes": node_corr, "open": True}
+        self.publish_loop(loop_frame, t_map_odom, stamp, loop_msg)
+        self.get_logger().info(f"迴環修正（沒有回到起點，只用途中的迴環）：現在的位置修正 {np.linalg.norm(shift_xy):.2f} m、"
+                               f"{math.degrees(yaw):.1f}°，已修正 {len(self.keyframes)} 個關鍵幀")
+        return True
+
+    def lookup_map_odom(self, stamp) -> np.ndarray | None:
         try:
-            t_map_odom = transform_to_matrix(self.tf_buffer.lookup_transform("map", "odom", Time.from_msg(stamp),
-                                                                             Duration(seconds=0.2)))
+            return transform_to_matrix(self.tf_buffer.lookup_transform("map", "odom", Time.from_msg(stamp), Duration(seconds=0.2)))
         except TransformException:
             self.get_logger().warn("迴環修正：查不到 map → odom，放棄")
-            self.loop_votes = []
-            return
+            return None
+
+    def apply_node_corrections(self, node_corr) -> None:
+        """位姿圖每個關鍵幀節點的 [時間戳, tx, ty, yaw]（依序對應 self.keyframes）左乘到關鍵幀位姿與 3D 點。"""
+        for kf, (_t, *c) in zip(self.keyframes, node_corr):
+            m = correction_matrix2(c)
+            kf.t_map_cam = m @ kf.t_map_cam
+            kf.points_map = kf.points_map @ m[:3, :3].T + m[:3, 3]
+
+    def publish_loop(self, loop_frame: np.ndarray, t_map_odom: np.ndarray, stamp, loop_msg: dict) -> None:
+        """新的錨點（loop_frame 左乘 map → odom）與 /reloc/loop_closed，結束迴環模式。"""
         anchor = loop_frame @ t_map_odom
         msg = PoseStamped()
         msg.header.stamp, msg.header.frame_id = stamp, "map"
@@ -1255,38 +1345,45 @@ class Relocalizer(Node):
         q = matrix_to_quat(rot_z(yaw_of(anchor[:3, :3])))
         msg.pose.orientation.x, msg.pose.orientation.y, msg.pose.orientation.z, msg.pose.orientation.w = q
         self.anchor_pub.publish(msg)
-        loop_msg = {"center": center, "shift_xy": [float(v) for v in shift_xy], "yaw": yaw, "traveled": float(self.traveled)}
-        if node_corr is not None:
-            loop_msg["keyframes"] = node_corr   # [[時間戳, tx, ty, yaw], ...]：live_mapper 依時間內插修正每張深度
         self.loop_pub.publish(String(data=json.dumps(loop_msg)))
         self.loop_mode, self.loop_votes = False, []
         self.cumulative[:] = 0.0
         self.anchor_narrow = False
-        self.get_logger().info(f"迴環修正完成：整圈漂移 {np.linalg.norm(shift_xy):.2f} m、{math.degrees(yaw):.1f}°，"
-                               f"已修正 {len(self.keyframes)} 個關鍵幀")
 
-    def lap_posegraph(self, t_map_cam_vio: np.ndarray, loop_frame: np.ndarray, stamp):
-        """建圖圈關鍵幀的位姿圖優化（nav/posegraph.py）。回傳每個節點（關鍵幀依序 + 迴環量測那一幀）的
-        [時間戳, tx, ty, yaw]（左乘到 map 的平面修正），失敗回傳 None（改用線性分攤）。"""
+    def lap_posegraph(self, stamp, t_map_cam_vio: np.ndarray | None = None, loop_frame: np.ndarray | None = None):
+        """建圖圈關鍵幀的位姿圖優化（nav/posegraph.py）。有 loop_frame（迴環量測）時回傳每個節點（關鍵幀依序 + 迴環量測那一幀）的
+        [時間戳, tx, ty, yaw]（左乘到 map 的平面修正）；沒有時只有關鍵幀節點、只用途中的迴環邊（至少 loop_open_min_edges 條）。
+        失敗回傳 None（有迴環量測時改用線性分攤）。"""
         lap = self.keyframes
         if not lap or not lap[0].origin or any(kf.nav for kf in lap):
             self.get_logger().warn("位姿圖：關鍵幀不是從起點開始或混有導航關鍵幀，改用線性分攤")
             return None
-        last = pose2(t_map_cam_vio)
+        close = loop_frame is not None
+        last = pose2(t_map_cam_vio) if close else None
+        index = {id(kf): k for k, kf in enumerate(lap)}
+        extra = [(index[id(a)], index[id(b)], m) for a, b, m, inl in self.loop_edges
+                 if id(a) in index and id(b) in index and inl >= self.cfg["loop_edge_min_inliers"]]
         try:
-            opt, n_loop = lap_graph(lap, self.intr, last, pose2(loop_frame @ t_map_cam_vio))
+            opt, n_loop = lap_graph(lap, self.intr, last, pose2(loop_frame @ t_map_cam_vio) if close else None,
+                                    extra_edges=extra, support={"min_support": self.cfg["loop_support_min"]},
+                                    vio_gate=self.cfg["loop_vio_gate"])
         except Exception as e:   # 優化失敗不能讓迴環修正整個失敗
-            self.get_logger().warn(f"位姿圖優化失敗：{e!r}，改用線性分攤")
+            self.get_logger().warn(f"位姿圖優化失敗：{e!r}" + ("，改用線性分攤" if close else ""))
             return None
-        t_loop = stamp.sec + stamp.nanosec * 1e-9
+        if not close and n_loop < self.cfg["loop_open_min_edges"]:
+            self.get_logger().info(f"位姿圖（沒有迴環量測）：途中迴環邊 {n_loop} 條（外觀候選 {len(extra)} 條），"
+                                   f"不到 {self.cfg['loop_open_min_edges']} 條，不修正")
+            return None
         out = [[float(kf.stamp), *map(float, correction2(pose2(kf.t_map_cam), opt[k]))] for k, kf in enumerate(lap)]
-        out.append([t_loop, *map(float, correction2(last, opt[-1]))])
+        if close:
+            t_loop = stamp.sec + stamp.nanosec * 1e-9
+            out.append([t_loop, *map(float, correction2(last, opt[-1]))])
         moved = [math.hypot(c[1], c[2]) for c in out]
-        self.get_logger().info(f"位姿圖：{len(lap)} 個關鍵幀、{n_loop} 條迴環邊；各節點修正 中位 {np.median(moved):.2f} m、"
-                               f"最大 {max(moved):.2f} m")
+        self.get_logger().info(f"位姿圖：{len(lap)} 個關鍵幀、{n_loop} 條迴環邊（外觀候選 {len(extra)} 條）"
+                               f"{'' if close else '、沒有迴環量測'}；各節點修正 中位 {np.median(moved):.2f} m、最大 {max(moved):.2f} m")
         return out
 
-    def dump_keyframes(self, center, shift_xy, yaw: float, t_map_cam_vio: np.ndarray, stamp) -> None:
+    def dump_keyframes(self, center, shift_xy, yaw: float, t_map_cam_vio: np.ndarray, stamp, open_lap: bool = False) -> None:
         """把建圖圈的關鍵幀（迴環修正前）存成 pickle，離線試位姿圖優化用（keyframe_dump 參數，空字串不存）。"""
         path = self.cfg["keyframe_dump"]
         if not path:
@@ -1294,7 +1391,10 @@ class Relocalizer(Node):
         import pickle
         data = {"keyframes": [dataclasses.asdict(kf) for kf in self.keyframes], "intr": self.intr,
                 "loop": {"center": center, "shift_xy": np.asarray(shift_xy), "yaw": yaw, "t_map_cam_vio": t_map_cam_vio,
-                         "stamp": stamp.sec + stamp.nanosec * 1e-9, "traveled": self.traveled}}
+                         "stamp": stamp.sec + stamp.nanosec * 1e-9, "traveled": self.traveled, "open": open_lap}}
+        index = {id(kf): k for k, kf in enumerate(self.keyframes)}
+        data["loop_edges"] = [(index[id(a)], index[id(b)], np.asarray(m), inl) for a, b, m, inl in self.loop_edges
+                              if id(a) in index and id(b) in index]
         try:
             with open(path, "wb") as f:
                 pickle.dump(data, f)

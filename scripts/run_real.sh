@@ -159,10 +159,18 @@ fi
 echo
 echo "建圖圈：車子靜止 2 秒讓 VIO 初始化後，另開終端遙控（pixi run env ROS_DOMAIN_ID=$ROS_DOMAIN_ID python hw/teleop_key.py；或 hw/teleop_web.py）"
 echo "  慢慢沿房間繞一圈（不要原地快轉），回到出發點、朝出發時的方向停好，再回到這裡按 Enter"
+echo "  （沒回到出發點也可以：途中經過走過的地方時找到的迴環會在按 Enter 約 6 秒後用上，更新紀錄 081）"
 read -r _
 if [[ "$RELOC" == 1 && "$LOOP" == 1 ]]; then
   srv_call /relocalizer/close_loop std_srvs/srv/Trigger | tail -1
-  sleep 5   # 迴環修正後 live_mapper 重建地圖
+  # 等迴環修正的結果（最多 20 s；回到起點的迴環量測要 3 次一致，沒回到起點時 6 s 後改用途中的迴環）
+  python tools/wait_loop_closed.py "$RUN/loop_closure.json" --timeout 20
+  if grep -q '"center"' "$RUN/loop_closure.json"; then
+    # live_mapper 用修正後的位姿重建地圖（12-02 第 3 輪 2318 張要 31 s）：重建完才開始定位（relocalizer 拿當時的 /map 當掃描比對的參考）、
+    # 鎖地圖（081；之前固定等 5 s，重建還沒完成）
+    for _ in $(seq 1 120); do grep -q "重建地圖" "$RUN/mapper.log" 2>/dev/null && break; sleep 1; done
+    sleep 1
+  fi
 fi
 [[ "$RELOC" == 1 ]] && srv_call /relocalizer/localize std_srvs/srv/SetBool "{data: true}" | tail -1
 srv_call /live_mapper/freeze std_srvs/srv/SetBool "{data: true}" | tail -1
