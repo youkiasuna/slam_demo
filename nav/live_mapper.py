@@ -21,7 +21,8 @@ unknown 的格子（房間內部）。不凍結時，定位差 0.3–0.4 m 的�
 障礙物右端 0.25 m 被擦掉，3 s 後車子擦過那個角，間距 0.01 m，更新紀錄 041）。
 VIO 失效回滾：VIO 發散到 vio_guard 判定失效之間有幾秒，這段整合進地圖的深度位姿是錯的。收到 /vio_guard/reset 時
 把地圖還原到 rollback_s 秒之前：每 snapshot_period_s 秒存一份地圖快照，回滾時取截止時間前最後一份，
-再重播快照之後、截止時間之前的紀錄（更新紀錄 017）。
+再重播快照之後、截止時間之前的紀錄（更新紀錄 017）。重新錨定（/slam/anchored 變回 True）後 anchor_settle_s 內時間戳的深度
+不整合：slam_tf_bridge 下一則 /slam/odom 才發新的 map → odom，第一張會用舊的錨點、畫在差幾公尺的地方（更新紀錄 084）。
 
 掃描比對（scan_match:=1 只記錄、2 套用，更新紀錄 046）：凍結後，每 scan_match_period_s 秒把一張深度的障礙點和建圖圈鎖住的
 occupied 格比對（mapping/scan_match.py）。連續 scan_match_agree_n 次通過檢查、而且算出來的修正一致，才發布 /reloc/correction
@@ -185,6 +186,9 @@ class LiveMapper(Node):
         self.declare_parameter("record_max_frames", 3000)   # 約 10 分鐘（5 Hz），每張約 38 KB
         self.declare_parameter("rollback_s", 5.0)           # VIO 失效時丟掉這麼多秒內整合的深度
         self.declare_parameter("snapshot_period_s", 10.0)
+        # /slam/anchored 變回 True 後，這麼久之前時間戳的深度不整合：slam_tf_bridge 收到錨點後，下一則 /slam/odom
+        # 才發新的 map → odom，之前時間戳查到的是舊的（更新紀錄 084）
+        self.declare_parameter("anchor_settle_s", 1.0)
         g = lambda name: self.get_parameter(name).value
         self.spec = GridSpec(g("resolution"), tuple(g("origin_xy")), tuple(int(v) for v in g("size_xy")))
         self.mapper = OccupancyMapper(self.spec, MapperParams(pixel_stride=g("pixel_stride"), max_range=g("max_range")))
@@ -205,7 +209,9 @@ class LiveMapper(Node):
         self.anchored = True   # VIO 重啟到重新錨定之間，位姿相對地圖是錯的，暫停整合
         self.frozen = False    # 凍結後不再整合深度、不回滾（點雲照常發布）
         self.freeze_mode = self.declare_parameter("freeze_mode", "all").value   # all：全部凍結；known：只鎖已知格子
-        self.create_subscription(Bool, "/slam/anchored", lambda m: setattr(self, "anchored", m.data), 10)
+        self.anchor_settle_s = self.get_parameter("anchor_settle_s").value
+        self.settle_until = -math.inf   # 重新錨定後，這個時間（深度時間戳）之前的深度不整合（on_anchored）
+        self.create_subscription(Bool, "/slam/anchored", self.on_anchored, 10)
         sensor_group, map_group = MutuallyExclusiveCallbackGroup(), MutuallyExclusiveCallbackGroup()
         self.create_subscription(Image, g("depth_topic"), self.on_depth, qos_profile_sensor_data,
                                  callback_group=sensor_group)
@@ -213,7 +219,7 @@ class LiveMapper(Node):
         self.create_timer(g("publish_period"), self.publish_map, callback_group=map_group)
         self.skipped = 0
         self.stats = {"depth_in": 0, "integrated": 0, "tf_skipped": 0, "replaced": 0, "unverified": 0, "still": 0,
-                      "integrate_s": 0.0, "tf_wait_s": 0.0}
+                      "settle": 0, "integrate_s": 0.0, "tf_wait_s": 0.0}
         self.create_timer(20.0, self.report, callback_group=map_group)
         # 迴環修正與失效回滾用的紀錄：(降取樣深度, T_map_cam, base 的 xy, 走過的距離, 時間戳)
         self.record: list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float]] = []
@@ -321,6 +327,12 @@ class LiveMapper(Node):
         if self.anchored:   # 未錨定時位姿相對地圖是錯的，global costmap 會標出錯位的障礙物
             self.cloud_pub.publish(cloud)
 
+    def on_anchored(self, msg: Bool) -> None:
+        """slam_tf_bridge 的錨定狀態。重新錨定（False → True）後 anchor_settle_s 內時間戳的深度不整合。"""
+        if msg.data and not self.anchored:
+            self.settle_until = self.get_clock().now().nanoseconds * 1e-9 + self.anchor_settle_s
+        self.anchored = msg.data
+
     def on_depth(self, msg: Image) -> None:
         if self.intrinsics is None or msg.encoding != "32FC1":
             return
@@ -340,6 +352,10 @@ class LiveMapper(Node):
             return
         depth, stamp_msg = item
         stamp = Time.from_msg(stamp_msg)
+        if stamp.nanoseconds * 1e-9 < self.settle_until:   # 剛重新錨定：這張可能查到舊的 map → odom（更新紀錄 084）
+            self.latest_depth = None
+            self.stats["settle"] += 1
+            return
         t0 = time.monotonic()
         try:
             t_cam = self.tf_buffer.lookup_transform(self.map_frame, self.camera_frame, stamp)
@@ -576,7 +592,7 @@ class LiveMapper(Node):
         st = self.stats
         n = max(st["integrated"], 1)
         self.get_logger().info(f"20 s 統計：深度 {st['depth_in']}、整合 {st['integrated']}、TF 查不到 {st['tf_skipped']}、"
-                               f"未整合就被取代 {st['replaced']}、位姿未確認不寫 {st['unverified']}、靜止略過 {st['still']}；整合平均 {1e3 * st['integrate_s'] / n:.0f} ms、"
+                               f"未整合就被取代 {st['replaced']}、等錨點生效 {st['settle']}、位姿未確認不寫 {st['unverified']}、靜止略過 {st['still']}；整合平均 {1e3 * st['integrate_s'] / n:.0f} ms、"
                                f"查 TF 共 {st['tf_wait_s']:.2f} s")
         self.stats = {k: 0 if isinstance(v, int) else 0.0 for k, v in st.items()}
         sc = self.scan_stats

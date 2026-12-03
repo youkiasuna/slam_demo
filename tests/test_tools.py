@@ -351,3 +351,32 @@ def test_export_frames_driving_mask():
     frames = np.array([0, 6.5, 8, 12, 14.5, 30, 47, 52, 60]) * s
     assert driving_mask(frames, cmd, 3.0).tolist() == [False, False, True, True, False, False, True, True, False]
     assert not driving_mask(frames, np.array([], np.int64), 3.0).any()
+
+
+def test_eval_nav_map_relative_uses_map_records(tmp_path, monkeypatch):
+    """相對地圖誤差的地圖偏移用 lap_records.npz（地圖實際用的位置 + 迴環修正），不用 slam_base.tum（更新紀錄 084：
+    建圖圈中 VIO 重啟時 odom 重設，slam_base.tum 跳幾公尺，舊做法把地圖算成偏好幾公尺）。"""
+    import json
+    import eval_nav_map_relative as em
+    t = np.arange(0.0, 20.0, 0.5)
+    truth_xy = np.c_[0.1 * t, np.zeros_like(t)]                  # 真值沿 x 走 2 m
+    tum = lambda xy: np.c_[t, xy, np.zeros(len(t)), np.zeros((len(t), 3)), np.ones(len(t))]
+    np.savetxt(tmp_path / "truth.tum", tum(truth_xy))
+    odom = truth_xy.copy(); odom[t >= 10] += [0.5, 0.0]           # 第 10 s VIO 重啟：odom 座標差 0.5 m
+    np.savetxt(tmp_path / "slam_base.tum", tum(odom))
+    (tmp_path / "world.json").write_text(json.dumps({"start_xy_yaw": [0.0, 0.0, 0.0]}))
+    goals = [{"goal": [1.5, 0.0], "status": "succeeded", "start_s": 20.0, "end_s": 15.0}]   # 停在目標上（真值 15 s）
+    (tmp_path / "goals_log.json").write_text(json.dumps({"results": goals}))
+    monkeypatch.setattr(sys, "argv", ["em", "--run", str(tmp_path)])
+    em.main()
+    old = json.loads((tmp_path / "eval_nav_map_relative.json").read_text())
+    assert old["map_source"] == "slam_base" and abs(old["goals"][0]["map_offset_m"] - 0.5) < 0.01   # 舊做法：假的偏移
+    rec_xy = truth_xy + [0.0, 0.1]                                 # 地圖用的位置：整段偏 0.1 m
+    loop = {"keyframes": [[0.0, 0.0, 0.0, 0.0], [19.5, 0.0, -0.05, 0.0]]}   # 迴環修正：結尾往 −y 0.05 m
+    np.savez(tmp_path / "lap_records.npz", xy=rec_xy, dist=0.1 * t, stamps=t, loop=np.array(json.dumps(loop)))
+    em.main()
+    new = json.loads((tmp_path / "eval_nav_map_relative.json").read_text())
+    g = new["goals"][0]
+    assert new["map_source"] == "lap_records"
+    assert abs(g["map_offset_m"] - (0.1 - 0.05 * 15.0 / 19.5)) < 0.01   # 修正在 15 s 內插：0.1 − 0.038
+    assert abs(g["map_relative_error_m"] - g["map_offset_m"]) < 0.01    # 停在真值目標上：誤差 = 地圖偏移

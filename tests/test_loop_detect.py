@@ -160,3 +160,40 @@ def test_sparse_lm_matches_scipy_cauchy():
     assert np.abs(got[:, :2] - ref[:, :2]).max() < 1e-4
     assert np.abs([wrap(a) for a in got[:, 2] - ref[:, 2]]).max() < 1e-4
     assert np.allclose(got[0], est[0])
+
+
+def test_mapping_lap_waits_for_anchor_before_keyframes():
+    """建圖圈重新錨定後 anchor_settle_s 內的深度不查 TF、不存關鍵幀（更新紀錄 084：錨定後第一張深度查到舊錨點配新 VIO 的位姿，
+    存成位置差 5.7 m 的關鍵幀，外觀迴環把它連到同一個地方，位姿圖把之後的關鍵幀整段移了 2.3 m）。"""
+    from collections import Counter
+
+    from nav.relocalizer import Relocalizer
+    published, looked_up = [], []
+    fake = SimpleNamespace(
+        anchor_pub=SimpleNamespace(publish=published.append), global_mode=True, views=[1], cumulative=np.ones(3),
+        since_anchor=1.0, fresh=False, anchor_narrow=False, localizing=False,
+        cfg={"anchor_settle_s": 1.0, "nav_kf_window_s": 5.0}, nav_kf_from=-math.inf, nav_kf_until=-1.0,
+        last_vio_xy=None, settle_until=-math.inf,
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=int(100.5e9))),
+        get_logger=lambda: SimpleNamespace(info=lambda *a: None))
+    Relocalizer.publish_anchor(fake, np.zeros(2), 0.0, SimpleNamespace(sec=100, nanosec=0))
+    assert len(published) == 1 and not fake.global_mode
+    assert fake.settle_until == 101.5          # 錨點時間和現在取較晚的 + 1 s
+
+    fake.intr, fake.pending_depth, fake.image_wait_ns, fake.depth_stats = np.eye(3), {}, 0, Counter()
+    fake.stamp_ns, fake.log_depth_stats = Relocalizer.stamp_ns, lambda m: None
+    fake.camera_pose = lambda m: looked_up.append(m) or None
+
+    def depth_at(sec, nanosec):
+        msg = SimpleNamespace(encoding="32FC1", header=SimpleNamespace(stamp=SimpleNamespace(sec=sec, nanosec=nanosec)),
+                              data=np.ones((2, 2), np.float32).tobytes(), height=2, width=2, step=8)
+        fake.images = {Relocalizer.stamp_ns(msg): SimpleNamespace(data=np.zeros((2, 6), np.uint8).tobytes(), height=2, width=2, step=6)}
+        return msg
+
+    Relocalizer.on_depth(fake, depth_at(101, 400_000_000))
+    assert fake.depth_stats["等錨點生效"] == 1 and not looked_up
+    Relocalizer.on_depth(fake, depth_at(101, 600_000_000))
+    assert len(looked_up) == 1                 # 過了等待時間才查 TF
+    fake.localizing, fake.settle_until = True, 200.0
+    Relocalizer.on_depth(fake, depth_at(101, 700_000_000))
+    assert len(looked_up) == 2                 # 導航中不受影響（導航關鍵幀另外等 nav_kf_from）

@@ -529,6 +529,7 @@ class Relocalizer(Node):
         p("loop_fallback_s", 6.0)      # close_loop 這麼久還沒成功就只用途中的迴環跑位姿圖；0 關閉
         p("loop_open_min_edges", 2)    # 只用途中迴環時至少要有幾條迴環邊
         p("rollback_s", 5.0)           # VIO 失效時丟掉這麼多秒內建立的關鍵幀（與 live_mapper 相同）
+        p("anchor_settle_s", 1.0)      # 建圖圈重新錨定後這麼久不存關鍵幀、不累計距離（等 tf_bridge 套用新錨點，更新紀錄 084）
         # 導航關鍵幀：建圖圈只繞外圈，房間內部沒有關鍵幀，一般重新定位接受率很低（b7：12/95）。一次小而一致的修正被接受後
         # nav_kf_window_s 秒內定位可信（殘差 < 修正量），這段時間在離既有關鍵幀夠遠的地方補存（更新紀錄 022）
         p("nav_kf_window_s", 5.0)
@@ -549,10 +550,11 @@ class Relocalizer(Node):
                                       "mv_min_spread_deg", "mv_max_rms_px", "mv_max_sigma_m", "mv_max_sigma_deg", "mv_narrow_max_sigma_m", "anchor_free_radius_m", "corr_free_radius_m",
                                       "loop_early_frac", "loop_max_m", "nav_kf_window_s", "nav_kf_max_shift_m",
                                       "loop_detect", "loop_top_k", "loop_min_gap_m", "loop_support_min", "loop_fallback_s",
-                                      "loop_open_min_edges", "loop_edge_min_inliers", "loop_vio_gate",
+                                      "loop_open_min_edges", "loop_edge_min_inliers", "loop_vio_gate", "anchor_settle_s",
                                       "nav_kf_max_deg", "nav_kf_dist_m", "nav_kf_max")}
         self.nav_kf_until = -1.0
         self.nav_kf_from = -math.inf   # 補存導航關鍵幀的時段起點（錨定後要等 tf_bridge 套用新錨點）
+        self.settle_until = -math.inf  # 建圖圈重新錨定後，這個時間（影像時間戳）之前的深度不用（publish_anchor）
         self.global_mode = False
         self.loop_mode = False
         self.loop_votes: list[tuple[np.ndarray, float]] = []
@@ -1019,6 +1021,11 @@ class Relocalizer(Node):
         msg.pose.orientation.x, msg.pose.orientation.y, msg.pose.orientation.z, msg.pose.orientation.w = qx, qy, qz, qw
         self.anchor_pub.publish(msg)
         self.global_mode = False
+        # 建圖圈：tf_bridge 收到錨點後，下一則 odom 才發新的 map → odom；這之前時間戳的影像查到的是舊錨點配新 VIO 的位姿。
+        # 12-04 reg082_phone_b s21：錨定後第一張深度存成關鍵幀，位置差 5.7 m（0.2 s 後的下一個是對的），外觀迴環（081）
+        # 把它和同一個地方的關鍵幀連起來，位姿圖把之後的關鍵幀整段移了 2.3 m（更新紀錄 084）。導航中的 nav_kf_from 也是等 1 s
+        self.settle_until = (max(stamp.sec + stamp.nanosec * 1e-9, self.get_clock().now().nanoseconds * 1e-9)
+                             + self.cfg["anchor_settle_s"])
         self.views = []
         self.cumulative[:] = 0.0
         self.since_anchor = 0.0
@@ -1099,6 +1106,9 @@ class Relocalizer(Node):
                 self.global_stats[result] += 1
                 if sum(self.global_stats.values()) % 10 == 0:
                     self.get_logger().info(f"全域重新定位嘗試統計：{dict(self.global_stats)}")
+            return
+        if not self.localizing and now < self.settle_until:
+            self.depth_stats["等錨點生效"] += 1   # 建圖圈剛重新錨定（publish_anchor）：不存關鍵幀、不累計距離
             return
         t_map_cam = self.camera_pose(msg)
         if t_map_cam is None:

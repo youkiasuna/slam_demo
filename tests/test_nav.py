@@ -1058,6 +1058,38 @@ def test_live_mapper_registered_write():
         rclpy.try_shutdown()
 
 
+def test_live_mapper_waits_for_anchor_after_reanchor():
+    """重新錨定（/slam/anchored False → True）後 anchor_settle_s 內時間戳的深度直接丟掉、不查 TF（更新紀錄 084：
+    slam_tf_bridge 下一則 odom 才發新的 map → odom，第一張會畫在差 5 m 的地方）；之後的照常等 TF。"""
+    import rclpy
+    from builtin_interfaces.msg import Time as TimeMsg
+    from std_msgs.msg import Bool
+    from nav.live_mapper import LiveMapper
+    rclpy.init()
+    try:
+        node = LiveMapper()
+        node.intrinsics = (100.0, 100.0, 32.0, 24.0)
+        depth = np.full((48, 64), 2.0, np.float32)
+        now = lambda: node.get_clock().now().nanoseconds * 1e-9
+        stamp = lambda t: TimeMsg(sec=int(t), nanosec=int((t % 1) * 1e9))
+        node.on_anchored(Bool(data=True))            # 本來就錨定著：不算重新錨定
+        assert node.settle_until == -math.inf
+        node.on_anchored(Bool(data=False))
+        node.latest_depth = (depth, stamp(now() - 0.2))
+        node.integrate_latest()
+        assert node.latest_depth is not None          # 沒錨定：留著不處理
+        node.on_anchored(Bool(data=True))
+        assert node.anchored and abs(node.settle_until - (now() + node.anchor_settle_s)) < 0.5
+        node.integrate_latest()                        # 0.2 s 前的那張：丟掉，不留著等 TF
+        assert node.latest_depth is None and node.stats["settle"] == 1 and node.stats["tf_skipped"] == 0
+        node.latest_depth = (depth, stamp(node.settle_until + 0.1))
+        node.integrate_latest()                        # 之後的：照常查 TF（測試裡沒有 TF，留著下次再試）
+        assert node.latest_depth is not None and node.stats["settle"] == 1
+        node.destroy_node()
+    finally:
+        rclpy.try_shutdown()
+
+
 def test_goal_marker_snaps_blocked_goal_to_nearest_free_cell():
     """互動目標檢查（061）：可停的目標不動；落在障礙 / 膨脹核心就移到 0.6 m 內最近的已知可通行格子；附近都被擋就不送。"""
     import numpy as np
