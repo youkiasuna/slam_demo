@@ -34,10 +34,14 @@ class GridSpec:
     def in_bounds(self, ij: np.ndarray) -> np.ndarray:
         return (ij[:, 0] >= 0) & (ij[:, 0] < self.size_xy[1]) & (ij[:, 1] >= 0) & (ij[:, 1] < self.size_xy[0])
 
-    def cell_centers(self) -> tuple[np.ndarray, np.ndarray]:
+    def cell_axes(self) -> tuple[np.ndarray, np.ndarray]:
+        """各行中心的 x、各列中心的 y（一維）。"""
         xs = self.origin_xy[0] + (np.arange(self.size_xy[0]) + 0.5) * self.resolution
         ys = self.origin_xy[1] + (np.arange(self.size_xy[1]) + 0.5) * self.resolution
-        return np.meshgrid(xs, ys)
+        return xs, ys
+
+    def cell_centers(self) -> tuple[np.ndarray, np.ndarray]:
+        return np.meshgrid(*self.cell_axes())
 
 
 @dataclass
@@ -99,8 +103,17 @@ class OccupancyMapper:
 
         start_cell = self.spec.world_to_cell(origin[None, :2])[0]
         end_cells = self.spec.world_to_cell(ends)
-        # 一次展開所有射線經過的格子（每條 max(|Δi|, |Δj|) + 1 格），取代逐條射線的 Python 迴圈
+        floor_ray = is_floor & ~far
+        hit_ray = is_obstacle & ~far
         delta = end_cells - start_cell
+        # 終點格與分類（看到地板、命中）都相同的射線經過同一串格子，只差沿途高度；高度隨終點高度單調，
+        # 所以每組只展開終點最低的一條：它標 free 的格子包含同組其他條的，結果逐格相同（更新紀錄 082，每幀約 4300 → 900 條）
+        span = int(np.abs(delta).max()) + 1
+        key = (((delta[:, 0] + span) * (2 * span + 1) + (delta[:, 1] + span)) * 2 + floor_ray) * 2 + hit_ray
+        order = np.lexsort((end_z, key))
+        keep = order[np.r_[True, key[order[1:]] != key[order[:-1]]]]
+        delta, end_z, floor_ray, hit_ray = delta[keep], end_z[keep], floor_ray[keep], hit_ray[keep]
+        # 一次展開所有射線經過的格子（每條 max(|Δi|, |Δj|) + 1 格），取代逐條射線的 Python 迴圈
         n = np.abs(delta).max(axis=1) + 1
         ray = np.repeat(np.arange(len(n)), n)
         step = np.arange(n.sum()) - np.repeat(np.cumsum(n) - n, n)
@@ -109,23 +122,23 @@ class OccupancyMapper:
         # 沿射線線性內插高度，只保留高度在車身範圍內的格子
         low = origin[2] + (end_z[ray] - origin[2]) * t <= p.clear_max_z
         last = step == n[ray] - 1
-        floor_ray = (is_floor & ~far)[ray]
         # 看到地板：整條（含終點）可通行；其他：終點那格不標 free（可能是牆的底部）
-        free_cells = cells[low & (floor_ray | ~last)]
-        hit_cells = cells[last & (is_obstacle & ~far)[ray]]
-        free = self._valid_linear(free_cells)
-        hits = self._valid_linear(hit_cells)
-        # 同一幀內，命中優先於經過：否則牆的格子會被旁邊射線的 free 抵消
-        free = np.setdiff1d(free, hits, assume_unique=True)
-        self._update(free, p.miss_logodds)
-        self._update(hits, p.hit_logodds)
+        free_cells = cells[low & (floor_ray[ray] | ~last)]
+        hit_cells = cells[last & hit_ray[ray]]
+        # 同一幀內重複經過的格子只更新一次；命中優先於經過：否則牆的格子會被旁邊射線的 free 抵消。
+        # 用整張格子大小的旗標去重（比 np.unique 快）
+        flags = np.zeros(self.logodds.size, np.uint8)
+        flags[self._valid_linear(free_cells)] = 1
+        flags[self._valid_linear(hit_cells)] = 2
+        self._update(np.flatnonzero(flags == 1), p.miss_logodds)
+        self._update(np.flatnonzero(flags == 2), p.hit_logodds)
         self.restore_locked()
         self.frames += 1
 
     def _valid_linear(self, cells: np.ndarray) -> np.ndarray:
-        """界內的格子轉成一維索引並去重複（同一幀內重複經過的格子只更新一次）。"""
+        """界內的格子轉成一維索引（可能重複）。"""
         cells = cells[self.spec.in_bounds(cells)]
-        return np.unique(cells[:, 0] * self.spec.size_xy[0] + cells[:, 1])
+        return cells[:, 0] * self.spec.size_xy[0] + cells[:, 1]
 
     def _update(self, linear: np.ndarray, delta: float) -> None:
         if len(linear) == 0:
@@ -138,10 +151,17 @@ class OccupancyMapper:
         """把車體所在的圓盤標為 free（車子站的地方一定可通行）。
         override_locked：連鎖住的格子也改（呼叫端確認位姿可信時）。b40_s33 位姿漂了 0.3–0.7 m 時把障礙物畫在車子真正站的地方，
         探索後被鎖住，之後定位修回 0.01 m，車子所在格仍是 occupied，規劃一直失敗（0/4，更新紀錄 046）。"""
-        x, y = self.spec.cell_centers()
-        mask = (x - xy[0]) ** 2 + (y - xy[1]) ** 2 <= radius ** 2
-        self.logodds[mask] = np.minimum(self.logodds[mask], self.params.free_threshold - 0.1)
+        # 只算圓盤外接框內的格子（整張格子每次都算，2318 張重建約 1.5 s）
+        xs, ys = self.spec.cell_axes()
+        pad = radius + self.spec.resolution
+        j0, j1 = np.searchsorted(xs, [xy[0] - pad, xy[0] + pad])
+        i0, i1 = np.searchsorted(ys, [xy[1] - pad, xy[1] + pad])
+        sub = (xs[None, j0:j1] - xy[0]) ** 2 + (ys[i0:i1, None] - xy[1]) ** 2 <= radius ** 2
+        block = self.logodds[i0:i1, j0:j1]
+        block[sub] = np.minimum(block[sub], self.params.free_threshold - 0.1)
         if override_locked and self.locked is not None:
+            mask = np.zeros(self.logodds.shape, bool)
+            mask[i0:i1, j0:j1] = sub
             self.locked_vals[mask[self.locked]] = self.logodds[mask & self.locked]
         self.restore_locked()
 

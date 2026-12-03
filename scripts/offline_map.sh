@@ -91,7 +91,7 @@ fi
 wait "$PLAY_PID"
 sleep 3
 if [[ "$FULL" == 1 ]]; then
-  # 有發布迴環修正時等 live_mapper 重建完（12-02 第 3 輪 2318 張要 31 s，固定等 8 s 時存到的是重建前的地圖，081）；
+  # 有發布迴環修正時等 live_mapper 重建完（12-02 第 3 輪 2318 張 082 之前 31 s、之後 7 s，固定等 8 s 時存到的是重建前的地圖，081）；
   # 播完 8 s 還沒有迴環修正就不等
   for i in $(seq 1 120); do
     grep -q "重建地圖" "$OUT/mapper.log" 2>/dev/null && { sleep 2; break; }

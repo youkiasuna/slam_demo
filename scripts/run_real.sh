@@ -166,7 +166,7 @@ if [[ "$RELOC" == 1 && "$LOOP" == 1 ]]; then
   # 等迴環修正的結果（最多 20 s；回到起點的迴環量測要 3 次一致，沒回到起點時 6 s 後改用途中的迴環）
   python tools/wait_loop_closed.py "$RUN/loop_closure.json" --timeout 20
   if grep -q '"center"' "$RUN/loop_closure.json"; then
-    # live_mapper 用修正後的位姿重建地圖（12-02 第 3 輪 2318 張要 31 s）：重建完才開始定位（relocalizer 拿當時的 /map 當掃描比對的參考）、
+    # live_mapper 用修正後的位姿重建地圖（12-02 第 3 輪 2318 張 082 之前 31 s、之後 7 s）：重建完才開始定位（relocalizer 拿當時的 /map 當掃描比對的參考）、
     # 鎖地圖（081；之前固定等 5 s，重建還沒完成）
     for _ in $(seq 1 120); do grep -q "重建地圖" "$RUN/mapper.log" 2>/dev/null && break; sleep 1; done
     sleep 1

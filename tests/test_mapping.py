@@ -300,3 +300,67 @@ def test_observable_correction_keeps_only_perpendicular_to_single_wall():
     assert r.min_drop < 0.02 and r.perp_drop > 0.1
     dx, dy, _ = observable_correction(r, 0.1)
     assert abs(dx + 0.1) < 0.03 and abs(dy) < 1e-9
+
+
+def reference_integrate(m, depth, intr, t_wc):
+    """081 以前的寫法（每條射線都展開、np.unique 去重），用來檢查分組展開（更新紀錄 082）逐格相同。"""
+    p = m.params
+    pts_cam = m._rays(depth, *intr)
+    pts = pts_cam @ t_wc[:3, :3].T + t_wc[:3, 3]
+    origin = t_wc[:3, 3]
+    ranges = np.linalg.norm(pts_cam, axis=1)
+    is_obstacle = (pts[:, 2] >= p.obstacle_min_z) & (pts[:, 2] <= p.obstacle_max_z) & (ranges <= p.max_range)
+    is_floor = pts[:, 2] <= p.floor_max_z
+    far = ~(is_obstacle | is_floor) | (ranges > p.max_range)
+    direction = pts[:, :2] - origin[:2]
+    dist2d = np.linalg.norm(direction, axis=1)
+    limit = np.where(far, np.minimum(dist2d, p.max_range), dist2d)
+    scale = np.divide(limit, dist2d, out=np.ones_like(limit), where=dist2d > 1e-9)
+    end_z = origin[2] + (pts[:, 2] - origin[2]) * scale
+    start = m.spec.world_to_cell(origin[None, :2])[0]
+    delta = m.spec.world_to_cell(origin[:2] + direction * scale[:, None]) - start
+    n = np.abs(delta).max(axis=1) + 1
+    ray = np.repeat(np.arange(len(n)), n)
+    step = np.arange(n.sum()) - np.repeat(np.cumsum(n) - n, n)
+    t = np.where(n[ray] > 1, step / np.maximum(n[ray] - 1, 1), 0.0)
+    cells = np.round(start + delta[ray] * t[:, None]).astype(np.int64)
+    low = origin[2] + (end_z[ray] - origin[2]) * t <= p.clear_max_z
+    last = step == n[ray] - 1
+    lin = lambda c: np.unique(c[m.spec.in_bounds(c)] @ np.array([m.spec.size_xy[0], 1]))
+    hits = lin(cells[last & (is_obstacle & ~far)[ray]])
+    free = np.setdiff1d(lin(cells[low & ((is_floor & ~far)[ray] | ~last)]), hits, assume_unique=True)
+    m._update(free, p.miss_logodds)
+    m._update(hits, p.hit_logodds)
+
+
+def test_grouped_ray_expansion_matches_reference():
+    """終點格 + 分類相同的射線只展開終點最低的一條（082）：和每條都展開的結果逐格相同。
+    長方形格子（抓 i/j 寫反）、相機靠近邊界（射線出界）、深度隨機放大縮小（有地板、障礙、太高、太遠的點）。"""
+    rng = np.random.default_rng(0)
+    spec = GridSpec(resolution=0.05, origin_xy=(-1.0, -1.5), size_xy=(90, 60))
+    new, ref = OccupancyMapper(spec, DENSE), OccupancyMapper(spec, DENSE)
+    for k in range(12):
+        t = camera_pose(x=rng.uniform(-1.2, 2.0), y=rng.uniform(-1.6, 1.4), yaw=rng.uniform(-np.pi, np.pi),
+                        height=rng.uniform(0.1, 0.4))
+        depth = render_wall(t, wall_x=rng.uniform(1.0, 3.0), wall_top=rng.uniform(0.05, 2.0))
+        noisy = rng.random(depth.shape) < 0.3
+        depth[noisy] *= rng.uniform(0.3, 3.0, noisy.sum())
+        new.integrate(depth, INTR, t)
+        reference_integrate(ref, depth, INTR, t)
+        if k == 6:
+            new.lock_known()
+            ref.lock_known()
+        ref.restore_locked()
+    assert (new.logodds != 0).sum() > 500
+    np.testing.assert_array_equal(new.logodds, ref.logodds)
+
+
+def test_mark_free_disk_bbox_matches_full_grid():
+    """圓盤只算外接框（082）：和整張格子算的結果相同，含部分或完全出界。"""
+    spec = GridSpec(resolution=0.05, origin_xy=(-1.0, -1.5), size_xy=(90, 60))
+    x, y = spec.cell_centers()
+    for xy, r in (((0.013, -0.027), 0.2), ((-1.05, 0.0), 0.25), ((3.45, 1.45), 0.3), ((9.0, 9.0), 0.2), ((0.0, 0.0), 0.001)):
+        m = OccupancyMapper(spec)
+        m.mark_free_disk(xy, r)
+        expect = np.where((x - xy[0]) ** 2 + (y - xy[1]) ** 2 <= r ** 2, m.params.free_threshold - 0.1, 0.0)
+        np.testing.assert_array_equal(m.logodds, expect.astype(np.float32))

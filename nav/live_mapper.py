@@ -629,10 +629,11 @@ class LiveMapper(Node):
         self.recording = False
         total = max(self.record[-1][3], 1e-6)
         if self.lap_dump:
-            np.savez_compressed(self.lap_dump, depth=np.stack([r[0] for r in self.record]),
-                                t_map_cam=np.stack([r[1] for r in self.record]), xy=np.stack([r[2] for r in self.record]),
-                                dist=np.array([r[3] for r in self.record]), stamps=np.array([r[4] for r in self.record]),
-                                intrinsics=np.array(self.intrinsics), loop=np.array(json.dumps(d)))
+            # 不壓縮：2318 張壓縮要 2.7 s（算在按 Enter 後的等待裡），不壓縮 0.09 s、檔案 46 → 89 MB（更新紀錄 082）
+            np.savez(self.lap_dump, depth=np.stack([r[0] for r in self.record]),
+                     t_map_cam=np.stack([r[1] for r in self.record]), xy=np.stack([r[2] for r in self.record]),
+                     dist=np.array([r[3] for r in self.record]), stamps=np.array([r[4] for r in self.record]),
+                     intrinsics=np.array(self.intrinsics), loop=np.array(json.dumps(d)))
         rebuilt = OccupancyMapper(self.spec, self.mapper.params)
         if "keyframes" in d:
             # 位姿圖（relocalizer 的 loop_posegraph）：各關鍵幀的修正依時間內插到每張深度（更新紀錄 050）
