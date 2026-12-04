@@ -29,7 +29,7 @@ for seed in $SEEDS; do
     # SEED 一定要傳：沒傳時 run_nav_sim.sh 用 seed 42 的場景，057–084 每一輪都是這樣（更新紀錄 085）
     SEED="$seed" RUN_NAME="${LABEL}_${mode}_s$seed" STEREO_BASELINE="$b" WHEEL="$w" GOALS="$OUT/goals_s$seed.json" \
       ALLOW_UNKNOWN=1 LOOP=1 RELOC=1 EXCITE=1 LOOP_PG=1 SCAN_MATCH=2 TEST_FAULT_S="${TEST_FAULT_S:-20}" \
-      timeout 3600 bash scripts/run_nav_sim.sh > "$OUT/$mode/s$seed.log" 2>&1
+      timeout -k 60 3600 bash scripts/run_nav_sim.sh > "$OUT/$mode/s$seed.log" 2>&1
     grep -m1 "輸出目錄" "$OUT/$mode/s$seed.log" | sed 's/輸出目錄：//' >> "$OUT/$mode/runs.txt"
   done
 done

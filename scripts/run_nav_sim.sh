@@ -48,7 +48,7 @@ start() { local log="$1"; shift; setsid "$@" >"$RUN/$log" 2>&1 & PIDS+=("$!"); }
 srv_call() {
   local i
   for i in 1 2 3; do
-    timeout 30 ros2 service call "$@" && return 0
+    timeout -k 5 30 ros2 service call "$@" && return 0
     echo "服務呼叫 $1 沒有回應（第 $i 次）" >&2
   done
   return 1
@@ -331,8 +331,9 @@ if [[ "$EXCITE" == 1 ]]; then
 fi
 nav2_ready() {  # bt_navigator 進入 active 才算就緒
   for _ in $(seq 1 60); do
-    # ros2 CLI 偶爾一直等不到回應（b39_s77 的 service call、b47_s57 卡在 Nav2 重啟之後、到整次逾時都沒開始導航），都加上限
-    timeout 10 ros2 lifecycle get /bt_navigator 2>/dev/null | grep -q "^active" && return 0
+    # ros2 CLI 偶爾一直等不到回應（b39_s77 的 service call、b47_s57 卡在 Nav2 重啟之後、到整次逾時都沒開始導航），都加上限；
+    # -k：TERM 不一定收得掉（086：corr_mapfault2 s3 的 ros2 topic pub --once 100% CPU 空轉 70 分鐘，timeout 送了 TERM 一直等），5 s 後補 KILL
+    timeout -k 5 10 ros2 lifecycle get /bt_navigator 2>/dev/null | grep -q "^active" && return 0
     sleep 1
   done
   return 1
@@ -351,14 +352,14 @@ fi
 set +e
 # /clock 只能有一個發布者：殘留的 throttle 也在轉發時，兩路交錯送出，Nav2 每幾秒偵測到時間倒退、清空 TF 暫存，
 # 碰撞檢查一直誤判（b39_s77 殘留到 b41，更新紀錄 046）
-n_clock=$(timeout 20 ros2 topic info /clock 2>/dev/null | grep -oE "Publisher count: [0-9]+" | grep -oE "[0-9]+")
+n_clock=$(timeout -k 5 20 ros2 topic info /clock 2>/dev/null | grep -oE "Publisher count: [0-9]+" | grep -oE "[0-9]+")
 if [[ "${n_clock:-0}" != 1 ]]; then
   echo "警告：/clock 有 ${n_clock:-?} 個發布者（應為 1），結果不可採用" | tee -a "$RUN/clock_publishers.txt"
 fi
-timeout 20 ros2 topic pub --once /vio_guard/nav_started std_msgs/msg/Empty "{}" > /dev/null 2>&1 || true
+timeout -k 5 20 ros2 topic pub --once /vio_guard/nav_started std_msgs/msg/Empty "{}" > /dev/null 2>&1 || true
 if [[ "${EXPLORE:-0}" == 1 ]]; then
   # 建圖圈後先探索房間內部（原地轉一圈補死角），再把補起來的格子鎖住、當成掃描比對的參考（更新紀錄 046）
-  timeout 900 python nav/explore.py --out "$RUN/explore.json" 2>&1 | tail -1
+  timeout -k 10 900 python nav/explore.py --out "$RUN/explore.json" 2>&1 | tail -1
   [[ "$FREEZE_MAP" != 0 ]] && srv_call /live_mapper/freeze std_srvs/srv/SetBool "{data: true}" | tail -1
   [[ "$RELOC" == 1 ]] && srv_call /relocalizer/localize std_srvs/srv/SetBool "{data: true}" | tail -1
 fi

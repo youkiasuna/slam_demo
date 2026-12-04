@@ -401,3 +401,17 @@ def test_eval_nav_map_relative_uses_map_records(tmp_path, monkeypatch):
     assert new["map_source"] == "lap_records"
     assert abs(g["map_offset_m"] - (0.1 - 0.05 * 15.0 / 19.5)) < 0.01   # 修正在 15 s 內插：0.1 − 0.038
     assert abs(g["map_relative_error_m"] - g["map_offset_m"]) < 0.01    # 停在真值目標上：誤差 = 地圖偏移
+
+
+def test_run_nav_sim_timeouts_kill_after_term():
+    """ros2 CLI 收到 TERM 不一定會結束（086：ros2 topic pub --once 100% CPU 空轉 70 分鐘，timeout 一直等），
+    run_nav_sim 裡給 ros2 / 長時間 python 的 timeout 都要帶 -k（TERM 後補 KILL）；外層 run_stereo_nav 也是"""
+    import re
+    for name in ("run_nav_sim.sh", "run_stereo_nav.sh"):
+        text = (ROOT / "scripts" / name).read_text(encoding="utf-8")
+        calls = [l for l in text.splitlines()
+                 if re.search(r"\btimeout\s+(-k\s+\d+\s+)?\d+\s+(ros2|python nav/explore|bash scripts/run_nav_sim)", l)
+                 and not l.lstrip().startswith("#")]
+        assert calls, name
+        for line in calls:
+            assert re.search(r"\btimeout\s+-k\s+\d+\s+\d+", line), f"{name}: {line.strip()}"
