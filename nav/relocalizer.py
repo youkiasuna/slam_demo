@@ -423,6 +423,13 @@ def scan_verdict(r, cfg: dict) -> str:
     return "無法判斷"
 
 
+def scan_doubtful(r, verdict: str, cfg: dict) -> bool:
+    """多視角錨點的深度比對「無法判斷」、但要修的量很大：先不接受，繼續收集視角、換一張深度再比（更新紀錄 087）。
+    086 稽核 230 個被接受的多視角錨點：誤差 > 0.4 m 的 13 個全是「無法判斷」且深度建議修正 ≥ 0.36 m
+    （s57 第一個目標附近 2.48、1.95 m）；同條件下誤差 ≤ 0.2 m 的也有 47 個，所以是延後、不是丟掉這組視角。"""
+    return cfg["scan_doubt_m"] > 0 and r is not None and verdict == "無法判斷" and r.shift >= cfg["scan_doubt_m"]
+
+
 def scan_anchor_candidate(prior_base_xy, t_odom_cam: np.ndarray, t_base_cam: np.ndarray, predicted: float) -> np.ndarray:
     """掃描恢復的初始錨點（map → odom，4×4）：base 在失效前的 map 位置，相機朝向用朝向先驗（陀螺儀推算）。"""
     yaw = predicted - cam_heading(t_odom_cam)
@@ -500,6 +507,7 @@ class Relocalizer(Node):
         p("scan_confirm_deg", 3.0)
         p("scan_reject_ratio", 0.35)    # 搜尋範圍內最好的比例都不到這個值算「不符」
         p("scan_max_sigma_m", 0.08)     # 深度符合時，多視角解的位置標準差上限放寬到這個值
+        p("scan_doubt_m", 0.35)         # 深度「無法判斷」且建議修正 ≥ 這個值：多視角錨點先不接受（scan_doubtful，087；0.0 關閉）
         # 掃描恢復（導航中 VIO 失效後）：失效前的位置 + 朝向先驗當初始值，深度和地圖比對求錨點。gap_s33 停在窄縫裡不能掃描，
         # ORB 視角方向差 0°，恢復花了 455 s；深度只要看得到地圖上的東西就能定位
         p("scan_recover_shift_m", 0.6)   # 搜尋範圍：失效前幾秒 VIO 已經在發散，車子也還在開
@@ -543,7 +551,7 @@ class Relocalizer(Node):
                                       "consistency_m", "consistency_deg", "budget_base_m", "narrow_budget_base_m", "narrow_window_m", "large_corr_m", "large_corr_min_inliers", "budget_per_m", "fresh_budget_per_m", "fresh_window_m",
                                       "keyframe_warmup_s", "global_period_s", "mv_relax_s", "anchor_votes", "anchor_window_s", "view_max_shift_m", "chain_min_sessions", "chain_max_spread_m", "chain_view_min_inliers", "chain_fallback_s", "view_min_inliers", "mv_min_inliers",
                                       "scan_anchor", "scan_min_points", "scan_confirm_ratio", "scan_confirm_m", "scan_confirm_deg",
-                                      "scan_reject_ratio", "scan_max_sigma_m", "scan_recover_shift_m", "scan_recover_deg",
+                                      "scan_reject_ratio", "scan_max_sigma_m", "scan_doubt_m", "scan_recover_shift_m", "scan_recover_deg",
                                       "scan_recover_min_drop", "scan_recover_n", "scan_recover_frames", "keyframe_dump", "scan_recover_min_points", "scan_recover_ratio",
                                       "scan_recover_edge", "scan_recover_min_turn_deg", "scan_recover_orb_veto_m", "loop_posegraph", "scan_recover_agree_m",
                                       "scan_recover_agree_deg",
@@ -897,6 +905,9 @@ class Relocalizer(Node):
                 if scan[0] == "不符":
                     self.get_logger().info(f"{verdict}，深度和地圖不符，不接受")
                     return "深度不符"
+                if scan_doubtful(scan[2], scan[0], self.cfg):
+                    self.get_logger().info(f"{verdict}，深度建議修正 {scan[2].shift:.2f} m，存疑，繼續收集")
+                    return "深度存疑"
                 if scan[0] == "符合" and uncertain and not mv_uncertain(sig_m, sig_deg, False, self.cfg) \
                         and sig_m <= self.cfg["scan_max_sigma_m"]:
                     uncertain = False
@@ -917,7 +928,7 @@ class Relocalizer(Node):
         return "發布錨點"
 
     def scan_check(self, t_map_cam: np.ndarray):
-        """用這張深度在候選位姿上和建圖圈地圖比對；回傳 (結論, 記錄用文字) 或 None（沒開或沒有資料）。"""
+        """用這張深度在候選位姿上和建圖圈地圖比對；回傳 (結論, 記錄用文字, 比對結果或 None) 或 None（沒開或沒有資料）。"""
         if not self.cfg["scan_anchor"] or self.lap_field is None or self.global_depth is None:
             return None
         depth, intr = self.global_depth, (self.intr[0, 0], self.intr[1, 1], self.intr[0, 2], self.intr[1, 2])
@@ -926,9 +937,9 @@ class Relocalizer(Node):
         r = match(self.lap_field, pts, t_map_cam[:2, 3], self.scan_params) if len(pts) >= 15 else None
         v = scan_verdict(r, self.cfg)
         if r is None:
-            return v, f"深度 {len(pts)} 點，{v}"
+            return v, f"深度 {len(pts)} 點，{v}", None
         return v, (f"深度修正 ({r.dx:+.2f}, {r.dy:+.2f}, {math.degrees(r.dyaw):+.1f}°)、內點 {r.inliers}/{r.points}"
-                   f"（{r.ratio:.2f}）、尖度 {r.min_drop:.2f}，{v}")
+                   f"（{r.ratio:.2f}）、尖度 {r.min_drop:.2f}，{v}"), r
 
     def scan_recover(self, t_odom_cam: np.ndarray, predicted: float, stamp) -> str | None:
         """掃描恢復：初始錨點附近用深度和地圖比對；連續 scan_recover_n 次一致就發布錨點（scan_anchor 2）或只記錄（1）。

@@ -633,6 +633,22 @@ def test_mv_uncertain():
     assert mv_uncertain(0.03, 2.5, False, cfg)
 
 
+def test_scan_doubtful_defers_large_unconfirmed_depth_shift():
+    """086 稽核：誤差 > 0.4 m 的多視角錨點都是深度「無法判斷」且建議修正 ≥ 0.36 m。"""
+    from mapping.scan_match import MatchResult
+    from nav.relocalizer import scan_doubtful
+
+    def r(dx, dy):
+        return MatchResult(dx=dx, dy=dy, dyaw=0.0, score=0.5, score_zero=0.4, inliers=6, points=30, min_drop=0.0)
+
+    cfg = {"scan_doubt_m": 0.35}
+    assert scan_doubtful(r(-0.45, -0.27), "無法判斷", cfg)       # corr_phone_a2 s57：建議修 0.52 m，錨點錯 2.48 m
+    assert not scan_doubtful(r(-0.24, -0.07), "無法判斷", cfg)   # corr_clean s57：0.25 m（錯 0.28 m，這條擋不到）
+    assert not scan_doubtful(r(-0.45, -0.27), "符合", cfg)
+    assert not scan_doubtful(None, "無法判斷", cfg)               # 深度點不夠、沒有比對結果
+    assert not scan_doubtful(r(-0.45, -0.27), "無法判斷", {"scan_doubt_m": 0.0})   # 關閉
+
+
 def test_heading_prior_tracks_rotation_until_old_vio_ends():
     """b22_s33：判定失效前 1 s 地圖朝向 30°，之後舊 VIO 又轉了 −12.6° 才停（真實停在 17.4°）。"""
     from nav.relocalizer import HeadingPrior, wrap
