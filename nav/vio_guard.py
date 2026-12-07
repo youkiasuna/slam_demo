@@ -686,6 +686,12 @@ class VioGuard(Node):
             return
         if self.state != "ok":
             return
+        # 建圖圈的強制失效不受起步寬限期（startup_grace_s）限制：要能重現出發後 1 m 內就失效、回滾後只剩起點關鍵幀的情況
+        # （088；≥ 寬限期的設定和之前一樣）
+        if self.test_fault_start >= 0 and t - self.started >= self.test_fault_start:
+            self.test_fault_start = -1.0
+            self.trigger("測試用強制失效（建圖圈）")
+            return
         mismatch_on, others_on = detection_active(t, self.started, self.first_vio, self.grace, self.mismatch_grace)
         if not others_on:
             if mismatch_on and self.detector.faulty():
@@ -697,10 +703,6 @@ class VioGuard(Node):
                 and t - self.nav_started >= self.test_fault_after):
             self.test_fault_after = -1.0
             self.trigger("測試用強制失效")
-            return
-        if self.test_fault_start >= 0 and t - self.started >= self.test_fault_start:
-            self.test_fault_start = -1.0
-            self.trigger("測試用強制失效（建圖圈）")
             return
         stale = self.last_vio is not None and t - self.last_vio > self.stale_s
         if stale or self.detector.faulty():

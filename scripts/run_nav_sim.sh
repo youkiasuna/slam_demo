@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 階段 4 閉環測試：Gazebo → OpenVINS（即時）→ TF 橋接 → 即時建圖 → 建圖圈 → Nav2 導航到多個目標 → 評估。
 # 在 pixi 環境內執行：pixi run nav-sim
-# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）TEST_MAP_FAULT_S（同上，建圖圈開始後幾秒）ALLOW_UNKNOWN（1 規劃可穿過未知區）WARMUP（1：建圖圈前先暖機）INFLATION（膨脹半徑 m）COST_SCALING（膨脹成本衰減）RELOC_GPU（1：重新定位的特徵比對用 GPU）CLOCK_HZ（/clock 降頻，0 不降）FREEZE_MAP（預設 2：只鎖建圖圈已知的格子；1：建圖圈後全部凍結；0：不凍結）CORNER_SPIN（1：建圖圈在中間三個角原地轉一圈）SCAN_MATCH（1：深度和建圖圈地圖比對、只記錄；2：發布修正、用深度確認錨點）EXPLORE（1：建圖圈後探索房間內部、原地轉補死角）LAP_SCAN（1：建圖圈中深度和幾秒前的地圖比對、邊建圖邊修正，需 SCAN_MATCH=2）LOOP_PG（1：迴環修正用位姿圖優化，需 LOOP=1）SCAN_PARTIAL（1：掃描比對只有一個軸退化時只修可觀的分量，需 SCAN_MATCH=2）GLOBAL_PADDING（全域 costmap 車身外擴 m，比 inscribed 0.16 + 外擴 還窄的縫不規劃）INTERACTIVE（1：建圖後在 Gazebo 地面拉箭頭或用 RViz 2D Goal Pose 指定目標位置與朝向，INTERACTIVE_S 秒或 Ctrl+C 結束；GOAL_YAW_TOL 到點朝向容許 rad，預設 0.15）VIEW（1：在主機桌面開 Gazebo 與 RViz）CONTROLLER（rpp 或 mppi）STATIC_LAYER（0：全域 costmap 不用靜態地圖）DEPTH_DUMP_S（凍結後存離線分析深度的間隔秒，預設 2）MAP_WRITE（導航中寫地圖：verified、registered 比對通過才用修正後位姿寫、registered_orb 再加最近有小修正時、registered_verified 再加位姿確認過時；SCAN_MATCH=2 時預設 registered_verified）SCAN_NAV_LAYER（1：掃描比對也用導航中對準過的格子；SCAN_MATCH=2 時預設 1）STEREO_BASELINE（m，> 0 時 OpenVINS 用雙目，057）WHEEL（1：加模擬輪速編碼器，WHEEL_CPR、WHEEL_WINDOW，058）DEGRADE（phone：相機影像先變成像手機拍的，可加覆蓋如 "phone jpeg=0"，063）OV_SET（OpenVINS 設定覆蓋，空白分隔的 key=value，如 'histogram_method="NONE"'，067）SCAN_DOUBT（多視角錨點深度存疑門檻 m，0.0 關閉，087）RUN_NAME FORCE_GPU
+# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）TEST_MAP_FAULT_S（同上，建圖圈開始後幾秒；088 起不受起步寬限期限制）ALLOW_UNKNOWN（1 規劃可穿過未知區）WARMUP（1：建圖圈前先暖機）INFLATION（膨脹半徑 m）COST_SCALING（膨脹成本衰減）RELOC_GPU（1：重新定位的特徵比對用 GPU）CLOCK_HZ（/clock 降頻，0 不降）FREEZE_MAP（預設 2：只鎖建圖圈已知的格子；1：建圖圈後全部凍結；0：不凍結）CORNER_SPIN（1：建圖圈在中間三個角原地轉一圈）SCAN_MATCH（1：深度和建圖圈地圖比對、只記錄；2：發布修正、用深度確認錨點）EXPLORE（1：建圖圈後探索房間內部、原地轉補死角）LAP_SCAN（1：建圖圈中深度和幾秒前的地圖比對、邊建圖邊修正，需 SCAN_MATCH=2）LOOP_PG（1：迴環修正用位姿圖優化，需 LOOP=1）SCAN_PARTIAL（1：掃描比對只有一個軸退化時只修可觀的分量，需 SCAN_MATCH=2）GLOBAL_PADDING（全域 costmap 車身外擴 m，比 inscribed 0.16 + 外擴 還窄的縫不規劃）INTERACTIVE（1：建圖後在 Gazebo 地面拉箭頭或用 RViz 2D Goal Pose 指定目標位置與朝向，INTERACTIVE_S 秒或 Ctrl+C 結束；GOAL_YAW_TOL 到點朝向容許 rad，預設 0.15）VIEW（1：在主機桌面開 Gazebo 與 RViz）CONTROLLER（rpp 或 mppi）STATIC_LAYER（0：全域 costmap 不用靜態地圖）DEPTH_DUMP_S（凍結後存離線分析深度的間隔秒，預設 2）MAP_WRITE（導航中寫地圖：verified、registered 比對通過才用修正後位姿寫、registered_orb 再加最近有小修正時、registered_verified 再加位姿確認過時；SCAN_MATCH=2 時預設 registered_verified）SCAN_NAV_LAYER（1：掃描比對也用導航中對準過的格子；SCAN_MATCH=2 時預設 1）STEREO_BASELINE（m，> 0 時 OpenVINS 用雙目，057）WHEEL（1：加模擬輪速編碼器，WHEEL_CPR、WHEEL_WINDOW，058）DEGRADE（phone：相機影像先變成像手機拍的，可加覆蓋如 "phone jpeg=0"，063）OV_SET（OpenVINS 設定覆蓋，空白分隔的 key=value，如 'histogram_method="NONE"'，067）SCAN_DOUBT（多視角錨點深度存疑門檻 m，0.0 關閉，087）FALLBACK_VIEWS（0：建圖圈接續不改用單張錨點，088）RUN_NAME FORCE_GPU
 #
 # 真值的用途只有兩個：建圖圈用它開車（代替實際上人工遙控繞場）、事後評估。
 # SLAM、建圖、Nav2 都只看相機與 IMU。
@@ -121,6 +121,8 @@ fi
 # 深度「無法判斷」且建議修正 ≥ SCAN_DOUBT m 的多視角錨點先不接受（relocalizer scan_doubt_m，預設 0.35，087）。
 # 浮點數要寫 0.0（ROS 參數型別要和宣告一致，寫 0 會變整數）
 [[ -n "${SCAN_DOUBT:-}" ]] && RELOC_EXTRA+=(-p scan_doubt_m:="$SCAN_DOUBT")
+# 建圖圈恢復要接續時，有一致的 ORB 單張錨點就用它（relocalizer fallback_views，預設 1；0 照舊用失效前的位姿，088）
+[[ -n "${FALLBACK_VIEWS:-}" ]] && RELOC_EXTRA+=(-p fallback_views:="$FALLBACK_VIEWS")
 start bridge.log ros2 run ros_gz_bridge parameter_bridge --ros-args -p config_file:="$BRIDGE_CFG"
 if [[ "${VIEW:-0}" == 1 ]]; then
   # 在主機桌面（DISPLAY，預設 :0）開 Gazebo 畫面與 RViz，看得到建圖圈；關掉視窗不影響模擬

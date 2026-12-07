@@ -729,6 +729,30 @@ def test_fallback_anchor_follows_rotation_during_scan():
     assert abs(math.degrees(math.remainder(yaw0 - yaw, 2 * math.pi))) > 100   # 差掉掃描轉的 120°
 
 
+def test_view_fallback_uses_consistent_single_view_anchors():
+    from nav.relocalizer import view_fallback
+    from nav.slam_tf_bridge import rot_z, se3
+
+    def view(x, y, yaw_deg, n, base=(0.0, 0.0)):
+        return (0.0, np.eye(4), None, None, se3(rot_z(math.radians(yaw_deg)), (x, y, 0.0)), n, np.array(base))
+
+    # 12-04 doubt_a s11：兩個單張錨點 (-2.82, -1.10)、(-2.82, -1.09)，各 21 點，湊不到多視角解的 150 點
+    xy, yaw, k, n = view_fallback([view(-2.82, -1.10, 179.9, 21), view(-2.82, -1.09, 180.0, 21)], (0.0, 0.0), 0.15, 0.15, 3.0)
+    assert np.allclose(xy, (-2.82, -1.095)) and k == 2 and n == 42
+    assert abs(math.degrees(math.remainder(yaw - math.pi, 2 * math.pi))) < 0.1   # 179.9° 與 180.0°（-180°）的平均不是 0°
+    # 一個離群的視角：取內點多的一群（b13warm_gt1：22 點的 (-1.43, 0.33) 對上 3 個 (-1.97, -2.55)）
+    views = [view(-1.43, 0.33, 73.9, 22), view(-1.97, -2.54, 101.6, 32), view(-1.97, -2.55, 101.6, 32), view(-1.96, -2.55, 101.7, 36)]
+    xy, _, k, n = view_fallback(views, (0.0, 0.0), 0.15, 0.15, 3.0)
+    assert np.allclose(xy, (-1.97, -2.55)) and k == 3 and n == 100
+    # 兩群差不多：不用
+    assert view_fallback([view(0.0, 0.0, 0.0, 30), view(1.0, 0.0, 0.0, 31)], (0.0, 0.0), 0.15, 0.15, 3.0) is None
+    # 航向差太多的不算同一群
+    assert view_fallback([view(0.0, 0.0, 0.0, 30), view(0.0, 0.0, 10.0, 31)], (0.0, 0.0), 0.15, 0.15, 3.0) is None
+    # VIO 的 base 位置和現在差太多（VIO 在漂）的視角不用；沒有視角時 None
+    assert view_fallback([view(0.0, 0.0, 0.0, 30, base=(0.5, 0.0))], (0.0, 0.0), 0.15, 0.15, 3.0) is None
+    assert view_fallback([], (0.0, 0.0), 0.15, 0.15, 3.0) is None
+
+
 def test_command_dead_reckoning():
     from nav.vio_guard import CommandDeadReckoning
 

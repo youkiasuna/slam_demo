@@ -205,6 +205,32 @@ def wrap(a: float) -> float:
     return math.atan2(math.sin(a), math.cos(a))
 
 
+def view_fallback(views, base_xy, max_shift_m: float, agree_m: float, agree_deg: float):
+    """要用失效前的位姿接續時，改用這段 VIO 的 ORB 單張錨點（更新紀錄 088）。
+    接續的位置是回滾截止（判定失效前 rollback_s 秒）時的位置，之後車子又開了幾秒，誤差約為這段距離：
+    有建圖圈紀錄的 5 次接續，錨定後地圖偏 0.45–1.16 m（12-04 doubt_a s11 0.73 m，導航第二個目標鎖死）；
+    同一段恢復裡的單張錨點彼此差 ≤ 0.04 m，換成它們地圖約偏 0.02–0.30 m。單張錨點湊不成多視角解是因為點數或方向差不夠，不是互相矛盾。
+    views 為 global_localize 收集的 (時間, T_odom_cam, 點, 像素, 錨點 T_map_odom, 內點數, base 在 odom 的 xy)。
+    只用 base 和現在差不到 max_shift_m 的（車子沒有平移，差了表示 VIO 在漂，同 drifted_views）；
+    取內點合計最多的一群（錨點平移差 ≤ agree_m、航向差 ≤ agree_deg），這群的內點要是其他合計的兩倍以上，回傳 (xy, yaw, 個數, 內點)，否則 None。"""
+    cand = [v for v in views if math.hypot(v[6][0] - base_xy[0], v[6][1] - base_xy[1]) <= max_shift_m]
+    if not cand:
+        return None
+    best = None
+    for v in cand:
+        grp = [w for w in cand if math.hypot(w[4][0, 3] - v[4][0, 3], w[4][1, 3] - v[4][1, 3]) <= agree_m
+               and angle_diff_deg(yaw_of(w[4][:3, :3]), yaw_of(v[4][:3, :3])) <= agree_deg]
+        n = sum(w[5] for w in grp)
+        if best is None or n > best[0]:
+            best = (n, grp)
+    n, grp = best
+    if n < 2 * (sum(v[5] for v in cand) - n):   # 和其他群差不多時不知道哪個對
+        return None
+    xy = np.median(np.array([[w[4][0, 3], w[4][1, 3]] for w in grp]), axis=0)
+    yaws = np.array([yaw_of(w[4][:3, :3]) for w in grp])
+    return xy, float(np.angle(np.exp(1j * yaws).mean())), len(grp), n
+
+
 class HeadingPrior:
     """VIO 重啟後相機在地圖上的朝向（推算）＝ 失效前可信時刻的朝向 + 舊 VIO 到最後一筆位姿又轉的角度 + 新 VIO 轉的角度。
     恢復期間車子只會原地轉，VIO 量得到轉了多少（陀螺儀主導，誤差 < 0.2°）；舊的 OpenVINS 一直量到被結束為止。
@@ -491,6 +517,7 @@ class Relocalizer(Node):
         p("chain_max_spread_m", 0.15)
         p("chain_view_min_inliers", 15)  # 這串恢復超過 120 s（已經逾時重啟過）後，單一視角的內點門檻
         p("chain_fallback_s", 360.0)    # 建圖圈的恢復串超過這麼久還錨定不了，就算有其他關鍵幀也接續（更新紀錄 040）
+        p("fallback_views", 1)          # 1：接續時有一致的 ORB 單張錨點就用它、不用失效前的位姿（view_fallback，088）；0：照舊
         p("view_min_inliers", 20)       # 單一視角 RANSAC 內點至少這麼多才收進多視角估計
         p("mv_min_inliers", 150)        # 多視角估計的對應點總數下限
         p("mv_min_spread_deg", 45.0)    # 參與的視角朝向至少差這麼多（同一個畫面重算不算獨立）
@@ -549,7 +576,7 @@ class Relocalizer(Node):
         self.cfg = {k: g(k) for k in ("keyframe_dist_m", "keyframe_angle_deg", "localize_period_s",
                                       "min_inliers", "max_correction_m", "max_correction_deg", "smoothing",
                                       "consistency_m", "consistency_deg", "budget_base_m", "narrow_budget_base_m", "narrow_window_m", "large_corr_m", "large_corr_min_inliers", "budget_per_m", "fresh_budget_per_m", "fresh_window_m",
-                                      "keyframe_warmup_s", "global_period_s", "mv_relax_s", "anchor_votes", "anchor_window_s", "view_max_shift_m", "chain_min_sessions", "chain_max_spread_m", "chain_view_min_inliers", "chain_fallback_s", "view_min_inliers", "mv_min_inliers",
+                                      "keyframe_warmup_s", "global_period_s", "mv_relax_s", "anchor_votes", "anchor_window_s", "view_max_shift_m", "chain_min_sessions", "chain_max_spread_m", "chain_view_min_inliers", "chain_fallback_s", "fallback_views", "view_min_inliers", "mv_min_inliers",
                                       "scan_anchor", "scan_min_points", "scan_confirm_ratio", "scan_confirm_m", "scan_confirm_deg",
                                       "scan_reject_ratio", "scan_max_sigma_m", "scan_doubt_m", "scan_recover_shift_m", "scan_recover_deg",
                                       "scan_recover_min_drop", "scan_recover_n", "scan_recover_frames", "keyframe_dump", "scan_recover_min_points", "scan_recover_ratio",
@@ -797,6 +824,23 @@ class Relocalizer(Node):
                 return "等待 VIO 位姿"
             predicted = self.heading.predict(cam_heading(t_odom_cam))
             xy, yaw = fallback_anchor(self.fallback_pose, t_odom_cam, self.t_base_cam, predicted)
+            if self.cfg["fallback_views"]:
+                base_now = (t_odom_cam @ np.linalg.inv(self.t_base_cam) if self.t_base_cam is not None else t_odom_cam)[:2, 3]
+                vf = view_fallback(self.views, base_now, self.cfg["view_max_shift_m"], self.cfg["chain_max_spread_m"],
+                                   self.cfg["consistency_deg"])
+                if vf is not None:
+                    vxy, vyaw, k, n = vf
+                    # 朝向先驗（陀螺儀推算，準）和單張錨點的朝向差太多時不用，照舊接續
+                    off = (angle_diff_deg(cam_heading(se3(rot_z(vyaw), (vxy[0], vxy[1], 0.0)) @ t_odom_cam), predicted)
+                           if predicted is not None else 0.0)
+                    if off <= 10.0:
+                        self.get_logger().warn(
+                            f"沒有關鍵幀可比對：改用這段 VIO 一致的 {k} 個 ORB 單張錨點（{n} 點）({vxy[0]:.2f}, {vxy[1]:.2f}, "
+                            f"{math.degrees(vyaw):.1f}°)，失效前的位姿接續會是 ({xy[0]:.2f}, {xy[1]:.2f})、差 {math.hypot(*(vxy - xy)):.2f} m")
+                        self.fallback_pose = None
+                        self.publish_anchor(vxy, vyaw, stamp, narrow=True)
+                        return "沒有關鍵幀，用單張錨點"
+                    self.get_logger().info(f"單張錨點的朝向和推算的差 {off:.0f}°，不用，照舊接續")
             self.get_logger().warn("沒有關鍵幀可比對：用 VIO 開始發散前的位姿接續"
                                    + ("（朝向用朝向先驗）" if predicted is not None else "（沒有朝向先驗，假設沒轉）"))
             self.fallback_pose = None
