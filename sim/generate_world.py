@@ -312,7 +312,8 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
                    camera_hfov_rad: float = 1.2, camera_pitch_deg: float = 0.0,
                    with_depth: bool = True, depth_rate_hz: float = 5.0,
                    start_xy_yaw: tuple[float, float, float] = (-LOOP_HALF_M, -LOOP_HALF_M, math.pi / 2),
-                   goal_marker: bool = False, stereo_baseline_m: float = 0.0, texture_density: float = 1.0) -> dict:
+                   goal_marker: bool = False, stereo_baseline_m: float = 0.0, texture_density: float = 1.0,
+                   spawn_xy_yaw: tuple[float, float, float] | None = None) -> dict:
     if layout not in ("loop", "random"):
         raise ValueError("layout 必須是 loop 或 random")
     if imu_mount not in IMU_MOUNTS:
@@ -339,7 +340,9 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
     if not 0 < texture_density <= 1:
         raise ValueError("texture_density 需介於 0（不含）到 1")
     texture_count = (_add_texture(world, random.Random(seed ^ 0x7E57), texture_density, random.Random(seed ^ 0xD3)) if texture else 0)
-    world.find("./model[@name='rover']/pose").text = _fmt((start_x, start_y, 0.067, 0, 0, start_yaw))
+    # spawn_xy_yaw（099）：只移動車子的出生位置，障礙物照 start_xy_yaw 擺（同一個場景），載入地圖包開機定位的測試用
+    rx, ry, ryaw = spawn_xy_yaw if spawn_xy_yaw is not None else (start_x, start_y, start_yaw)
+    world.find("./model[@name='rover']/pose").text = _fmt((rx, ry, 0.067, 0, 0, ryaw))
     marker_xy = (start_x + 0.8 * math.cos(start_yaw), start_y + 0.8 * math.sin(start_yaw))   # 出生點正前方 0.8 m
     if goal_marker:
         _add_goal_marker(world, marker_xy)
@@ -361,6 +364,7 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
         "texture_patches": texture_count,
         "texture_density": texture_density,
         "start_xy_yaw": [start_x, start_y, start_yaw],
+        "spawn_xy_yaw": [rx, ry, ryaw],
         "loop_route_world": [[-r, -r], [-r, r], [r, r], [r, -r], [-r, -r]] if layout == "loop" else None,
         "camera": camera,
         "camera_xyz_in_base": list(CAMERA_XYZ),
@@ -401,6 +405,8 @@ def main() -> int:
     parser.add_argument("--goal-marker", action="store_true", help="加一個可以在 Gazebo 畫面拖曳的目標標記（互動模式）")
     parser.add_argument("--stereo-baseline", type=float, default=0.0,
                         help="雙目基線（m），0 為單目；右相機發布 /camera_right/image（更新紀錄 056）")
+    parser.add_argument("--spawn-xy-yaw", type=float, nargs=3, default=None,
+                        help="車子出生位置與朝向（rad），障礙物照預設出生點擺（099 開機定位測試）")
     args = parser.parse_args()
     manifest = generate_world(
         args.output, seed=args.seed, obstacles=args.obstacles, layout=args.layout,
@@ -408,7 +414,8 @@ def main() -> int:
         camera_width=args.camera_width, camera_height=args.camera_height,
         camera_rate_hz=args.camera_rate, camera_hfov_rad=args.camera_hfov,
         camera_pitch_deg=args.camera_pitch_deg, with_depth=not args.no_depth, depth_rate_hz=args.depth_rate,
-        goal_marker=args.goal_marker, stereo_baseline_m=args.stereo_baseline, texture_density=args.texture_density)
+        goal_marker=args.goal_marker, stereo_baseline_m=args.stereo_baseline, texture_density=args.texture_density,
+        spawn_xy_yaw=tuple(args.spawn_xy_yaw) if args.spawn_xy_yaw else None)
     print(f"已產生 {manifest['files']['sdf']}：{len(manifest['obstacles'])} 個障礙物、"
           f"{manifest['texture_patches']} 塊紋理（seed={args.seed}）")
     return 0

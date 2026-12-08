@@ -70,16 +70,22 @@ else
   MAP_WRITE="${MAP_WRITE:-verified}"; SCAN_NAV_LAYER="${SCAN_NAV_LAYER:-0}"
 fi
 MARKER_ARG=(); [[ "$INTERACTIVE" == 1 ]] && MARKER_ARG=(--goal-marker)
+# 地圖包（099）：MAP_SAVE=<目錄> 建圖圈後存關鍵幀與地圖；MAP_LOAD=<目錄> 不跑建圖圈，載入後開機定位再導航。
+# SPAWN_XY_YAW="x y yaw" 只移動車子出生位置（障礙物照預設出生點擺，同一個場景）
+SPAWN_ARG=(); [[ -n "${SPAWN_XY_YAW:-}" ]] && read -r -a _sp <<< "$SPAWN_XY_YAW" && SPAWN_ARG=(--spawn-xy-yaw "${_sp[@]}")
+MAP_SAVE="${MAP_SAVE:-}"; MAP_LOAD="${MAP_LOAD:-}"
+[[ -n "$MAP_SAVE" ]] && mkdir -p "$MAP_SAVE"
+if [[ -n "$MAP_LOAD" ]]; then for f in keyframes.pkl map.npz; do [[ -f "$MAP_LOAD/$f" ]] || { echo "地圖包缺 $MAP_LOAD/$f" >&2; exit 1; }; done; fi
 # 雙目（STEREO_BASELINE，m，> 0 時開；更新紀錄 056、057）：場景多一支右相機，OpenVINS 用雙目、外參固定不線上校正
 # （056：開著時右相機外參漂、基線變自由變數，比單目還差）。重新定位、建圖照舊只用左相機
 STEREO_BASELINE="${STEREO_BASELINE:-0}"
 STEREO=0; python -c "import sys; sys.exit(0 if float(sys.argv[1]) > 0 else 1)" "$STEREO_BASELINE" && STEREO=1
 [[ "$STEREO" == 1 ]] && MARKER_ARG+=(--stereo-baseline "$STEREO_BASELINE")
 if [[ "$DEPTH_TOPIC" == "/sim/depth" ]]; then
-  python sim/generate_world.py --seed "$SEED" --output "$RUN/world" --depth-rate 5 "${MARKER_ARG[@]}"
+  python sim/generate_world.py --seed "$SEED" --output "$RUN/world" --depth-rate 5 "${MARKER_ARG[@]}" "${SPAWN_ARG[@]}"
 else
   # 純相機：不產生真值深度相機，省下 Gazebo 算圖與橋接的 CPU
-  python sim/generate_world.py --seed "$SEED" --output "$RUN/world" --no-depth "${MARKER_ARG[@]}"
+  python sim/generate_world.py --seed "$SEED" --output "$RUN/world" --no-depth "${MARKER_ARG[@]}" "${SPAWN_ARG[@]}"
 fi
 start gazebo.log gz sim -r -s --headless-rendering "$RUN/world.sdf" -v 2
 # /clock 降頻（CLOCK_HZ，預設 100；0 = 不降頻）：Gazebo 每個物理步（2.5 ms）發一次 /clock，每個 use_sim_time 的
@@ -123,6 +129,8 @@ fi
 [[ -n "${SCAN_DOUBT:-}" ]] && RELOC_EXTRA+=(-p scan_doubt_m:="$SCAN_DOUBT")
 # 建圖圈恢復要接續時，有一致的 ORB 單張錨點就用它（relocalizer fallback_views，預設 1；0 照舊用失效前的位姿，088）
 [[ -n "${FALLBACK_VIEWS:-}" ]] && RELOC_EXTRA+=(-p fallback_views:="$FALLBACK_VIEWS")
+[[ -n "$MAP_SAVE" ]] && RELOC_EXTRA+=(-p map_save:="$MAP_SAVE/keyframes.pkl")
+[[ -n "$MAP_LOAD" ]] && RELOC_EXTRA+=(-p map_load:="$MAP_LOAD/keyframes.pkl")
 start bridge.log ros2 run ros_gz_bridge parameter_bridge --ros-args -p config_file:="$BRIDGE_CFG"
 if [[ "${VIEW:-0}" == 1 ]]; then
   # 在主機桌面（DISPLAY，預設 :0）開 Gazebo 畫面與 RViz，看得到建圖圈；關掉視窗不影響模擬
@@ -171,7 +179,8 @@ fi
 FREEZE_MAP="${FREEZE_MAP:-2}"
 FREEZE_MODE=all; [[ "$FREEZE_MAP" == 2 ]] && FREEZE_MODE=known
 start mapper.log python nav/live_mapper.py --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC" -p freeze_mode:=$FREEZE_MODE \
-  -p scan_match:="${SCAN_MATCH:-0}" -p scan_lap:="$([[ "${LAP_SCAN:-0}" == 1 ]] && echo true || echo false)" -p scan_match_partial:="$([[ "${SCAN_PARTIAL:-0}" == 1 ]] && echo true || echo false)" -p depth_dump:="$RUN/nav_depth.npz" -p depth_dump_period_s:="${DEPTH_DUMP_S:-2.0}" -p map_write:="$MAP_WRITE" -p scan_nav_layer:="$([[ "$SCAN_NAV_LAYER" == 1 ]] && echo true || echo false)" -p lap_dump:="$RUN/lap_records.npz"
+  -p scan_match:="${SCAN_MATCH:-0}" -p scan_lap:="$([[ "${LAP_SCAN:-0}" == 1 ]] && echo true || echo false)" -p scan_match_partial:="$([[ "${SCAN_PARTIAL:-0}" == 1 ]] && echo true || echo false)" -p depth_dump:="$RUN/nav_depth.npz" -p depth_dump_period_s:="${DEPTH_DUMP_S:-2.0}" -p map_write:="$MAP_WRITE" -p scan_nav_layer:="$([[ "$SCAN_NAV_LAYER" == 1 ]] && echo true || echo false)" -p lap_dump:="$RUN/lap_records.npz" \
+  ${MAP_SAVE:+-p map_save:="$MAP_SAVE/map.npz"} ${MAP_LOAD:+-p map_load:="$MAP_LOAD/map.npz"}
 RELOC="${RELOC:-1}"   # 1：建圖圈存關鍵幀、導航時對建圖圈重新定位
 # 1：relocalizer 在 pixi 的 depth 環境跑（有 PyTorch），ORB 暴力比對用 GPU。CPU 版在 VIO 恢復期間每次全域比對
 # 685 ms、佔 4–6 核，GPU 版 22 ms（更新紀錄 025）
@@ -199,10 +208,12 @@ if [[ "$GUARD" == 1 ]]; then
   # 建圖圈就開始監測：建圖圈中失效時停車、重啟 OpenVINS、回滾地圖與關鍵幀、對已建的關鍵幀重新錨定（更新紀錄 017）
   start vio_guard.log python nav/vio_guard.py --ros-args -p use_sim_time:=true \
     -p openvins_match:="config_path:=$RUN/openvins/estimator_config.yaml" \
-    -p test_fault_after_nav_s:="${TEST_FAULT_S:--1.0}" -p test_fault_after_start_s:="${TEST_MAP_FAULT_S:--1.0}"
+    -p test_fault_after_nav_s:="${TEST_FAULT_S:--1.0}" -p test_fault_after_start_s:="${TEST_MAP_FAULT_S:--1.0}" \
+    -p start_unanchored:="$([[ -n "$MAP_LOAD" ]] && echo true || echo false)"
   DRIVE_CMD=/cmd_vel_safe
 fi
 
+if [[ -z "$MAP_LOAD" ]]; then
 # --- 暖機（WARMUP=1，需要 RELOC=1）--------------------------------------------
 # 第一段 VIO 的加速度計 bias 從 0 開始（靜止初始化看不到水平 bias），建圖圈前段漂移大、迴環修正依距離比例分配也修不好
 # （23 次中 3 次 > 0.6 m，b11_gt4 1.39 m）。先在出發角繞一個小三角形讓 VIO 估出 bias，對起點關鍵幀做迴環修正，
@@ -290,6 +301,20 @@ if [[ "$FREEZE_MAP" != 0 ]]; then
   # 導航中不再改寫地圖：定位有誤差時會在錯的位置畫出假障礙物（更新紀錄 029）；即時障礙物由 costmap 的障礙層負責。
   # FREEZE_MAP=2 只鎖建圖圈已知的格子，內部 unknown 的格子照常補（更新紀錄 041）
   srv_call /live_mapper/freeze std_srvs/srv/SetBool "{data: true}" | tail -1
+fi
+
+else
+  # 載入地圖包（099）：vio_guard 在 VIO 起來後走一次恢復，relocalizer 比對載入的關鍵幀錨定；錨定前不導航
+  echo "載入地圖包 $MAP_LOAD，等開機定位：$(date +%T)"
+  t_boot=$(date +%s)
+  for _ in $(seq 1 "${BOOT_TIMEOUT_S:-600}"); do grep -q "發布新錨點" "$RUN/reloc.log" 2>/dev/null && break; sleep 1; done
+  if grep -q "發布新錨點" "$RUN/reloc.log"; then
+    echo "{\"boot_anchor_wall_s\": $(( $(date +%s) - t_boot ))}" > "$RUN/boot_localize.json"
+    echo "開機定位完成（$(( $(date +%s) - t_boot )) s）：$(grep -m1 "發布新錨點" "$RUN/reloc.log" | grep -o "發布新錨點.*")"
+    sleep 3   # 等 tf_bridge 套用、vio_guard 回到 ok
+  else
+    echo "{\"boot_anchor_wall_s\": null}" > "$RUN/boot_localize.json"; echo "開機定位逾時" >&2
+  fi
 fi
 
 # --- Nav2 導航 --------------------------------------------------------------

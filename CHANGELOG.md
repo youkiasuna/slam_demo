@@ -4,6 +4,7 @@
 
 | 日期 | 編號 | 摘要 | 完整紀錄 |
 | --- | --- | --- | --- |
+| 2026-12-08 | 099 | 地圖包存檔／載入、開機自動定位（模擬）：relocalizer 存 `keyframes.pkl`、live_mapper 存 `map.npz`；載入後 vio_guard `start_unanchored` 觸發一次恢復，第一次恢復不用先驗、只比對關鍵幀；run_nav_sim 的 `MAP_SAVE` / `MAP_LOAD` / `SPAWN_XY_YAW`、generate_world `--spawn-xy-yaw`、`tools/eval_map_pose.py`。種子 42 換出發點載入：44 s 錨定，錨定後誤差 0.128 m / 0.63°，4 個目標都到（0.145、0.269、0.055、0.117 m）。只測一個出發點，實車未接 | [099](docs/updates/2026-12-08_099_地圖包存檔載入_開機自動定位.md) |
 | 2026-12-08 | 098 | 實車流程不接硬體重播：`tools/replay_real.py`（bag 的影像、camera_info、IMU、遙控指令照錄影節奏、時間戳換成現在重發）、run_real 的 `REPLAY_BAG` / `REPLAY_UNTIL` / `REPLAY_ENTER_AT`。重播 full093：建圖圈 34.7 m 沒失效、迴環 0.48 m；實際載入 max_angular_accel 20、yaw 6.28、allow_unknown false、teleop_topic /cmd_vel_teleop；遙控經 vio_guard 轉發、失效後 Nav2 指令不再到 /cmd_vel；路線 100% 走已知空地。車不會照指令動，導航本身驗證不了 | [098](docs/updates/2026-12-08_098_實車流程不接硬體重播.md) |
 | 2026-12-08 | 097 | 實車導航改回和模擬一樣：預設不穿越未知區（`ALLOW_UNKNOWN`，預設 0）、不要求終點朝向（`GOAL_YAW_TOL`，預設不設）。060 起實車是 allow_unknown true、0.15 rad，full093 第 1 個目標穿未知區繞進死角（095），第 5 次失效在到達後轉向終點朝向時（096）。bash -n 與預設 nav2_params 檢查通過；實車未驗證 | [097](docs/updates/2026-12-08_097_實車導航不穿越未知區_不要求終點朝向.md) |
 | 2026-12-08 | 096 | 查 095 到達時原地轉 1.02 rad/s 的來源：不是激勵，是 RPP `rotateToHeading` 把輸出夾在 odom 角速度 ±`max_angular_accel`×0.05（±0.1）；實車轉得比指令快（原地轉實際/指令 1.46–1.80），指令一路被拉高（0.77 → 1.07 → 1.38）。full093 原地轉 18% 超過 0.8、最大 2.02；第 2、5 次失效前都有 > 1.1 的段落。run_real 把 RPP `max_angular_accel` 改成 `RPP_ANG_ACCEL`（預設 20），模擬不變。模型：2.0 時 1 s 到 1.41（實車 1.38–1.47），20 時固定 0.60。實車未驗證 | [096](docs/updates/2026-12-08_096_實車原地轉越轉越快.md) |

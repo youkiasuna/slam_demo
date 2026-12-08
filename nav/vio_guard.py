@@ -483,6 +483,7 @@ class VioGuard(Node):
         # 遙控指令的 topic（094）：manual 恢復時只轉發這裡的指令。Nav2 也發 /cmd_vel_safe，12-08 full093 恢復中被當成遙控、
         # 用錯的定位開了約 100 s 撞到東西；平常兩邊都轉發
         self.declare_parameter("teleop_topic", "/cmd_vel_teleop")
+        self.declare_parameter("start_unanchored", False)   # 099：載入地圖包開機，VIO 起來後先走一次恢復來錨定
         # 原地掃描前要求車身旋轉半徑（矩形半對角線 0.27 m）+ 餘量內沒有障礙物。掃描指令直接發 /cmd_vel、不經過
         # collision monitor：b16/b17 換場景的接觸樣本大多（215/329、625/670、100/100）發生在恢復期間（更新紀錄 024）
         self.declare_parameter("scan_clearance_m", 0.32)
@@ -510,6 +511,7 @@ class VioGuard(Node):
         self.stale_s, self.match, self.grace = g("stale_s"), g("openvins_match"), g("startup_grace_s")
         self.mismatch_grace = g("mismatch_grace_s")
         self.first_vio = None   # 第一筆 VIO 位姿的時間（detection_active）
+        self.start_unanchored = bool(g("start_unanchored"))
         self.startup_gap_m = g("startup_gap_m")
         self.dead_reckoning = CommandDeadReckoning()
         self.startup_gap = 0.0   # 起步時偵測到的位移差（> startup_gap_m 時下一個 tick 判定失效）
@@ -737,6 +739,12 @@ class VioGuard(Node):
             return
         # 建圖圈的強制失效不受起步寬限期（startup_grace_s）限制：要能重現出發後 1 m 內就失效、回滾後只剩起點關鍵幀的情況
         # （088；≥ 寬限期的設定和之前一樣）
+        if self.start_unanchored and self.first_vio is not None and t - self.first_vio >= 2.0:
+            # 載入地圖包開機（099）：VIO 起來 2 s 後走一次失效恢復（重啟 OpenVINS、relocalizer 全域重新定位），
+            # 錨定前車子不接受導航指令；實車 manual 由人慢慢開、模擬 scan 原地掃描
+            self.start_unanchored = False
+            self.trigger("載入地圖包：開機定位")
+            return
         if self.test_fault_start >= 0 and t - self.started >= self.test_fault_start:
             self.test_fault_start = -1.0
             self.trigger("測試用強制失效（建圖圈）")

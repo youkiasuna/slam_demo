@@ -308,6 +308,12 @@ class LiveMapper(Node):
         self.nav_field_t = -math.inf
         self.create_subscription(PoseStamped, "/reloc/correction", self.on_correction, 10, callback_group=map_group)
 
+        # 地圖包（099）：map_save = 凍結時把 log-odds 存到這個 .npz；map_load = 開機讀入、直接凍結（不跑建圖圈、不記錄）
+        self.map_save = self.declare_parameter("map_save", "").value
+        self.map_load = self.declare_parameter("map_load", "").value
+        if self.map_load:
+            self.load_map_package(self.map_load)
+
     def on_info(self, msg: CameraInfo) -> None:
         if self.intrinsics is None:
             self.intrinsics = (msg.k[0], msg.k[4], msg.k[2], msg.k[5])
@@ -613,8 +619,28 @@ class LiveMapper(Node):
         self.get_logger().info(response.message)
         return response
 
+    def load_map_package(self, path: str) -> None:
+        z = np.load(path)
+        spec = (float(z["resolution"]), tuple(float(v) for v in z["origin_xy"]), tuple(int(v) for v in z["size_xy"]))
+        here = (self.spec.resolution, tuple(float(v) for v in self.spec.origin_xy), tuple(int(v) for v in self.spec.size_xy))
+        if spec != here:
+            raise RuntimeError(f"地圖包 {path} 的格子設定 {spec} 和這次的 {here} 不同（MAP_SIZE_M 要一樣）")
+        self.mapper.logodds = z["logodds"].astype(np.float32)
+        self.mapper.frames = int(z["frames"])
+        self.record, self.recording = [], False
+        self.anchored = False   # 開機定位（vio_guard start_unanchored）錨定前位姿是假的，不整合
+        self.get_logger().info(f"載入地圖包 {path}（{self.mapper.frames} 張深度建成），直接凍結")
+        self.on_freeze(SetBool.Request(data=True), SetBool.Response())
+
+    def save_map_package(self, path: str) -> None:
+        np.savez(path, logodds=self.mapper.logodds, frames=self.mapper.frames, resolution=self.spec.resolution,
+                 origin_xy=np.array(self.spec.origin_xy, float), size_xy=np.array(self.spec.size_xy, int))
+        self.get_logger().info(f"地圖包：地圖存到 {path}")
+
     def on_freeze(self, request, response):
         response.success = True
+        if request.data and self.map_save and not self.map_load:
+            self.save_map_package(self.map_save)
         if request.data and self.scan_mode:
             # 掃描比對的參考：只用建圖圈的 occupied 格（導航中補畫的格子不算，見檔頭）
             p = self.mapper.params

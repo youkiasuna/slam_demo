@@ -567,6 +567,10 @@ class Relocalizer(Node):
         p("scan_recover_min_turn_deg", 10.0) # 一致的幾次之間相機至少轉這麼多（不同視角才算獨立）
         p("scan_recover_orb_veto_m", 0.3)    # 和一致的 ORB 單張錨點差這麼多就不發布
         p("keyframe_dump", "")
+        # 地圖包（099）：map_save = 開始定位（localize true，迴環修正後）時把關鍵幀存到這個檔；map_load = 開機讀入關鍵幀，
+        # 不跑建圖圈、直接定位模式，等 vio_guard 的開機恢復（start_unanchored）觸發全域重新定位來錨定
+        p("map_save", "")
+        p("map_load", "")
         p("loop_posegraph", False)       # 迴環修正用位姿圖優化（nav/posegraph.py，更新紀錄 050），否則照距離線性分攤           # 迴環修正時把建圖圈關鍵幀存到這個檔（離線分析）     # 累積最近幾張深度一起比對（全域重新定位每秒一張）
         p("scan_recover_agree_m", 0.06)
         p("scan_recover_agree_deg", 2.0)
@@ -598,7 +602,7 @@ class Relocalizer(Node):
                                       "keyframe_warmup_s", "global_period_s", "mv_relax_s", "anchor_votes", "anchor_window_s", "view_max_shift_m", "chain_min_sessions", "chain_max_spread_m", "chain_view_min_inliers", "chain_fallback_s", "fallback_views", "view_min_inliers", "mv_min_inliers",
                                       "scan_anchor", "scan_min_points", "scan_confirm_ratio", "scan_confirm_m", "scan_confirm_deg",
                                       "scan_reject_ratio", "scan_max_sigma_m", "scan_doubt_m", "scan_recover_shift_m", "scan_recover_deg",
-                                      "scan_recover_min_drop", "scan_recover_n", "scan_recover_frames", "keyframe_dump", "scan_recover_min_points", "scan_recover_ratio",
+                                      "scan_recover_min_drop", "scan_recover_n", "scan_recover_frames", "keyframe_dump", "map_save", "map_load", "scan_recover_min_points", "scan_recover_ratio",
                                       "scan_recover_edge", "scan_recover_min_turn_deg", "scan_recover_orb_veto_m", "loop_posegraph", "scan_recover_agree_m",
                                       "scan_recover_agree_deg",
                                       "mv_min_spread_deg", "mv_max_rms_px", "mv_max_sigma_m", "mv_max_sigma_deg", "mv_narrow_max_sigma_m", "anchor_free_radius_m", "corr_free_radius_m",
@@ -684,10 +688,40 @@ class Relocalizer(Node):
         self.scan_anchors: list[np.ndarray] = []
         self.scan_headings: list[float] = []
         self.recover_pts: list[np.ndarray] = []   # 掃描恢復累積的障礙點（這段 VIO 的 odom 座標）
+        self.boot_unanchored = False   # 載入地圖包開機、還沒錨定過（第一次 reset 沒有失效前的位姿可參考）
+        if self.cfg["map_load"]:
+            self.load_map_package(self.cfg["map_load"])
+
+    def load_map_package(self, path: str) -> None:
+        import pickle
+        with open(path, "rb") as f:
+            data = pickle.load(f)
+        self.keyframes = [Keyframe(**d) for d in data["keyframes"]]
+        self.localizing = True
+        self.boot_unanchored = True
+        self.get_logger().info(f"載入地圖包 {path}：關鍵幀 {len(self.keyframes)} 個，定位模式，等開機恢復觸發全域重新定位")
+
+    def save_map_package(self, path: str) -> None:
+        import pickle
+        kfs = [dataclasses.asdict(kf) for kf in self.keyframes if not kf.nav]
+        try:
+            with open(path, "wb") as f:
+                pickle.dump({"keyframes": kfs, "intr": self.intr, "version": 1}, f)
+            self.get_logger().info(f"地圖包：關鍵幀 {len(kfs)} 個存到 {path}")
+        except OSError as e:
+            self.get_logger().error(f"地圖包存不了 {path}：{e}")
+
+    def build_lap_field(self) -> None:
+        grid, origin, res = self.map
+        self.lap_field = LikelihoodField(grid == 100, GridSpec(res, origin, (grid.shape[1], grid.shape[0])),
+                                         self.scan_params.sigma, grid != -1)
+        self.get_logger().info(f"掃描確認錨點：建圖圈 occupied {int((grid == 100).sum())} 格")
 
     def on_map(self, msg: OccupancyGrid) -> None:
         self.map = (np.array(msg.data, np.int8).reshape(msg.info.height, msg.info.width),
                     (msg.info.origin.position.x, msg.info.origin.position.y), msg.info.resolution)
+        if self.cfg["map_load"] and self.lap_field is None and self.cfg["scan_anchor"]:
+            self.build_lap_field()   # 載入的地圖（live_mapper map_load）就是建圖圈的結果
 
     def on_close_loop(self, _request, response):
         self.loop_mode, self.loop_votes = True, []
@@ -719,10 +753,9 @@ class Relocalizer(Node):
         self.localizing = bool(request.data)
         if self.localizing and self.cfg["scan_anchor"] and self.map is not None:
             # 這時 /map 是建圖圈（迴環重建後）的結果；之後導航中補畫的格子不用（見 mapping/scan_match.py）
-            grid, origin, res = self.map
-            self.lap_field = LikelihoodField(grid == 100, GridSpec(res, origin, (grid.shape[1], grid.shape[0])),
-                                             self.scan_params.sigma, grid != -1)
-            self.get_logger().info(f"掃描確認錨點：建圖圈 occupied {int((grid == 100).sum())} 格")
+            self.build_lap_field()
+        if self.localizing and self.cfg["map_save"]:
+            self.save_map_package(self.cfg["map_save"])
         response.success = True
         response.message = f"{'定位' if self.localizing else '建圖'}模式，關鍵幀 {len(self.keyframes)} 個"
         self.get_logger().info(response.message)
@@ -757,7 +790,8 @@ class Relocalizer(Node):
         chained = self.global_mode
         # 朝向先驗（HeadingPrior）：失效前 1 s 的地圖朝向，與同一時刻舊 VIO 的朝向對應，之後轉的角度由 odom 累加
         trusted = None
-        if not self.global_mode:
+        boot = self.boot_unanchored
+        if not self.global_mode and not boot:
             entry = next(((t, pose) for t, pose in reversed(self.pose_hist) if t <= now_s - 1.0), None)
             ref = trusted_pose(self.yaw_hist, entry[0]) if entry is not None else None
             trusted = (cam_heading(entry[1]), ref) if ref is not None else None
@@ -789,6 +823,13 @@ class Relocalizer(Node):
                                    f"建圖圈距離退回 {self.traveled:.1f} m")
         self.scan_anchors, self.scan_headings = [], []
         self.recover_pts = []   # 新的 VIO 是新的 odom 座標，舊的累積點不能用
+        if boot:
+            # 載入地圖包開機的第一次恢復：錨定前的 map 位姿是 tf_bridge 隨便給的出發點，不能當朝向先驗、掃描初值或接續
+            self.boot_unanchored = False
+            self.fallback_pose = None
+            self.scan_prior_xy = None
+            self.get_logger().info("開機定位：沒有失效前的位姿可參考，只靠比對載入的關鍵幀錨定")
+            return
         if self.localizing and not chained and self.pose_hist and self.t_base_cam is not None:
             # 連續重啟時保留第一次失效的：恢復期間車子停著或原地轉，pose_hist 也不再更新
             self.scan_prior_xy = (self.pose_hist[-1][1] @ np.linalg.inv(self.t_base_cam))[:2, 3].copy()
@@ -1188,6 +1229,8 @@ class Relocalizer(Node):
                 if sum(self.global_stats.values()) % 10 == 0:
                     self.get_logger().info(f"全域重新定位嘗試統計：{dict(self.global_stats)}")
             return
+        if getattr(self, "boot_unanchored", False):
+            return   # 載入地圖包開機、vio_guard 還沒觸發開機恢復：map 位姿是假的，不做一般重新定位、不存關鍵幀
         if not self.localizing and now < self.settle_until:
             self.depth_stats["等錨點生效"] += 1   # 建圖圈剛重新錨定（publish_anchor）：不存關鍵幀、不累計距離
             return
