@@ -1144,3 +1144,16 @@ def test_goal_marker_snaps_blocked_goal_to_nearest_free_cell():
     grid[:, :17] = -1
     assert gm.snap_goal(grid, (0.0, 0.0), 0.05, 1.2, 1.0) is None          # 旁邊只有未知格，不移過去
     assert gm.snap_goal(grid, (0.0, 0.0), 0.05, 0.3, 1.0) == (0.3, 1.0, 0.0)   # 目標本身在未知區可以
+
+
+def test_manual_recovery_holds_still_until_vio_back_then_forwards_capped_teleop():
+    """090：recovery_motion=manual 時 VIO 沒回來就停車、不轉；回來 release_s 後才轉發遙控，限速，指令太舊就停。"""
+    from nav.vio_guard import manual_recovery_command
+    op = (99.9, 0.25, 0.8)   # 遙控全速前進＋轉彎
+    args = (2.0, op, 0.5, 0.12, 0.5)
+    assert manual_recovery_command(100.0, None, *args) == (0.0, 0.0)          # VIO 還沒回來
+    assert manual_recovery_command(100.0, 99.0, *args) == (0.0, 0.0)          # 回來才 1 s
+    assert manual_recovery_command(100.0, 97.0, *args) == (0.12, 0.5)         # 放行、限速
+    assert manual_recovery_command(100.0, 97.0, 2.0, (99.0, 0.25, 0.8), 0.5, 0.12, 0.5) == (0.0, 0.0)   # 指令 1 s 前，太舊
+    assert manual_recovery_command(100.0, 97.0, 2.0, None, 0.5, 0.12, 0.5) == (0.0, 0.0)                # 沒有遙控
+    assert manual_recovery_command(100.0, 97.0, 2.0, (99.9, -0.05, -0.2), 0.5, 0.12, 0.5) == (-0.05, -0.2)  # 倒退、反轉不變

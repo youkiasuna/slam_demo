@@ -12,6 +12,8 @@
 #   FAKE_ESP32=1 RECORD_ONLY=1 ...                                      # 沒有硬體：假 ESP32（手機那邊用 tools/phone_e2e_check.py 模擬）
 # 環境變數：ESP32_IP FAKE_ESP32 PHONE_PORT（8443）CAR（hw/car.yaml）RUN_NAME RECORD_ONLY VIEW（1：開 RViz，預設 1）
 #   RELOC LOOP LOOP_PG SCAN_MATCH EXCITE（預設都 1 / 2，和模擬的 b59 設定相同）TOPIC_TIMEOUT（等手機連線的秒數，預設 180）
+#   RECOVERY_MOTION（090，預設 manual）：VIO 失效時 vio_guard 停車等重新初始化、VIO 回來後才轉發遙控（限速），不自動原地掃描；
+#     scan = 模擬的自動原地掃描（12-08 實車上轉圈時 OpenVINS 初始化不了）
 #   GUARD（預設 1；0 = 不用 nav/vio_guard.py，指令直接轉給馬達，見 nav/cmd_passthrough.py，072）
 #   AUTO（只錄影模式用，預設 0；1 = 同時開自動駕駛 drive/auto_drive.py，從遙控網頁按「開始自動駕駛」，073）
 #     AUTO_V（直走速度，預設 0.15 m/s）AUTO_MAX_S（一次最多幾秒，預設 30）AUTO_POLICY（模型，預設 outputs/policy/bc_v2/best.pt）
@@ -153,7 +155,7 @@ fi
 start pose_logger.log python tools/pose_logger.py --topic /slam/odom --type odometry --out "$RUN/slam_base.tum" --stats "$RUN/pose_logger.json"
 if [[ "${GUARD:-1}" == 1 ]]; then
   start vio_guard.log python nav/vio_guard.py --ros-args -p use_sim_time:=false \
-    -p openvins_match:="config_path:=$RUN/openvins/estimator_config.yaml"
+    -p openvins_match:="config_path:=$RUN/openvins/estimator_config.yaml" -p recovery_motion:="${RECOVERY_MOTION:-manual}"
 else
   # GUARD=0（072）：不經過 vio_guard，遙控 / Nav2 指令直接給馬達；VIO 失效時不會停車、不會自己原地掃描，要有人看著
   start vio_guard.log python nav/cmd_passthrough.py
@@ -168,6 +170,7 @@ fi
 # --- 建圖圈（人工遙控）-------------------------------------------------------
 echo
 echo "建圖圈：車子靜止 2 秒讓 VIO 初始化後，另開終端遙控（pixi run env ROS_DOMAIN_ID=$ROS_DOMAIN_ID python hw/teleop_key.py；或 hw/teleop_web.py）"
+echo "  遙控要發 /cmd_vel_safe（兩個遙控程式的預設，不要加 --topic /cmd_vel：那會繞過 vio_guard，090）"
 echo "  慢慢沿房間繞一圈（不要原地快轉），回到出發點、朝出發時的方向停好，再回到這裡按 Enter"
 echo "  （沒回到出發點也可以：途中經過走過的地方時找到的迴環會在按 Enter 約 6 秒後用上，更新紀錄 081）"
 read -r _

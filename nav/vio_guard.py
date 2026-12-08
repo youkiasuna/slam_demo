@@ -154,6 +154,16 @@ def recovery_turn(t: float, recover_started: float, vio_back: float | None, blin
     return 0.0
 
 
+def manual_recovery_command(t: float, vio_back: float | None, release_s: float, op: tuple[float, float, float] | None,
+                            stale_s: float, max_v: float, max_w: float) -> tuple[float, float]:
+    """recovery_motion=manual（實車，090）的恢復指令 (v, w)：VIO 回來 release_s 秒前一律停車（靜止初始化要車子不動，
+    12-08 實車 VIO 沒回來時原地掃描、OpenVINS 一直初始化不了）；之後才轉發遙控指令 op = (時間, v, w)，限速 max_v / max_w，
+    超過 stale_s 沒有新指令就停。"""
+    if vio_back is None or t - vio_back < release_s or op is None or t - op[0] > stale_s:
+        return 0.0, 0.0
+    return max(-max_v, min(max_v, op[1])), max(-max_w, min(max_w, op[2]))
+
+
 def detection_active(t: float, started: float, first_vio: float | None, grace_s: float,
                      mismatch_grace_s: float) -> tuple[bool, bool]:
     """回傳 (速度不符偵測開啟, 其他偵測開啟)。原本全部偵測都在節點啟動後 grace_s 秒才開，但 017 起建圖圈也要監測，
@@ -464,6 +474,12 @@ class VioGuard(Node):
         self.declare_parameter("scan_pause_s", 2.5)
         self.declare_parameter("scan_steps", 12)
         self.declare_parameter("blind_scan_after_s", 15.0)   # 重啟後這麼久 VIO 還沒輸出就直接掃描
+        # 恢復時怎麼動（090）：scan = 自動原地掃描（模擬，預設）；manual = 不自動動，VIO 回來 manual_release_s 後才轉發遙控指令
+        # （限速 manual_max_v / manual_max_w），由人慢慢開去重新錨定。實車原地轉時 OpenVINS 初始化不了（12-08 兩次叫停）
+        self.declare_parameter("recovery_motion", "scan")
+        self.declare_parameter("manual_release_s", 2.0)
+        self.declare_parameter("manual_max_v", 0.12)
+        self.declare_parameter("manual_max_w", 0.5)
         # 原地掃描前要求車身旋轉半徑（矩形半對角線 0.27 m）+ 餘量內沒有障礙物。掃描指令直接發 /cmd_vel、不經過
         # collision monitor：b16/b17 換場景的接觸樣本大多（215/329、625/670、100/100）發生在恢復期間（更新紀錄 024）
         self.declare_parameter("scan_clearance_m", 0.32)
@@ -497,6 +513,12 @@ class VioGuard(Node):
         self.recover_timeout = g("recover_timeout_s")
         self.scan = (g("scan_after_s"), g("scan_turn_s"), g("scan_pause_s"), int(g("scan_steps")), g("scan_rate"))
         self.blind_scan_after = g("blind_scan_after_s")
+        self.recovery_motion = g("recovery_motion")
+        if self.recovery_motion not in ("scan", "manual"):
+            raise ValueError(f"recovery_motion 要是 scan 或 manual：{self.recovery_motion}")
+        self.manual = (g("manual_release_s"), g("manual_max_v"), g("manual_max_w"))
+        self.op_cmd: tuple[float, float, float] | None = None   # manual 恢復時最後一筆遙控指令 (時間, v, w)
+        self.manual_logged = False
         self.scan_clearance = g("scan_clearance_m")
         self.backup_m = g("backup_m")
         self.backup_window = None   # (開始, 結束) 時間；None 表示不倒退
@@ -628,6 +650,9 @@ class VioGuard(Node):
         self.goal_active = active
 
     def on_cmd(self, msg: Twist) -> None:
+        if self.state == "recovering" and self.recovery_motion == "manual":
+            self.op_cmd = (self.now(), msg.linear.x, msg.angular.z)
+            return
         if self.state != "ok" or self.escape_until is not None:
             return   # 恢復期間的指令由 tick 發出（停車或掃描）；倒退脫困時也不轉發 Nav2 的指令
         self.detector.add_cmd(self.now(), abs(msg.linear.x))
@@ -654,6 +679,17 @@ class VioGuard(Node):
         self.state_pub.publish(String(data=self.state))
         if self.state == "recovering" and t - self.recover_started > self.recover_timeout:
             self.trigger(f"{self.recover_timeout:.0f} 秒內沒有重新錨定")
+            return
+        if self.state == "recovering" and self.recovery_motion == "manual":
+            # 人會開車去找錨點，不做「恢復中沒平移卻漂了」的檢查、不倒退、不掃描
+            release_s, max_v, max_w = self.manual
+            v, w = manual_recovery_command(t, self.vio_back, release_s, self.op_cmd, 0.5, max_v, max_w)
+            if self.vio_back is not None and t - self.vio_back >= release_s and not self.manual_logged:
+                self.manual_logged = True
+                self.get_logger().warn(f"VIO 已回來：恢復遙控（限速 {max_v:.2f} m/s、{max_w:.1f} rad/s），請慢慢開回走過的地方讓它重新錨定")
+            cmd = Twist()
+            cmd.linear.x, cmd.angular.z = v, w
+            self.send(cmd)
             return
         if self.state == "recovering" and self.drifted > 0.0:
             self.trigger(f"恢復中車子沒有平移，新的 VIO 位置卻漂了 {self.drifted:.2f} m")
@@ -740,6 +776,10 @@ class VioGuard(Node):
         self.recover_started = self.now()
         self.vio_back = None
         self.blind_logged = False
+        self.op_cmd = None
+        self.manual_logged = False
+        if self.recovery_motion == "manual":
+            self.get_logger().warn("recovery_motion=manual：停車等 VIO 重新初始化，期間不接受遙控、請不要碰車")
         self.drift_latch.on = False
         self.escape_until = None
         self.wedge.reset()
