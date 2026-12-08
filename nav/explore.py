@@ -132,8 +132,9 @@ def main() -> int:
     parser.add_argument("--spin-rate", type=float, default=0.4, help="原地轉的角速度（rad/s，同 045 建圖圈角落轉圈）")
     parser.add_argument("--spin-clear", type=float, default=0.32, help="local costmap 這個半徑內有致命格就不轉（車角半徑約 0.27 m）")
     parser.add_argument("--wall-time", action="store_true", help="實車：用系統時間（沒有 /clock）")
-    parser.add_argument("--view-clear", type=float, default=0.35,
-                        help="視點離地圖上 occupied / unknown 至少這麼遠（m）；實車 run_real 用 0.5（102：模擬 explore102b 第 4 個視點旁的障礙物距車身 0.04 m）")
+    parser.add_argument("--view-clear", type=float, default=0.5,
+                        help="視點離地圖上 occupied / unknown 至少這麼遠（m）。103：0.35 時 explore102b 第 4 個視點離真實障礙物面只有 0.30 m，"
+                             "車角半徑 0.264 m，VIO 尺度塌縮多衝 0.1 m 後原地轉就擦到；模擬與實車都用 0.5")
     args = parser.parse_args()
     rclpy.init()
     node = GoalRunner(sim_time=not args.wall_time)

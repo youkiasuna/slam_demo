@@ -4,6 +4,7 @@
 
 | 日期 | 編號 | 摘要 | 完整紀錄 |
 | --- | --- | --- | --- |
+| 2026-12-08 | 103 | 查 102 探索擦撞：視點 view-clear 0.35 m 離真實障礙物面只有 0.30 m（車角半徑 0.264 m），VIO 尺度塌縮多衝 0.1 m 後原地轉就擦到 → 預設改 0.5 m；模擬 1 次 6 個視點全到、unknown 11.6k → 7.2k、無碰撞。eval_map_pose 補上 /reloc/correction（099、100 錨定 3 s 後的誤差數字已更正） | [103](docs/updates/2026-12-08_103_探索擦撞原因_視點離障礙物0.5m.md) |
 | 2026-12-08 | 102 | 實車補死角探索（保守版）：run_real `EXPLORE=1`（Nav2 起來後先探索、只走已知空地、到視點慢轉一圈，再鎖地圖）；explore.py `--wall-time`、原地轉改看 TF 轉滿 360°（實車轉速是指令 1.46–1.8 倍）、結束改回原本的 allow_unknown、`--view-clear`；GoalRunner 可用系統時間。模擬 2 次：unknown 約 11.5k → 7.3k 格、8 個目標全到，其中 1 次往第 4 個視點時 VIO 失效 2 次、擦撞（−0.006 m）。重播確認接線與流程階段。實車未測 | [102](docs/updates/2026-12-08_102_實車補死角探索.md) |
 | 2026-12-08 | 101 | 遙控網頁加地圖導航儀表板：`hw/nav_dashboard.py`（/map 轉 PNG、map→base_link 位姿、/plan、vio_guard 狀態、流程階段；點地圖目標發 /sim/goal_arrow 給 goal_marker）、網頁「導航」卡片、`tools/app_phase.py`、run_real 寫流程階段並可用網頁「建圖圈完成」取代 Enter。重播 full093 端到端：階段 mapping→loop_closing→navigating、網頁結束建圖圈、網頁目標規劃出到點的路線。網頁畫面沒有截圖驗證 | [101](docs/updates/2026-12-08_101_遙控網頁加地圖導航儀表板.md) |
 | 2026-12-08 | 100 | 實車接地圖包、開機定位不重啟 OpenVINS：run_real `MAP_SAVE` / `MAP_LOAD`（大小取自 map.npz，錨定前不開 Nav2）；vio_guard 開機只停車、發 reset，錨定前不套 120 s 逾時；relocalizer 開機時現有 VIO 直接可用，窄視角在平移 ≥ 0.5 m 且深度符合時可接受。重播 full093：099 的做法 600 s 沒錨定，改後開機觸發 24 s 錨定，和關鍵幀差 0.014 m / 0.41°（同一份影像，最好情況）；模擬 2 個出生點 41 s、22 s 錨定，誤差 0.19 / 0.15 m，8 個目標全到 | [100](docs/updates/2026-12-08_100_實車接地圖包_開機定位不重啟VIO.md) |
