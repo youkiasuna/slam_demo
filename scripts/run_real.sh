@@ -15,6 +15,8 @@
 #   GUARD（預設 1；0 = 不用 nav/vio_guard.py，指令直接轉給馬達，見 nav/cmd_passthrough.py，072）
 #   AUTO（只錄影模式用，預設 0；1 = 同時開自動駕駛 drive/auto_drive.py，從遙控網頁按「開始自動駕駛」，073）
 #     AUTO_V（直走速度，預設 0.15 m/s）AUTO_MAX_S（一次最多幾秒，預設 30）AUTO_POLICY（模型，預設 outputs/policy/bc_v2/best.pt）
+#   DEPTH_SCALE（089，預設 raw；vio / floor）深度比例來源；MAP_MAX_RANGE（089，預設 1.5 m）建圖用的深度最大距離
+#     （12-08 同一條軌跡比較：DA3 原始 1.5 m 時走過的格被標障礙 0%，2.5 m 3.5%、4 m 6.3%）
 #   FLOOR（完整模式用，預設 0；1 = 地板視覺里程 tools/floor_odom.py 當輪速計給 OpenVINS（use_wheel、配對 0.12 s，075），
 #     另開平面 EKF tools/planar_ekf.py 發 /floor_ekf/odom 並存 floor_ekf.tum（只記錄、不給 Nav2，076）；不能和編碼器同時開）
 set -euo pipefail
@@ -127,13 +129,21 @@ fi
 start tf_bridge.log python nav/slam_tf_bridge.py --ros-args -p use_sim_time:=false \
   -p imu_xyz_in_base:="[$(jget "m['imu']['xyz_in_base']" | tr ' ' ',')]" -p start_xy_yaw:="[0.0, 0.0, 0.0]" \
   -p base_height_m:="$(jget "m['base_height']")"
+# 深度比例（089）：raw = 模型輸出的公尺深度直接用（預設）；vio = 用 VIO 特徵點校正（089 前的做法）；floor = 地板逆深度校正。
+# 12-08 貼紙測距：DA3 原始 ±15%；VIO 特徵點比例中位 0.68（VIO 本身尺度 1.04，等於把深度縮小約三成）；地板校正 2 m 外高估 1.5–3 倍
+case "${DEPTH_SCALE:-raw}" in
+  raw)   SCALE_ARGS=(-p rescale:=false) ;;
+  vio)   SCALE_ARGS=(-p rescale:=true) ;;
+  floor) SCALE_ARGS=(-p floor_manifest:="$M") ;;
+  *) echo "DEPTH_SCALE 要是 raw / vio / floor" >&2; exit 2 ;;
+esac
 start depth_node.log env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE \
-  "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python depth/live_depth_node.py --ros-args -p use_sim_time:=false
+  "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python depth/live_depth_node.py --ros-args -p use_sim_time:=false "${SCALE_ARGS[@]}"
 MAP_WRITE=verified; NAV_LAYER=false
 [[ "$SCAN_MATCH" == 2 ]] && { MAP_WRITE=registered_verified; NAV_LAYER=true; }
 start mapper.log python nav/live_mapper.py --ros-args -p use_sim_time:=false -p depth_topic:=/camera/depth_est \
   -p freeze_mode:=known -p scan_match:="$SCAN_MATCH" -p map_write:="$MAP_WRITE" -p scan_nav_layer:="$NAV_LAYER" \
-  -p depth_dump:="$RUN/nav_depth.npz" -p lap_dump:="$RUN/lap_records.npz"
+  -p depth_dump:="$RUN/nav_depth.npz" -p lap_dump:="$RUN/lap_records.npz" -p max_range:="${MAP_MAX_RANGE:-1.5}"
 if [[ "$RELOC" == 1 ]]; then
   start reloc.log env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE \
     "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python nav/relocalizer.py --ros-args -p use_sim_time:=false \

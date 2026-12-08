@@ -6,9 +6,11 @@
 #     bash scripts/offline_map.sh outputs/real/<run> <標籤>
 # 輸出：<run>/offline_map/<標籤>/（map.pgm / map.yaml / map_traj.png、estimate.tum、各節點 log）
 # MAP_SIZE_M（預設 20）、SLAM_DOMAIN_ID（預設 81）、PLAY_RATE（預設 1.0）
-# MAP_MAX_RANGE（080，預設 4.0）：建圖用的深度最大距離（m，nav/live_mapper.py 的 max_range）
+# MAP_MAX_RANGE（080，089 起預設 1.5，和 run_real.sh 相同；之前 4.0）：建圖用的深度最大距離（m，nav/live_mapper.py 的 max_range）
 # FLOOR=1（080）：地板視覺里程 tools/floor_odom.py 當 OpenVINS 輪速計（use_wheel、配對 0.12 s），存 floor_odom.csv
-# DEPTH=da3（080）：深度改用 DA3 Metric Large（GPU；預設 student = outputs/distill/student_real/best.pt）
+# DEPTH（080）：da3（089 起預設，DA3 Metric Large）| student（outputs/distill/student_real/best.pt，089 前的預設）
+# DEPTH_SCALE（089）：raw（預設，模型輸出的公尺深度直接用）| floor（地板逆深度校正，089 前的預設）| vio（VIO 特徵點校正比例）。
+#   12-08 貼紙測距：地板校正遠處爆掉（DA3 2–3 m +145%），DA3 原始 ±15%
 # FULL=1（080）：用 run_real.sh 完整模式的建圖（掃描比對 scan_match 2、只寫對準過的格子）+ nav/relocalizer.py（迴環修正 + 位姿圖），
 #   播完前 CLOSE_BEFORE_S 秒（預設 25；080 是 15，但播放器啟動要幾秒，只剩約 5 s 畫面，081 沒回起點時的備援要 6 s）呼叫 /relocalizer/close_loop，播完等 8 s 讓地圖重建再存
 set -euo pipefail
@@ -35,12 +37,12 @@ cleanup() {
 trap cleanup EXIT
 start() { local log="$1"; shift; setsid "$@" >"$OUT/$log" 2>&1 & PIDS+=("$!"); }
 
-FLOOR="${FLOOR:-0}"; FULL="${FULL:-0}"; MAX_RANGE="${MAP_MAX_RANGE:-4.0}"
+FLOOR="${FLOOR:-0}"; FULL="${FULL:-0}"; MAX_RANGE="${MAP_MAX_RANGE:-1.5}"
 set_args=()
 [[ "$FLOOR" == 1 ]] && set_args+=(--set use_wheel=true --set wheel_window=0.12)
 for kv in ${OV_SET:-}; do set_args+=(--set "$kv"); done
 python tools/make_openvins_config.py --manifest "$MANIFEST" --out "$OUT/config" "${set_args[@]}" >/dev/null
-echo "${OV_SET:-} hints=${OV_HINTS:-none} play=${PLAY_START:-0}+${PLAY_DURATION:-all} manifest=$MANIFEST floor=$FLOOR full=$FULL max_range=$MAX_RANGE depth=${DEPTH:-student} ckpt=${DEPTH_CKPT:-}" > "$OUT/overrides.txt"
+echo "${OV_SET:-} hints=${OV_HINTS:-none} play=${PLAY_START:-0}+${PLAY_DURATION:-all} manifest=$MANIFEST floor=$FLOOR full=$FULL max_range=$MAX_RANGE depth=${DEPTH:-da3} scale=${DEPTH_SCALE:-raw} ckpt=${DEPTH_CKPT:-}" > "$OUT/overrides.txt"
 export OV_BIAS_FILE="$OUT/config/bias.txt"
 jget() { python -c "import json,sys; m=json.load(open('$MANIFEST')); v=eval(sys.argv[1], {}, {'m': m}); print(*v) if isinstance(v, list) else print(v)" "$1"; }
 
@@ -53,10 +55,16 @@ start tf_bridge.log python nav/slam_tf_bridge.py --ros-args -p use_sim_time:=tru
   -p imu_xyz_in_base:="[$(jget "m['imu']['xyz_in_base']" | tr ' ' ',')]" -p start_xy_yaw:="[0.0, 0.0, 0.0]" \
   -p base_height_m:="$(jget "m['base_height']")"
 PIXI="$(command -v pixi || echo "$HOME/.pixi/bin/pixi")"
-DEPTH_ARGS=(-p student_ckpt:="${DEPTH_CKPT:-outputs/distill/student_real/best.pt}"); [[ "${DEPTH:-student}" == da3 ]] && DEPTH_ARGS=(-p student_ckpt:=)
+case "${DEPTH_SCALE:-raw}" in
+  floor) SCALE_ARGS=(-p floor_manifest:="$MANIFEST") ;;
+  raw)   SCALE_ARGS=(-p rescale:=false) ;;
+  vio)   SCALE_ARGS=(-p rescale:=true) ;;
+  *) echo "DEPTH_SCALE 要是 floor / raw / vio" >&2; exit 2 ;;
+esac
+DEPTH_ARGS=(-p student_ckpt:="${DEPTH_CKPT:-outputs/distill/student_real/best.pt}"); [[ "${DEPTH:-da3}" == da3 ]] && DEPTH_ARGS=(-p "student_ckpt:=''")   # 空值要寫成 ''，-p student_ckpt:= 會讓 rcl 解析失敗（089 前 DEPTH=da3 不能用）
 start depth_node.log env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE \
   "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python depth/live_depth_node.py --ros-args -p use_sim_time:=true \
-  "${DEPTH_ARGS[@]}" -p floor_manifest:="$MANIFEST"
+  "${DEPTH_ARGS[@]}" "${SCALE_ARGS[@]}"
 SIZE_M="${MAP_SIZE_M:-20}"
 CELLS="$(python -c "print(int(round($SIZE_M / 0.05)))")"
 HALF="$(python -c "print(-$SIZE_M / 2)")"
