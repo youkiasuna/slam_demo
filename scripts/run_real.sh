@@ -156,7 +156,7 @@ start mapper.log python nav/live_mapper.py --ros-args -p use_sim_time:=false -p 
   -p origin_xy:="[$MAP_HALF, $MAP_HALF]" -p size_xy:="[$MAP_CELLS, $MAP_CELLS]"
 if [[ "$RELOC" == 1 ]]; then
   start reloc.log env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE \
-    "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python nav/relocalizer.py --ros-args -p use_sim_time:=false \
+    "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python nav/relocalizer.py --ros-args -p use_sim_time:=false -p recovery_motion:="${RECOVERY_MOTION:-manual}" \
     -p depth_topic:=/camera/depth_est -p scan_anchor:="$SCAN_MATCH" -p keyframe_dump:="$RUN/lap_keyframes.pkl" \
     -p loop_posegraph:="$([[ "$LOOP_PG" == 1 ]] && echo true || echo false)"
 fi

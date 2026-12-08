@@ -206,30 +206,47 @@ def wrap(a: float) -> float:
     return math.atan2(math.sin(a), math.cos(a))
 
 
-def view_fallback(views, base_xy, max_shift_m: float, agree_m: float, agree_deg: float):
+def view_fallback(views, base_xy, max_shift_m: float | None, agree_m: float, agree_deg: float,
+                  prior_yaw: float | None = None):
     """要用失效前的位姿接續時，改用這段 VIO 的 ORB 單張錨點（更新紀錄 088）。
     接續的位置是回滾截止（判定失效前 rollback_s 秒）時的位置，之後車子又開了幾秒，誤差約為這段距離：
     有建圖圈紀錄的 5 次接續，錨定後地圖偏 0.45–1.16 m（12-04 doubt_a s11 0.73 m，導航第二個目標鎖死）；
     同一段恢復裡的單張錨點彼此差 ≤ 0.04 m，換成它們地圖約偏 0.02–0.30 m。單張錨點湊不成多視角解是因為點數或方向差不夠，不是互相矛盾。
     views 為 global_localize 收集的 (時間, T_odom_cam, 點, 像素, 錨點 T_map_odom, 內點數, base 在 odom 的 xy)。
     只用 base 和現在差不到 max_shift_m 的（車子沒有平移，差了表示 VIO 在漂，同 drifted_views）；
-    取內點合計最多的一群（錨點平移差 ≤ agree_m、航向差 ≤ agree_deg），這群的內點要是其他合計的兩倍以上，回傳 (xy, yaw, 個數, 內點)，否則 None。"""
-    cand = [v for v in views if math.hypot(v[6][0] - base_xy[0], v[6][1] - base_xy[1]) <= max_shift_m]
+    取內點合計最多的一群（錨點平移差 ≤ agree_m），這群的內點要是矛盾視角（離這群 > 2 × agree_m）合計的兩倍以上，
+    回傳 (xy, yaw, 個數, 內點)，否則 None。差 agree_m 到 2 × agree_m 之間的不算支持也不算矛盾。
+    max_shift_m 為 None：車子在恢復中會被遙控開動（vio_guard recovery_motion=manual），位置差不代表漂移，不篩（093）。
+    朝向：有 prior_yaw（朝向先驗換算的錨點航向）就用它，位置用各視角 PnP 的相機在 map 的位置換算；沒有時這群的航向都在
+    agree_deg 內才取平均，否則放棄。12-08 實車：車子停著的 3 s 內三個單張錨點航向就散了 106.6–113.7°，先驗是 105.0°；
+    終點對起點的殘差用單張航向剩 −16°、用先驗剩 −7.5°（外觀迴環邊量到的 VIO 航向漂移 −8.7–+1.9°）（更新紀錄 093）。"""
+    cand = [v for v in views if max_shift_m is None
+            or math.hypot(v[6][0] - base_xy[0], v[6][1] - base_xy[1]) <= max_shift_m]
     if not cand:
         return None
     best = None
     for v in cand:
-        grp = [w for w in cand if math.hypot(w[4][0, 3] - v[4][0, 3], w[4][1, 3] - v[4][1, 3]) <= agree_m
-               and angle_diff_deg(yaw_of(w[4][:3, :3]), yaw_of(v[4][:3, :3])) <= agree_deg]
+        grp = [w for w in cand if math.hypot(w[4][0, 3] - v[4][0, 3], w[4][1, 3] - v[4][1, 3]) <= agree_m]
         n = sum(w[5] for w in grp)
         if best is None or n > best[0]:
             best = (n, grp)
     n, grp = best
-    if n < 2 * (sum(v[5] for v in cand) - n):   # 和其他群差不多時不知道哪個對
+    gxy = np.median(np.array([[w[4][0, 3], w[4][1, 3]] for w in grp]), axis=0)
+    far = sum(v[5] for v in cand if math.hypot(v[4][0, 3] - gxy[0], v[4][1, 3] - gxy[1]) > 2 * agree_m)
+    if n < 2 * far:   # 和矛盾的群差不多時不知道哪個對
         return None
-    xy = np.median(np.array([[w[4][0, 3], w[4][1, 3]] for w in grp]), axis=0)
     yaws = np.array([yaw_of(w[4][:3, :3]) for w in grp])
-    return xy, float(np.angle(np.exp(1j * yaws).mean())), len(grp), n
+    if prior_yaw is None:
+        if max(angle_diff_deg(a, b) for a in yaws for b in yaws) > agree_deg:
+            return None
+        return gxy, float(np.angle(np.exp(1j * yaws).mean())), len(grp), n
+    # 錨點航向換成先驗後，保留各視角 PnP 的相機在 map 的位置：平移 = 相機 map 位置 − R(先驗) · 相機 odom 位置
+    c, s_ = math.cos(prior_yaw), math.sin(prior_yaw)
+    xys = []
+    for w in grp:
+        pm, po = (w[4] @ w[1])[:2, 3], w[1][:2, 3]
+        xys.append((pm[0] - (c * po[0] - s_ * po[1]), pm[1] - (s_ * po[0] + c * po[1])))
+    return np.median(np.array(xys), axis=0), float(prior_yaw), len(grp), n
 
 
 class HeadingPrior:
@@ -518,6 +535,7 @@ class Relocalizer(Node):
         p("chain_max_spread_m", 0.15)
         p("chain_view_min_inliers", 15)  # 這串恢復超過 120 s（已經逾時重啟過）後，單一視角的內點門檻
         p("chain_fallback_s", 360.0)    # 建圖圈的恢復串超過這麼久還錨定不了，就算有其他關鍵幀也接續（更新紀錄 040）
+        p("recovery_motion", "scan")    # vio_guard 的恢復方式；manual 時車子在恢復中會被遙控開動，不用「沒有平移」檢查漂移（093）
         p("fallback_views", 1)          # 1：接續時有一致的 ORB 單張錨點就用它、不用失效前的位姿（view_fallback，088）；0：照舊
         p("view_min_inliers", 20)       # 單一視角 RANSAC 內點至少這麼多才收進多視角估計
         p("mv_min_inliers", 150)        # 多視角估計的對應點總數下限
@@ -618,6 +636,7 @@ class Relocalizer(Node):
         self.heading = HeadingPrior()
         self.yaw_hist: deque[tuple[float, float]] = deque()   # 這段 VIO 最近 15 s 的相機朝向（odom），朝向先驗用
         self.r_base_cam = None
+        self.manual = self.get_parameter("recovery_motion").value == "manual"
         self.t_base_cam = None   # base → 相機（drifted_views 用相機位姿換算 base 位置）
         # 新的 VIO 從哪個時間戳開始有位姿。全域重新定位只能用這之後的影像：舊的 OpenVINS 收到結束訊號後還會再發幾筆位姿，
         # TF 也還留著舊的 odom，之前的影像查到的是舊 VIO（或內插到舊 VIO）的位姿（b21_s3：把舊 VIO 的偏航當成新 VIO 的起點，
@@ -828,8 +847,9 @@ class Relocalizer(Node):
             xy, yaw = fallback_anchor(self.fallback_pose, t_odom_cam, self.t_base_cam, predicted)
             if self.cfg["fallback_views"]:
                 base_now = (t_odom_cam @ np.linalg.inv(self.t_base_cam) if self.t_base_cam is not None else t_odom_cam)[:2, 3]
-                vf = view_fallback(self.views, base_now, self.cfg["view_max_shift_m"], self.cfg["chain_max_spread_m"],
-                                   self.cfg["consistency_deg"])
+                vf = view_fallback(self.views, base_now, None if self.manual else self.cfg["view_max_shift_m"],
+                                   self.cfg["chain_max_spread_m"], self.cfg["consistency_deg"],
+                                   yaw if predicted is not None else None)
                 if vf is not None:
                     vxy, vyaw, k, n = vf
                     # 朝向先驗（陀螺儀推算，準）和單張錨點的朝向差太多時不用，照舊接續
@@ -882,12 +902,16 @@ class Relocalizer(Node):
         t_map_cam = np.linalg.inv(se3(r, tvec[:, 0]))
         anchor = t_map_cam @ np.linalg.inv(t_odom_cam)
         if not plausible_anchor(anchor):
+            # 12-08 實車有 2 次，原因不明：記下傾角、高度、平移（093）
+            tilt = math.degrees(math.acos(float(np.clip(anchor[2, 2], -1.0, 1.0)))) if np.all(np.isfinite(anchor)) else float("nan")
+            self.get_logger().info(f"單張錨點不合理：內點 {len(inliers)}、傾角 {tilt:.1f}°、z {anchor[2, 3]:.2f} m、"
+                                   f"xy ({anchor[0, 3]:.2f}, {anchor[1, 3]:.2f})")
             return "單張錨點不合理"
         anchor4 = se3(rot_z(yaw_of(anchor[:3, :3])), (anchor[0, 3], anchor[1, 3], 0.0))
         now = stamp.sec + stamp.nanosec * 1e-9
         self.views = [v for v in self.views if now - v[0] <= self.cfg["anchor_window_s"]]
         base_xy = (t_odom_cam @ np.linalg.inv(self.t_base_cam) if self.t_base_cam is not None else t_odom_cam)[:2, 3]
-        drop = drifted_views([v[6] for v in self.views], base_xy, self.cfg["view_max_shift_m"])
+        drop = [] if self.manual else drifted_views([v[6] for v in self.views], base_xy, self.cfg["view_max_shift_m"])
         if drop:
             self.get_logger().warn(f"車子沒有平移，VIO 的位置卻和 {len(drop)} 個舊視角差超過 {self.cfg['view_max_shift_m']:.2f} m："
                                    "VIO 在漂，丟掉這些視角")

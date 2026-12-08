@@ -746,11 +746,39 @@ def test_view_fallback_uses_consistent_single_view_anchors():
     assert np.allclose(xy, (-1.97, -2.55)) and k == 3 and n == 100
     # 兩群差不多：不用
     assert view_fallback([view(0.0, 0.0, 0.0, 30), view(1.0, 0.0, 0.0, 31)], (0.0, 0.0), 0.15, 0.15, 3.0) is None
-    # 航向差太多的不算同一群
+    # 位置一致但航向差太多、又沒有朝向先驗：不用
     assert view_fallback([view(0.0, 0.0, 0.0, 30), view(0.0, 0.0, 10.0, 31)], (0.0, 0.0), 0.15, 0.15, 3.0) is None
     # VIO 的 base 位置和現在差太多（VIO 在漂）的視角不用；沒有視角時 None
     assert view_fallback([view(0.0, 0.0, 0.0, 30, base=(0.5, 0.0))], (0.0, 0.0), 0.15, 0.15, 3.0) is None
     assert view_fallback([], (0.0, 0.0), 0.15, 0.15, 3.0) is None
+
+
+def test_view_fallback_manual_recovery_keeps_views_after_driving_and_uses_prior_yaw():
+    """093：12-08 實車 manual 恢復，三個單張錨點收集後車子被開走約 1 m，航向 106.6–113.7° 分成兩群，結果都沒用上。"""
+    from nav.relocalizer import view_fallback
+    from nav.slam_tf_bridge import rot_z, se3
+
+    cam = se3(rot_z(math.radians(-90.0)), (0.1, -0.1, 0.0))   # 相機在 odom 的位姿（視角收集時）
+
+    def view(x, y, yaw_deg, n):
+        return (0.0, cam, None, None, se3(rot_z(math.radians(yaw_deg)), (x, y, 0.0)), n, np.array([0.0, 0.05]))
+
+    views = [view(2.22, 0.31, 113.7, 20), view(2.10, 0.28, 113.3, 23), view(2.07, 0.44, 106.6, 22)]
+    now = (-0.6, -0.85)
+    # 照舊（scan）：車子離視角 > 0.15 m 就全部不用
+    assert view_fallback(views, now, 0.15, 0.15, 3.0, math.radians(105.0)) is None
+    # manual 不篩位置；同一群航向不一致、又沒有先驗：不用
+    assert view_fallback([views[1], view(2.12, 0.30, 106.6, 22)], now, None, 0.15, 3.0) is None
+    # 有先驗：用最大的一群（前兩個，第三個離 0.16–0.20 m、不算矛盾），航向取先驗，相機在 map 的位置保持各視角 PnP 的結果
+    xy, yaw, k, n = view_fallback(views, now, None, 0.15, 3.0, math.radians(105.0))
+    assert k == 2 and n == 43 and abs(math.degrees(yaw) - 105.0) < 1e-9
+    pm = np.median([(v[4] @ cam)[:2, 3] for v in views[:2]], axis=0)
+    assert np.allclose((se3(rot_z(yaw), (xy[0], xy[1], 0.0)) @ cam)[:2, 3], pm, atol=1e-9)
+    # 沒有先驗、航向一致時照舊取平均
+    _, yaw2, _, _ = view_fallback(views[:2], now, None, 0.15, 3.0)
+    assert abs(math.degrees(yaw2) - 113.5) < 0.01
+    # 真的矛盾（離 > 0.3 m）的視角內點多：不用
+    assert view_fallback(views[:2] + [view(3.0, 0.3, 110.0, 30)], now, None, 0.15, 3.0, math.radians(105.0)) is None
 
 
 def test_command_dead_reckoning():
