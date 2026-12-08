@@ -270,6 +270,30 @@ def escape_direction(points, xy, yaw: float, dist: float, came_from_behind: bool
     return direction if sweep_clear(points, xy, yaw, dist, direction) else 0
 
 
+def backoff_plan(points, xy, yaw: float, clear_m: float, max_dist: float = 0.25, step: float = 0.05,
+                 min_gain: float = 0.03) -> tuple[int, float]:
+    """重新錨定後離障礙物太近、原地轉會擦到時，先直線前進或倒退到哪裡（103：explore102b 停在離障礙物面 0.22 m，
+    車角半徑 0.264 m，之後每次原地轉都擦到）。回傳 (方向 1 前進 / −1 倒退 / 0 不動, 距離 m)。
+    選最短、掃過的矩形是空的、移完後離最近致命格 ≥ clear_m 的；都做不到就選讓距離變最大的（至少多 min_gain），否則不動。"""
+    d0 = clearance_from(points, xy)
+    if d0 >= clear_m:
+        return 0, 0.0
+    best, best_c = (0, 0.0), d0 + min_gain
+    n = int(round(max_dist / step))
+    for k in range(1, n + 1):
+        dist = k * step
+        for direction in (-1, 1):
+            if not sweep_clear(points, xy, yaw, dist, direction):
+                continue
+            new = (xy[0] + direction * dist * math.cos(yaw), xy[1] + direction * dist * math.sin(yaw))
+            c = clearance_from(points, new)
+            if c >= clear_m:
+                return direction, dist
+            if c > best_c:
+                best, best_c = (direction, dist), c
+    return best
+
+
 def rear_clear(points, xy, yaw: float, dist: float, body_back: float = 0.21, half_width: float = 0.19,
                margin: float = 0.03) -> bool:
     """往後退 dist 公尺時車尾掃過的矩形（車子座標 x ∈ [−body_back − dist − margin, 0]、|y| ≤ half_width）內沒有致命格。"""
@@ -501,6 +525,8 @@ class VioGuard(Node):
         # 導航中卡在障礙物旁（目標執行中、這麼久沒移動）就沿剛開過來的路倒退 wedge_backup_m（WedgeEscape）；0 關閉
         self.declare_parameter("wedge_stuck_s", 10.0)
         self.declare_parameter("wedge_backup_m", 0.15)
+        # 重新錨定後離最近致命格 < scan_clearance_m（原地轉會擦到）就先直線移開，最多這麼遠（backoff_plan，103）；0 關閉
+        self.declare_parameter("anchor_backoff_m", 0.25)
         # 測試用：導航開始後幾秒強制觸發一次失效。允許整數或浮點數（命令列傳 40 會被當成整數）
         self.declare_parameter("test_fault_after_nav_s", -1.0, ParameterDescriptor(dynamic_typing=True))
         # 測試用：節點啟動（建圖圈開始）後幾秒強制觸發一次失效，測建圖圈中的恢復
@@ -532,6 +558,9 @@ class VioGuard(Node):
         self.escape_dir = -1
         self.wedge_on = g("wedge_stuck_s") > 0 and g("wedge_backup_m") > 0
         self.escape_until = None   # 正在倒退脫困時：結束時間
+        self.anchor_backoff_m = g("anchor_backoff_m")
+        self.backoff_pending = False   # 剛重新錨定、還沒檢查要不要先移開（103）
+        self.backoffs = 0
         self.escapes = 0
         self.goal_active = False
         self.create_subscription(GoalStatusArray, "/navigate_to_pose/_action/status", self.on_goal_status, 10)
@@ -687,6 +716,8 @@ class VioGuard(Node):
             if self.clear_clients[0].service_is_ready():
                 self.clear_clients[0].call_async(ClearEntireCostmap.Request())
             self.get_logger().info("已重新錨定，清除 global costmap，恢復導航")
+            self.backoff_pending = self.anchor_backoff_m > 0
+            self.last_pose_xyyaw = None   # 等錨定後新的 VIO 位姿（和 local costmap 同一個 odom）
 
     def tick(self) -> None:
         t = self.now()
@@ -769,6 +800,17 @@ class VioGuard(Node):
             self.trigger("VIO 輸出中斷" if stale else "VIO 速度與指令不符")
         elif self.slow_detector.faulty():
             self.trigger("VIO 估的車速遠低於指令（尺度塌縮）")
+        elif self.backoff_pending and self.last_pose_xyyaw is not None and self.local_costmap is not None:
+            self.backoff_pending = False
+            cm, (x, y, yaw) = self.local_costmap, self.last_pose_xyyaw
+            pts = lethal_points(cm.data, cm.info.width, cm.info.height, cm.info.resolution,
+                                (cm.info.origin.position.x, cm.info.origin.position.y))
+            direction, dist = backoff_plan(pts, (x, y), yaw, self.scan_clearance, self.anchor_backoff_m)
+            if direction != 0:
+                self.backoffs += 1
+                self.escape_dir, self.escape_until = direction, t + dist / 0.05
+                self.get_logger().warn(f"重新錨定後離障礙物 {clearance_from(pts, (x, y)):.2f} m，原地轉會擦到：先"
+                                       f"{'倒退' if direction < 0 else '前進'} {dist:.2f} m 再恢復導航（第 {self.backoffs} 次）")
         elif self.escape_until is not None:
             if t < self.escape_until:
                 cmd = Twist()

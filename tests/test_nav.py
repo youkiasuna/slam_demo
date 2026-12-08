@@ -909,6 +909,25 @@ def test_escape_direction_moves_away_from_nearest_obstacle():
     assert escape_direction(np.empty((0, 2)), (0.0, 0.0), 0.0, 0.15, came_from_behind=False) == 0
 
 
+def test_backoff_plan_moves_clear_before_turning():
+    """103：重新錨定後離障礙物 < 原地轉需要的距離，先直線移到夠遠的地方；側邊的障礙物前後移不會變遠就不動。"""
+    import numpy as np
+    from nav.vio_guard import backoff_plan
+    front = np.array([[0.25, 0.0], [0.25, 0.05]])          # 車頭前方 0.25 m
+    assert backoff_plan(front, (0.0, 0.0), 0.0, 0.32) == (-1, 0.1)
+    back = np.array([[-0.25, 0.0]])
+    assert backoff_plan(back, (0.0, 0.0), 0.0, 0.32) == (1, 0.1)
+    far = np.array([[0.5, 0.0]])
+    assert backoff_plan(far, (0.0, 0.0), 0.0, 0.32) == (0, 0.0)
+    corner = np.array([[0.20, 0.17]])                       # 左前角旁：倒退讓距離變大
+    d, dist = backoff_plan(corner, (0.0, 0.0), 0.0, 0.32)
+    assert d == -1 and 0 < dist <= 0.25
+    side = np.array([[x, 0.25] for x in np.arange(-1.0, 1.01, 0.05)])   # 長牆在左邊 0.25 m：前後移都一樣近
+    assert backoff_plan(side, (0.0, 0.0), 0.0, 0.32) == (0, 0.0)
+    boxed = np.vstack([front, back])                        # 前後都有：退一點會撞到後面
+    assert backoff_plan(boxed, (0.0, 0.0), 0.0, 0.32)[0] == 0
+
+
 def test_corner_spin_indices_one_per_corner_in_order():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sim"))
     from collect_driver import build_smooth_path, corner_spin_indices
