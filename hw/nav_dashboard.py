@@ -1,0 +1,130 @@
+"""導航儀表板（更新紀錄 101）：給 hw/teleop_web.py 用，把地圖、車子位姿、規劃路線、流程階段和 VIO 狀態轉給網頁，
+並把網頁上點的目標、流程按鈕轉成 ROS 訊息。
+
+訂閱：
+  /map（OccupancyGrid，transient local）→ 灰階 PNG（-1 = 未知 205、0 = 空地 255、100 = 障礙 0；第一列是 y 最大），改了才重送
+  TF map → base_link → 車子位姿；/plan（Path）→ 路線（取樣到最多 200 點）
+  /vio_guard/state（String，latched）→ ok / recovering 等；/app/phase（String，latched，tools/app_phase.py 發）→ 流程階段
+發布：
+  /sim/goal_arrow（PoseStamped，map）：網頁點的目標；nav/goal_marker.py 接手（VIO 恢復中先記著、落在障礙時移到附近空地、記錄結果）。
+    朝向 = 從車子目前位置指向目標（097 起實車不要求終點朝向）
+  /app/command（String）：流程按鈕，例如 finish_lap（建圖圈結束，等同 run_real 的 Enter）
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+PHASE_NAMES = {
+    "starting": "啟動中",
+    "mapping": "建圖圈：遙控繞一圈，回到出發點後按「建圖圈完成」",
+    "loop_closing": "迴環修正、重建地圖中",
+    "boot_localizing": "載入地圖包：遙控慢慢開，等開機定位",
+    "navigating": "導航：在地圖上點目標",
+}
+COMMANDS = {"finish_lap"}
+
+
+def grid_to_gray(data, width: int, height: int) -> np.ndarray:
+    """OccupancyGrid.data → 灰階影像（上下翻轉，第一列是 y 最大）。"""
+    g = np.asarray(data, dtype=np.int16).reshape(height, width)
+    img = np.full(g.shape, 205, np.uint8)
+    known = g >= 0
+    img[known] = (255 - np.clip(g[known], 0, 100) * 255 // 100).astype(np.uint8)
+    return img[::-1].copy()
+
+
+def goal_yaw(robot_xy: tuple[float, float] | None, goal_xy: tuple[float, float]) -> float:
+    """目標朝向：從車子指向目標；不知道車子在哪時 0。"""
+    if robot_xy is None:
+        return 0.0
+    dx, dy = goal_xy[0] - robot_xy[0], goal_xy[1] - robot_xy[1]
+    return math.atan2(dy, dx) if math.hypot(dx, dy) > 1e-3 else 0.0
+
+
+def downsample(points: list, limit: int = 200) -> list:
+    if len(points) <= limit:
+        return points
+    idx = np.linspace(0, len(points) - 1, limit).round().astype(int)
+    return [points[i] for i in idx]
+
+
+class NavDashboard:
+    def __init__(self, node, goal_topic: str = "/sim/goal_arrow"):
+        from geometry_msgs.msg import PoseStamped
+        from nav_msgs.msg import OccupancyGrid, Path
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+        from std_msgs.msg import String
+        from tf2_ros import Buffer, TransformListener
+        self.node, self.PoseStamped, self.String = node, PoseStamped, String
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
+        self.grid = None            # 最新的 /map（rclpy 執行緒寫入）
+        self.grid_seq = 0
+        self.plan: list = []
+        self.guard = None
+        self.phase = None
+        self.last_goal = None
+        node.create_subscription(OccupancyGrid, "/map", self.on_map, latched)
+        node.create_subscription(Path, "/plan", self.on_plan, 1)
+        node.create_subscription(String, "/vio_guard/state", lambda m: setattr(self, "guard", m.data), latched)
+        node.create_subscription(String, "/app/phase", lambda m: setattr(self, "phase", m.data), latched)
+        self.goal_pub = node.create_publisher(PoseStamped, goal_topic, 10)
+        self.cmd_pub = node.create_publisher(String, "/app/command", 10)
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, node)
+
+    def on_map(self, msg) -> None:
+        self.grid, self.grid_seq = msg, self.grid_seq + 1
+
+    def on_plan(self, msg) -> None:
+        self.plan = downsample([(round(p.pose.position.x, 3), round(p.pose.position.y, 3)) for p in msg.poses])
+
+    def pose(self) -> tuple[float, float, float] | None:
+        from rclpy.time import Time
+        try:
+            tf = self.tf_buffer.lookup_transform("map", "base_link", Time())
+        except Exception:   # 還沒有 TF（啟動中、建圖圈開始前）
+            return None
+        t, q = tf.transform.translation, tf.transform.rotation
+        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        return round(t.x, 3), round(t.y, 3), round(yaw, 3)
+
+    def map_message(self) -> tuple[int, dict] | None:
+        """(序號, 網頁訊息)：地圖 PNG（base64）與座標資訊；沒有地圖時 None。"""
+        import base64
+
+        import cv2
+        msg, seq = self.grid, self.grid_seq
+        if msg is None:
+            return None
+        info = msg.info
+        ok, png = cv2.imencode(".png", grid_to_gray(msg.data, info.width, info.height))
+        if not ok:
+            return None
+        return seq, {"type": "map", "png": base64.b64encode(png.tobytes()).decode(), "resolution": info.resolution,
+                     "origin": [info.origin.position.x, info.origin.position.y], "width": info.width, "height": info.height}
+
+    def status_message(self) -> dict:
+        return {"type": "nav", "pose": self.pose(), "plan": self.plan, "guard": self.guard, "phase": self.phase,
+                "phase_text": PHASE_NAMES.get(self.phase, self.phase), "goal": self.last_goal}
+
+    def send_goal(self, x: float, y: float) -> str:
+        p = self.pose()
+        yaw = goal_yaw(p[:2] if p else None, (x, y))
+        msg = self.PoseStamped()
+        msg.header.frame_id = "map"
+        msg.header.stamp = self.node.get_clock().now().to_msg()
+        msg.pose.position.x, msg.pose.position.y = float(x), float(y)
+        msg.pose.orientation.z, msg.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
+        self.goal_pub.publish(msg)
+        self.last_goal = (round(x, 3), round(y, 3))
+        self.node.get_logger().info(f"網頁目標：({x:.2f}, {y:.2f})")
+        return f"已送出目標 ({x:.2f}, {y:.2f})"
+
+    def command(self, cmd: str) -> str:
+        if cmd not in COMMANDS:
+            return f"不認得的指令：{cmd}"
+        self.cmd_pub.publish(self.String(data=cmd))
+        self.node.get_logger().info(f"網頁流程指令：{cmd}")
+        return {"finish_lap": "已送出「建圖圈完成」"}[cmd]

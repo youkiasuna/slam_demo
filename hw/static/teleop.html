@@ -28,11 +28,26 @@
   input[type=range] { width: 100%; }
   .muted { color: var(--muted); font-size: 0.85rem; }
   .bad { color: #c2410c; }
+  #map { width: 100%; aspect-ratio: 1; border-radius: 8px; background: #888; display: block; touch-action: none; }
+  .row { display: flex; gap: 8px; margin-top: 8px; } .row button { flex: 1; }
+  button.blue { background: var(--accent); } button:disabled { opacity: 0.4; }
+  .hidden { display: none; }
 </style>
 </head>
 <body>
 <div class="wrap">
 <h1>車子遙控</h1>
+<div class="card" id="navCard">
+  <table>
+    <tr><td>流程</td><td id="nPhase">—</td></tr>
+    <tr><td>VIO / 定位</td><td id="nGuard">—</td></tr>
+    <tr><td>車子位置（map）</td><td id="nPose">—</td></tr>
+  </table>
+  <button id="finishLap" class="go hidden">建圖圈完成</button>
+  <canvas id="map" width="600" height="600"></canvas>
+  <p class="muted" id="mapNote">等待地圖…（點地圖選目標，再按「送出目標」；灰 = 沒看過、白 = 空地、黑 = 障礙；藍箭頭 = 車子、綠線 = 規劃路線）</p>
+  <div class="row"><button id="sendGoal" class="blue" disabled>送出目標</button><button id="fitMap" class="go">全圖 / 跟隨車子</button></div>
+</div>
 <div class="grid">
   <div class="card">
     <img id="cam" alt="車上手機的畫面">
@@ -95,6 +110,7 @@ function connect() {
       if (+$("wMax").value > m.max_w) $("wMax").value = m.max_w;
       showLimits();
       if (!m.preview) $("camNote").textContent = "伺服器沒有開畫面（--preview-hz 0）";
+      $("navCard").classList.toggle("hidden", m.dashboard === false);
     } else if (m.type === "busy") {
       alert(`另一台裝置（${m.active}）正在開車，同時只給一台開`);
     } else if (m.type === "info") {
@@ -103,6 +119,10 @@ function connect() {
       showAuto(m.on);
     } else if (m.type === "auto_status") {
       showAutoStatus(m);
+    } else if (m.type === "map") {
+      loadMap(m);
+    } else if (m.type === "nav") {
+      showNav(m);
     }
   };
 }
@@ -171,6 +191,92 @@ setInterval(() => {
     $("sCmd").textContent = `${v.toFixed(2)}, ${w.toFixed(2)}`;
   }
 }, 100);
+
+// --- 導航儀表板（101）：地圖、車子、路線、點選目標 ---------------------------------
+const GUARD_NAMES = { ok: "正常", recovering: "VIO 失效／重新定位中：停車，VIO 回來後可慢速遙控，等錨定" };
+let mapInfo = null, mapImg = null, nav = null, pick = null, follow = false, view = null;
+function loadMap(m) {
+  const img = new Image();
+  img.onload = () => {
+    mapImg = img; mapInfo = m;
+    // 只顯示看過的範圍（灰 205 以外的格子）加 1 m 邊
+    const c = document.createElement("canvas"); c.width = m.width; c.height = m.height;
+    const g = c.getContext("2d"); g.drawImage(img, 0, 0);
+    const d = g.getImageData(0, 0, m.width, m.height).data;
+    let x0 = m.width, x1 = -1, y0 = m.height, y1 = -1;
+    for (let y = 0; y < m.height; y++) for (let x = 0; x < m.width; x++) {
+      if (d[(y * m.width + x) * 4] !== 205) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+    }
+    const pad = Math.round(1 / m.resolution);
+    view = x1 < 0 ? { x0: 0, y0: 0, size: Math.max(m.width, m.height) }
+      : (() => { const size = Math.max(x1 - x0, y1 - y0) + 2 * pad; return { x0: (x0 + x1) / 2 - size / 2, y0: (y0 + y1) / 2 - size / 2, size }; })();
+    $("mapNote").textContent = `地圖 ${(m.width * m.resolution).toFixed(0)}×${(m.height * m.resolution).toFixed(0)} m，解析度 ${m.resolution} m。點地圖選目標，再按「送出目標」`;
+    draw();
+  };
+  img.src = "data:image/png;base64," + m.png;
+}
+function curView() {   // 影像像素座標的顯示範圍
+  if (!follow || !nav || !nav.pose || !mapInfo) return view;
+  const [px, py] = worldToImg(nav.pose[0], nav.pose[1]), size = 6 / mapInfo.resolution;
+  return { x0: px - size / 2, y0: py - size / 2, size };
+}
+function worldToImg(x, y) {
+  return [(x - mapInfo.origin[0]) / mapInfo.resolution, mapInfo.height - (y - mapInfo.origin[1]) / mapInfo.resolution];
+}
+function imgToWorld(px, py) {
+  return [mapInfo.origin[0] + px * mapInfo.resolution, mapInfo.origin[1] + (mapInfo.height - py) * mapInfo.resolution];
+}
+function draw() {
+  const cv = $("map"), g = cv.getContext("2d");
+  g.clearRect(0, 0, cv.width, cv.height);
+  if (!mapImg) return;
+  const v = curView(), k = cv.width / v.size;
+  const toCv = (x, y) => { const [px, py] = worldToImg(x, y); return [(px - v.x0) * k, (py - v.y0) * k]; };
+  g.imageSmoothingEnabled = false;
+  g.drawImage(mapImg, v.x0, v.y0, v.size, v.size, 0, 0, cv.width, cv.height);
+  if (nav && nav.plan && nav.plan.length > 1) {
+    g.strokeStyle = "#16a34a"; g.lineWidth = 3; g.beginPath();
+    nav.plan.forEach(([x, y], i) => { const [cx, cy] = toCv(x, y); i ? g.lineTo(cx, cy) : g.moveTo(cx, cy); });
+    g.stroke();
+  }
+  const mark = (p, color) => { const [cx, cy] = toCv(p[0], p[1]); g.fillStyle = color; g.beginPath(); g.arc(cx, cy, 7, 0, 2 * Math.PI); g.fill(); };
+  if (nav && nav.goal) mark(nav.goal, "#16a34a");
+  if (pick) mark(pick, "#ea580c");
+  if (nav && nav.pose) {
+    const [cx, cy] = toCv(nav.pose[0], nav.pose[1]), a = -nav.pose[2], r = 0.25 / mapInfo.resolution * k;
+    g.fillStyle = "#2563eb"; g.beginPath();
+    g.moveTo(cx + Math.cos(a) * r * 1.6, cy + Math.sin(a) * r * 1.6);
+    g.lineTo(cx + Math.cos(a + 2.5) * r, cy + Math.sin(a + 2.5) * r);
+    g.lineTo(cx + Math.cos(a - 2.5) * r, cy + Math.sin(a - 2.5) * r);
+    g.closePath(); g.fill();
+  }
+}
+function showNav(m) {
+  nav = m;
+  $("nPhase").textContent = m.phase_text || "—（run_real 沒開流程狀態）";
+  $("nGuard").textContent = m.guard ? (GUARD_NAMES[m.guard] || m.guard) : "—";
+  $("nGuard").className = m.guard && m.guard !== "ok" ? "bad" : "";
+  $("nPose").textContent = m.pose ? `${m.pose[0].toFixed(2)}, ${m.pose[1].toFixed(2)}，${(m.pose[2] * 180 / Math.PI).toFixed(0)}°` : "—（還沒有 map → base_link）";
+  $("finishLap").classList.toggle("hidden", m.phase !== "mapping");
+  draw();
+}
+$("map").addEventListener("pointerdown", (e) => {
+  if (!mapInfo) return;
+  const cv = $("map"), r = cv.getBoundingClientRect(), v = curView();
+  const px = v.x0 + (e.clientX - r.left) / r.width * v.size, py = v.y0 + (e.clientY - r.top) / r.height * v.size;
+  pick = imgToWorld(px, py);
+  $("sendGoal").disabled = false; $("sendGoal").textContent = `送出目標 (${pick[0].toFixed(2)}, ${pick[1].toFixed(2)})`;
+  draw();
+});
+$("sendGoal").onclick = () => {
+  if (!pick) return;
+  send({ type: "goal", x: pick[0], y: pick[1] });
+  pick = null; $("sendGoal").disabled = true; $("sendGoal").textContent = "送出目標"; draw();
+};
+$("fitMap").onclick = () => { follow = !follow; draw(); };
+$("finishLap").onclick = () => {
+  if (confirm("車子已回到出發點、朝出發時的方向停好了嗎？確定後開始迴環修正、建地圖")) send({ type: "app_cmd", cmd: "finish_lap" });
+};
 
 connect();
 </script>

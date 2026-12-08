@@ -450,3 +450,65 @@ def test_yaw_feedback_settles_after_turn():
         t += 0.025
         fb.add_gyro(t, 0.05)
     assert fb.command(0.15, 0.0, t) < 0       # 0.4 s 後：照常修正往左偏的 0.05 rad/s
+
+
+def test_nav_dashboard_grid_goal_and_downsample():
+    """儀表板（101）：佔據格轉灰階（未知 205、空地 255、障礙 0，第一列是 y 最大）；目標朝向從車子指向目標；路線取樣。"""
+    import math
+    from hw.nav_dashboard import downsample, goal_yaw, grid_to_gray
+    img = grid_to_gray([-1, 0, 100, 50, 0, -1], 3, 2)   # 第 0 列（y 最小）：未知、空地、障礙
+    assert img.shape == (2, 3)
+    assert img[1].tolist() == [205, 255, 0]           # 翻轉後在最下面
+    assert img[0].tolist() == [128, 255, 205]
+    assert goal_yaw(None, (1.0, 1.0)) == 0.0
+    assert math.isclose(goal_yaw((0.0, 0.0), (0.0, 2.0)), math.pi / 2)
+    pts = [(i, 0) for i in range(1000)]
+    d = downsample(pts, 200)
+    assert len(d) == 200 and d[0] == pts[0] and d[-1] == pts[-1]
+    assert downsample(pts[:5]) == pts[:5]
+
+
+def test_teleop_web_dashboard_goal_and_command():
+    """網頁點目標 → dashboard.send_goal；流程按鈕 → dashboard.command；還沒進入導航階段時提示。"""
+    import asyncio
+    import json
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from hw.teleop_web import TeleopWeb
+
+    class FakeDash:
+        phase, grid_seq = "mapping", 0
+        def __init__(self):
+            self.goals, self.cmds = [], []
+        def send_goal(self, x, y):
+            self.goals.append((x, y)); return "已送出目標"
+        def command(self, c):
+            self.cmds.append(c); return "已送出「建圖圈完成」"
+
+    async def run():
+        dash = FakeDash()
+        t = TeleopWeb(_TeleopNode(), "/cmd_vel", 0.25, 0.8, dashboard=dash)
+        app = web.Application()
+        app.router.add_get("/ws", t.websocket)
+        async with TestClient(TestServer(app)) as client:
+            ws = await client.ws_connect("/ws")
+            assert json.loads((await ws.receive()).data)["dashboard"] is True
+            await ws.send_str(json.dumps({"type": "goal", "x": 1.5, "y": -0.5}))
+            info = json.loads((await ws.receive()).data)
+            assert dash.goals == [(1.5, -0.5)] and "還沒進入導航階段" in info["text"]
+            await ws.send_str(json.dumps({"type": "app_cmd", "cmd": "finish_lap"}))
+            json.loads((await ws.receive()).data)
+            assert dash.cmds == ["finish_lap"]
+            await ws.close()
+
+    asyncio.run(run())
+
+
+def test_app_phase_read_phase(tmp_path):
+    from tools.app_phase import read_phase
+    p = tmp_path / "phase"
+    assert read_phase(p) is None
+    p.write_text("mapping\n")
+    assert read_phase(p) == "mapping"
+    p.write_text("")
+    assert read_phase(p) is None

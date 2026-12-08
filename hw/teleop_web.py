@@ -15,6 +15,8 @@
 不和自動駕駛搶。/auto_drive/status 轉給網頁顯示（模型判斷、前方距離、剩餘時間）；自動駕駛回報時間到時按鈕自己恢復。
 
 畫面：訂閱 /camera/image_raw，縮成 320×240、JPEG 傳給網頁（--preview-hz，0 表示不傳）。
+導航儀表板（hw/nav_dashboard.py，101）：地圖、車子位姿、路線、流程階段、VIO 狀態每 0.5 s 傳給網頁；網頁點地圖送目標
+（/sim/goal_arrow → nav/goal_marker.py）、按「建圖圈完成」送 /app/command（run_real 等同按 Enter）。--no-dashboard 關掉。
 
   pixi run python hw/teleop_web.py [--topic /cmd_vel_teleop] [--port 8445] [--max-v 0.25] [--max-w 0.8]
 """
@@ -60,7 +62,8 @@ class TeleopWeb:
     QUIET_AFTER_S = 1.0     # 指令歸零後再送這麼久的 0（確保停車），之後不發布，不跟 Nav2 搶（072）
     CANCEL_EVERY_S = 1.0    # 取消導航最多每秒一次
 
-    def __init__(self, node, topic: str, max_v: float, max_w: float, deadman_s: float = 0.5, preview_hz: float = 5.0):
+    def __init__(self, node, topic: str, max_v: float, max_w: float, deadman_s: float = 0.5, preview_hz: float = 5.0,
+                 dashboard=None):
         from action_msgs.srv import CancelGoal
         from geometry_msgs.msg import Twist
         from sensor_msgs.msg import Image
@@ -86,6 +89,8 @@ class TeleopWeb:
         self.auto_status_t = -1e9
         self.auto_on_t = -1e9               # 最近一次按開始的時間（之前收到的「時間到」不算）
         node.create_subscription(String, "/auto_drive/status", self.on_auto_status, 10)
+        self.dashboard = dashboard          # NavDashboard 或 None
+        self.map_sent = {}                  # 每個連線已送過的地圖序號
 
     def on_auto_status(self, msg) -> None:
         self.auto_status, self.auto_status_t = msg.data, time.monotonic()
@@ -147,7 +152,8 @@ class TeleopWeb:
         self.state.stop()
         self.node.get_logger().info(f"遙控網頁已連線：{request.remote}")
         await ws.send_str(json.dumps({"type": "hello", "topic": self.topic, "max_v": self.state.max_v,
-                                      "max_w": self.state.max_w, "preview": self.preview_hz > 0}))
+                                      "max_w": self.state.max_w, "preview": self.preview_hz > 0,
+                                      "dashboard": self.dashboard is not None}))
         try:
             async for msg in ws:
                 if msg.type != WSMsgType.TEXT:
@@ -174,6 +180,13 @@ class TeleopWeb:
                         await ws.send_str(json.dumps({"type": "auto_state", "on": True}))
                     else:
                         await self.auto_off(ws, "自動駕駛已關閉")
+                elif m.get("type") == "goal" and self.dashboard is not None:
+                    text = self.dashboard.send_goal(float(m["x"]), float(m["y"]))
+                    if self.dashboard.phase not in (None, "navigating"):
+                        text += "（還沒進入導航階段，Nav2 開了才會執行）"
+                    await ws.send_str(json.dumps({"type": "info", "text": text}))
+                elif m.get("type") == "app_cmd" and self.dashboard is not None:
+                    await ws.send_str(json.dumps({"type": "info", "text": self.dashboard.command(str(m.get("cmd")))}))
         finally:
             if self.active and self.active[0] is ws:
                 self.active = None
@@ -211,6 +224,23 @@ class TeleopWeb:
             except ConnectionResetError:
                 pass
 
+    async def dashboard_loop(self, rate_hz: float = 2.0) -> None:
+        """地圖（改了才送）與導航狀態轉給目前開車的網頁。"""
+        while True:
+            await asyncio.sleep(1.0 / rate_hz)
+            if self.active is None or self.dashboard is None:
+                continue
+            ws = self.active[0]
+            try:
+                await ws.send_str(json.dumps(self.dashboard.status_message()))
+                if self.map_sent.get(id(ws)) != self.dashboard.grid_seq:
+                    mm = self.dashboard.map_message()
+                    if mm is not None:
+                        self.map_sent = {id(ws): mm[0]}
+                        await ws.send_str(json.dumps(mm[1]))
+            except ConnectionResetError:
+                pass
+
     async def preview_loop(self) -> None:
         import cv2
         import numpy as np
@@ -243,12 +273,17 @@ def main() -> int:
     parser.add_argument("--max-w", type=float, default=0.8, help="rad/s")
     parser.add_argument("--deadman-s", type=float, default=0.5)
     parser.add_argument("--preview-hz", type=float, default=5.0, help="傳給網頁的畫面頻率，0 表示不傳")
+    parser.add_argument("--no-dashboard", action="store_true", help="不傳地圖 / 導航狀態（只錄影模式用不到）")
     args = parser.parse_args()
 
     import rclpy
     rclpy.init()
     node = rclpy.create_node("teleop_web")
-    teleop = TeleopWeb(node, args.topic, args.max_v, args.max_w, args.deadman_s, args.preview_hz)
+    dashboard = None
+    if not args.no_dashboard:
+        from nav_dashboard import NavDashboard
+        dashboard = NavDashboard(node)
+    teleop = TeleopWeb(node, args.topic, args.max_v, args.max_w, args.deadman_s, args.preview_hz, dashboard)
     threading.Thread(target=rclpy.spin, args=(node,), daemon=True).start()   # 收畫面；發布在 asyncio 這邊
     app = web.Application()
     app.router.add_get("/", lambda r: web.FileResponse(HERE / "static" / "teleop.html"))
@@ -260,7 +295,8 @@ def main() -> int:
         runner = web.AppRunner(app)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", args.port).start()
-        tasks = [teleop.publish_loop(), teleop.auto_status_loop()] + ([teleop.preview_loop()] if args.preview_hz > 0 else [])
+        tasks = [teleop.publish_loop(), teleop.auto_status_loop()] + ([teleop.preview_loop()] if args.preview_hz > 0 else []) \
+            + ([teleop.dashboard_loop()] if dashboard is not None else [])
         await asyncio.gather(*tasks)
 
     try:
