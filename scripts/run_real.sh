@@ -17,6 +17,9 @@
 #   GUARD（預設 1；0 = 不用 nav/vio_guard.py，指令直接轉給馬達，見 nav/cmd_passthrough.py，072）
 #   AUTO（只錄影模式用，預設 0；1 = 同時開自動駕駛 drive/auto_drive.py，從遙控網頁按「開始自動駕駛」，073）
 #     AUTO_V（直走速度，預設 0.15 m/s）AUTO_MAX_S（一次最多幾秒，預設 30）AUTO_POLICY（模型，預設 outputs/policy/bc_v2/best.pt）
+#   STARTUP_GAP_M（091，預設 99 = 停用）：建圖圈起步「VIO 位移和指令積分差」的門檻。實車指令和實際車速不成比例
+#     （12-08 VIO 2.59 m、地板里程 2.50 m、指令積分 2.08 m，差 0.5 m 被誤判失效）；「VIO 比指令快」的速度偵測照舊
+#   MAP_SIZE_M（091，預設 20）地圖邊長（m，以出發點為中心）
 #   DEPTH_SCALE（089，預設 raw；vio / floor）深度比例來源；MAP_MAX_RANGE（089，預設 1.5 m）建圖用的深度最大距離
 #     （12-08 同一條軌跡比較：DA3 原始 1.5 m 時走過的格被標障礙 0%，2.5 m 3.5%、4 m 6.3%）
 #   FLOOR（完整模式用，預設 0；1 = 地板視覺里程 tools/floor_odom.py 當輪速計給 OpenVINS（use_wheel、配對 0.12 s，075），
@@ -141,11 +144,16 @@ case "${DEPTH_SCALE:-raw}" in
 esac
 start depth_node.log env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE \
   "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python depth/live_depth_node.py --ros-args -p use_sim_time:=false "${SCALE_ARGS[@]}"
+# 地圖大小（091）：以出發點為中心的正方形邊長；之前沒傳，用 live_mapper 預設 9 m（±4.5 m），12-08 房間超出範圍被切掉
+MAP_SIZE_M="${MAP_SIZE_M:-20}"
+MAP_CELLS="$(python -c "print(int(round($MAP_SIZE_M / 0.05)))")"
+MAP_HALF="$(python -c "print(-$MAP_SIZE_M / 2)")"
 MAP_WRITE=verified; NAV_LAYER=false
 [[ "$SCAN_MATCH" == 2 ]] && { MAP_WRITE=registered_verified; NAV_LAYER=true; }
 start mapper.log python nav/live_mapper.py --ros-args -p use_sim_time:=false -p depth_topic:=/camera/depth_est \
   -p freeze_mode:=known -p scan_match:="$SCAN_MATCH" -p map_write:="$MAP_WRITE" -p scan_nav_layer:="$NAV_LAYER" \
-  -p depth_dump:="$RUN/nav_depth.npz" -p lap_dump:="$RUN/lap_records.npz" -p max_range:="${MAP_MAX_RANGE:-1.5}"
+  -p depth_dump:="$RUN/nav_depth.npz" -p lap_dump:="$RUN/lap_records.npz" -p max_range:="${MAP_MAX_RANGE:-1.5}" \
+  -p origin_xy:="[$MAP_HALF, $MAP_HALF]" -p size_xy:="[$MAP_CELLS, $MAP_CELLS]"
 if [[ "$RELOC" == 1 ]]; then
   start reloc.log env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE \
     "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python nav/relocalizer.py --ros-args -p use_sim_time:=false \
@@ -155,7 +163,8 @@ fi
 start pose_logger.log python tools/pose_logger.py --topic /slam/odom --type odometry --out "$RUN/slam_base.tum" --stats "$RUN/pose_logger.json"
 if [[ "${GUARD:-1}" == 1 ]]; then
   start vio_guard.log python nav/vio_guard.py --ros-args -p use_sim_time:=false \
-    -p openvins_match:="config_path:=$RUN/openvins/estimator_config.yaml" -p recovery_motion:="${RECOVERY_MOTION:-manual}"
+    -p openvins_match:="config_path:=$RUN/openvins/estimator_config.yaml" -p recovery_motion:="${RECOVERY_MOTION:-manual}" \
+    -p startup_gap_m:="${STARTUP_GAP_M:-99.0}"
 else
   # GUARD=0（072）：不經過 vio_guard，遙控 / Nav2 指令直接給馬達；VIO 失效時不會停車、不會自己原地掃描，要有人看著
   start vio_guard.log python nav/cmd_passthrough.py
