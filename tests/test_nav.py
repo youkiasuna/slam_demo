@@ -1207,3 +1207,10 @@ def test_lap_graph_break_keeps_reanchor_error_at_the_jump():
     assert abs(br[2, 0] - est_x[2]) < 0.05                 # 前段不動
     assert np.allclose(br[3:10, 0], true_x[3:10], atol=0.05)   # 後段整段修回來
     assert abs(no[2, 0] - est_x[2]) > 0.1                  # 不斷開：前段也被拉動
+
+
+def test_view_travel():
+    """開機定位窄視角（100）：視角之間車子位置的最大距離。"""
+    from nav.relocalizer import view_travel
+    assert view_travel([]) == 0.0
+    assert view_travel([(0.0, 0.0), None, (0.3, 0.4), (0.1, 0.0)]) == 0.5

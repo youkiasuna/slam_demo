@@ -291,6 +291,12 @@ class HeadingPrior:
         return self.ref + (yaw_now - self.first_yaw)
 
 
+def view_travel(base_xys) -> float:
+    """視角之間車子位置的最大距離（m）。"""
+    pts = [p for p in base_xys if p is not None]
+    return max((math.hypot(a[0] - b[0], a[1] - b[1]) for a in pts for b in pts), default=0.0)
+
+
 def starts_new_vio(prev_t: float | None, t: float, reset_t: float, min_gap_s: float = 1.0) -> bool:
     """VIO 重啟（reset_t）後，時間戳 t 的位姿是不是新的 VIO 的第一筆。舊的 OpenVINS 收到結束訊號後還會再發幾筆位姿
     （和前一筆連續）；新的要先初始化，和前一筆至少隔幾秒（實測 3.6–6.4 s）。"""
@@ -543,6 +549,9 @@ class Relocalizer(Node):
         p("mv_max_rms_px", 2.0)
         p("mv_max_sigma_m", 0.10)       # 多視角解的位置標準差上限
         p("mv_max_sigma_deg", 2.0)
+        # 開機定位（載入地圖包，100）沒有朝向先驗：恢復開始 mv_relax_s 後，視角的車子位置相距至少這麼遠（車子有平移、不是同一個畫面重算）
+        # 而且深度和地圖「符合」時，方向差不足也接受（full093 重播載入：最後 20 s 的 10 個視角單張錨點差 1 cm、方向差都 0°）
+        p("boot_narrow_travel_m", 0.5)
         p("mv_narrow_max_sigma_m", 0.02)   # 方向差不足、靠朝向先驗放寬時的位置標準差上限（見 mv_uncertain）
         # 掃描確認錨點（更新紀錄 046）：0 關、1 只記錄、2 套用。gap_s33 停在 0.70 m 的窄縫裡失效，不能掃描，視角方向差 0°，
         # 455 s 時就解出和真值差 0.09 m 的錨點，標準差 0.026 m 超過窄視角上限 0.02 m 被擋，同一個答案到 718 s 才接受（中間重啟 2 次）
@@ -605,7 +614,7 @@ class Relocalizer(Node):
                                       "scan_recover_min_drop", "scan_recover_n", "scan_recover_frames", "keyframe_dump", "map_save", "map_load", "scan_recover_min_points", "scan_recover_ratio",
                                       "scan_recover_edge", "scan_recover_min_turn_deg", "scan_recover_orb_veto_m", "loop_posegraph", "scan_recover_agree_m",
                                       "scan_recover_agree_deg",
-                                      "mv_min_spread_deg", "mv_max_rms_px", "mv_max_sigma_m", "mv_max_sigma_deg", "mv_narrow_max_sigma_m", "anchor_free_radius_m", "corr_free_radius_m",
+                                      "mv_min_spread_deg", "boot_narrow_travel_m", "mv_max_rms_px", "mv_max_sigma_m", "mv_max_sigma_deg", "mv_narrow_max_sigma_m", "anchor_free_radius_m", "corr_free_radius_m",
                                       "loop_early_frac", "loop_max_m", "nav_kf_window_s", "nav_kf_max_shift_m",
                                       "loop_detect", "loop_top_k", "loop_min_gap_m", "loop_support_min", "loop_fallback_s",
                                       "loop_open_min_edges", "loop_edge_min_inliers", "loop_vio_gate", "anchor_settle_s",
@@ -699,6 +708,7 @@ class Relocalizer(Node):
         self.keyframes = [Keyframe(**d) for d in data["keyframes"]]
         self.localizing = True
         self.boot_unanchored = True
+        self.boot_localizing = True     # 載入後還沒錨定過（第一次恢復之後也算，直到發布第一個錨點）
         self.get_logger().info(f"載入地圖包 {path}：關鍵幀 {len(self.keyframes)} 個，定位模式，等開機恢復觸發全域重新定位")
 
     def save_map_package(self, path: str) -> None:
@@ -828,6 +838,8 @@ class Relocalizer(Node):
             self.boot_unanchored = False
             self.fallback_pose = None
             self.scan_prior_xy = None
+            # vio_guard 開機定位不重啟 OpenVINS（100）：odom 連續、沒有「新 VIO 第一筆」的間隔，現在的 VIO 就能用
+            self.vio_since = -math.inf
             self.get_logger().info("開機定位：沒有失效前的位姿可參考，只靠比對載入的關鍵幀錨定")
             return
         if self.localizing and not chained and self.pose_hist and self.t_base_cam is not None:
@@ -990,6 +1002,10 @@ class Relocalizer(Node):
         # 改由朝向先驗把關（容許 10°）。否則不能轉的時候永遠湊不到 45°（b20_s3：離障礙物 0.26 m，連續重啟，更新紀錄 024）
         has_prior = predicted is not None
         relaxed = has_prior and self.global_since is not None and now - self.global_since > self.cfg["mv_relax_s"]
+        boot_relax = (not has_prior and getattr(self, "boot_localizing", False) and self.global_since is not None
+                      and now - self.global_since > self.cfg["mv_relax_s"]
+                      and view_travel([v[6] for v in views]) >= self.cfg["boot_narrow_travel_m"])
+        relaxed = relaxed or boot_relax
         if total < self.cfg["mv_min_inliers"] or (spread < self.cfg["mv_min_spread_deg"] and not relaxed):
             return "收集視角"
         narrow = spread < self.cfg["mv_min_spread_deg"]
@@ -1023,6 +1039,9 @@ class Relocalizer(Node):
                         and sig_m <= self.cfg["scan_max_sigma_m"]:
                     uncertain = False
                     verdict += "（深度符合，放寬標準差上限）"
+        if narrow and boot_relax and (scan is None or scan[0] != "符合"):
+            self.get_logger().info(f"{verdict}，開機定位窄視角要深度和地圖符合，繼續收集")
+            return "開機窄視角待確認"
         # 朝向先驗（見 on_reset）：b18c_s33 兩組視角都解出同一個錨點、位置對但朝向錯 94°，兩組確認擋不住
         if has_prior:
             off = angle_diff_deg(cam_heading(full @ t_odom_cam), predicted)
@@ -1136,6 +1155,7 @@ class Relocalizer(Node):
         錨定後如果一般重新定位一直給不出對的修正（房間內部只看得到建圖圈外圍遠處的關鍵幀），就一個也存不到：
         b28_s57 錨點差 0.05 m，之後一次修正都沒接受，定位慢慢偏 0.2–0.3 m、在窄縫卡住（更新紀錄 036）。
         窄視角的錨點可能沿視線方向錯 0.5 m、接續的錨點錯 0.3–1.4 m，都不用。"""
+        self.boot_localizing = False
         msg = PoseStamped()
         msg.header.stamp, msg.header.frame_id = stamp, "map"
         msg.pose.position.x, msg.pose.position.y = float(xy[0]), float(xy[1])

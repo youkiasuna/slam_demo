@@ -512,6 +512,7 @@ class VioGuard(Node):
         self.mismatch_grace = g("mismatch_grace_s")
         self.first_vio = None   # 第一筆 VIO 位姿的時間（detection_active）
         self.start_unanchored = bool(g("start_unanchored"))
+        self.boot_pending = False   # 開機定位中（100）：還沒錨定過，不套 recover_timeout_s（沒錨定是因為還沒開到看得到的地方，不是 VIO 壞了）
         self.startup_gap_m = g("startup_gap_m")
         self.dead_reckoning = CommandDeadReckoning()
         self.startup_gap = 0.0   # 起步時偵測到的位移差（> startup_gap_m 時下一個 tick 判定失效）
@@ -676,6 +677,8 @@ class VioGuard(Node):
         self.send(msg)
 
     def on_anchored(self, msg: Bool) -> None:
+        if msg.data:
+            self.boot_pending = False
         if msg.data and self.state == "recovering":
             self.state = "ok"
             self.detector.reset()
@@ -692,7 +695,7 @@ class VioGuard(Node):
         if self.started is None:
             self.started = t
         self.state_pub.publish(String(data=self.state))
-        if self.state == "recovering" and t - self.recover_started > self.recover_timeout:
+        if self.state == "recovering" and not self.boot_pending and t - self.recover_started > self.recover_timeout:
             self.trigger(f"{self.recover_timeout:.0f} 秒內沒有重新錨定")
             return
         if self.state == "recovering" and self.recovery_motion == "manual":
@@ -740,10 +743,10 @@ class VioGuard(Node):
         # 建圖圈的強制失效不受起步寬限期（startup_grace_s）限制：要能重現出發後 1 m 內就失效、回滾後只剩起點關鍵幀的情況
         # （088；≥ 寬限期的設定和之前一樣）
         if self.start_unanchored and self.first_vio is not None and t - self.first_vio >= 2.0:
-            # 載入地圖包開機（099）：VIO 起來 2 s 後走一次失效恢復（重啟 OpenVINS、relocalizer 全域重新定位），
+            # 載入地圖包開機（099）：VIO 起來 2 s 後走一次恢復（relocalizer 全域重新定位；100 起不重啟 OpenVINS），
             # 錨定前車子不接受導航指令；實車 manual 由人慢慢開、模擬 scan 原地掃描
             self.start_unanchored = False
-            self.trigger("載入地圖包：開機定位")
+            self.trigger("載入地圖包：開機定位", restart=False)
             return
         if self.test_fault_start >= 0 and t - self.started >= self.test_fault_start:
             self.test_fault_start = -1.0
@@ -790,7 +793,10 @@ class VioGuard(Node):
             else:
                 self.wedge.escaped(t)   # 前後都有障礙物：這次不動，min_interval 後再看
 
-    def trigger(self, reason: str) -> None:
+    def trigger(self, reason: str, restart: bool = True) -> None:
+        """restart=False：開機定位（100）。VIO 是剛啟動的、沒有壞，不重啟 OpenVINS，只停 Nav2、讓 relocalizer 開始全域重新定位，
+        VIO 一直在，馬上可以限速遙控。099 會重啟：full093 重播時車子（錄影）一直在動，新的 OpenVINS 235 s 才初始化。"""
+        self.boot_pending = not restart
         self.faults += 1
         chained = self.state == "recovering"
         self.state = "recovering"
@@ -799,7 +805,7 @@ class VioGuard(Node):
         self.blind_logged = False
         self.op_cmd = None
         self.manual_logged = False
-        if self.recovery_motion == "manual":
+        if self.recovery_motion == "manual" and restart:
             self.get_logger().warn("recovery_motion=manual：停車等 VIO 重新初始化，期間不接受遙控、請不要碰車")
         self.drift_latch.on = False
         self.escape_until = None
@@ -843,8 +849,11 @@ class VioGuard(Node):
             self.chain_scan_allowed, self.chain_noscan = self.scan_allowed, 0
         self.state_pub.publish(String(data=self.state))   # 立刻通知，不等下一個 tick
         self.send(Twist())
-        self.get_logger().error(f"{reason}，判定 VIO 失效（第 {self.faults} 次）：停車並重啟 OpenVINS")
         self.reset_pub.publish(Empty())
+        if not restart:
+            self.get_logger().warn(f"{reason}：停車、等 relocalizer 比對地圖包錨定（不重啟 OpenVINS）；可以限速遙控，慢慢開到建圖時走過的地方")
+            return
+        self.get_logger().error(f"{reason}，判定 VIO 失效（第 {self.faults} 次）：停車並重啟 OpenVINS")
         if self.match:
             pids = kill_matching(self.match)
             self.get_logger().info(f"已結束 OpenVINS 程序：{pids}")

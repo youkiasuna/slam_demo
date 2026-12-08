@@ -23,6 +23,9 @@
 #   STARTUP_GAP_M（091，預設 99 = 停用）：建圖圈起步「VIO 位移和指令積分差」的門檻。實車指令和實際車速不成比例
 #     （12-08 VIO 2.59 m、地板里程 2.50 m、指令積分 2.08 m，差 0.5 m 被誤判失效）；「VIO 比指令快」的速度偵測照舊
 #   MAP_SIZE_M（091，預設 20）地圖邊長（m，以出發點為中心）
+#   MAP_SAVE=<目錄>（100）：建圖圈結束時存地圖包（keyframes.pkl + map.npz，099）
+#   MAP_LOAD=<目錄>（100）：不跑建圖圈，載入地圖包；VIO 起來後走一次恢復，遙控慢慢開到 relocalizer 錨定（等 BOOT_TIMEOUT_S，預設 0 = 不限）再開 Nav2。
+#     地圖大小、原點取自 map.npz（MAP_SIZE_M 不作用）；重播時 REPLAY_ENTER_AT 不作用
 #   DEPTH_SCALE（089，預設 raw；vio / floor）深度比例來源；MAP_MAX_RANGE（089，預設 1.5 m）建圖用的深度最大距離
 #     （12-08 同一條軌跡比較：DA3 原始 1.5 m 時走過的格被標障礙 0%，2.5 m 3.5%、4 m 6.3%）
 #   FLOOR（完整模式用，預設 0；1 = 地板視覺里程 tools/floor_odom.py 當輪速計給 OpenVINS（use_wheel、配對 0.12 s，075），
@@ -39,6 +42,10 @@ RECORD_ONLY="${RECORD_ONLY:-0}"
 AUTO="${AUTO:-0}"
 [[ "$AUTO" == 1 && "$RECORD_ONLY" != 1 ]] && { echo "AUTO=1 目前只支援 RECORD_ONLY=1" >&2; exit 1; }
 PIXI="$(command -v pixi || echo "$HOME/.pixi/bin/pixi")"
+MAP_SAVE="${MAP_SAVE:-}"; MAP_LOAD="${MAP_LOAD:-}"
+[[ -n "$MAP_SAVE" && -n "$MAP_LOAD" ]] && { echo "MAP_SAVE 和 MAP_LOAD 不能同時設" >&2; exit 1; }
+if [[ -n "$MAP_LOAD" ]]; then for f in keyframes.pkl map.npz; do [[ -f "$MAP_LOAD/$f" ]] || { echo "地圖包缺 $MAP_LOAD/$f" >&2; exit 1; }; done; fi
+[[ -n "$MAP_SAVE" ]] && mkdir -p "$MAP_SAVE"
 RELOC="${RELOC:-1}"; LOOP="${LOOP:-1}"; LOOP_PG="${LOOP_PG:-1}"; SCAN_MATCH="${SCAN_MATCH:-2}"; EXCITE="${EXCITE:-1}"
 
 PIDS=()
@@ -159,23 +166,34 @@ start depth_node.log env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OMP_WAIT_POLICY=PAS
 MAP_SIZE_M="${MAP_SIZE_M:-20}"
 MAP_CELLS="$(python -c "print(int(round($MAP_SIZE_M / 0.05)))")"
 MAP_HALF="$(python -c "print(-$MAP_SIZE_M / 2)")"
+MAP_ORIGIN="[$MAP_HALF, $MAP_HALF]"
+if [[ -n "$MAP_LOAD" ]]; then
+  # 載入的地圖格子要和 live_mapper 設定一樣（不然 live_mapper 報錯），直接用 map.npz 的
+  read -r MAP_ORIGIN MAP_CELLS < <(python -c "import numpy as np; z=np.load('$MAP_LOAD/map.npz'); o=z['origin_xy']; n=z['size_xy']; print(f'[{o[0]},{o[1]}]', int(n[0]))")
+  [[ "$RELOC" == 1 ]] || { echo "MAP_LOAD 要 RELOC=1" >&2; exit 1; }
+fi
 MAP_WRITE=verified; NAV_LAYER=false
 [[ "$SCAN_MATCH" == 2 ]] && { MAP_WRITE=registered_verified; NAV_LAYER=true; }
 start mapper.log python nav/live_mapper.py --ros-args -p use_sim_time:=false -p depth_topic:=/camera/depth_est \
   -p freeze_mode:=known -p scan_match:="$SCAN_MATCH" -p map_write:="$MAP_WRITE" -p scan_nav_layer:="$NAV_LAYER" \
   -p depth_dump:="$RUN/nav_depth.npz" -p lap_dump:="$RUN/lap_records.npz" -p max_range:="${MAP_MAX_RANGE:-1.5}" \
-  -p origin_xy:="[$MAP_HALF, $MAP_HALF]" -p size_xy:="[$MAP_CELLS, $MAP_CELLS]"
+  -p origin_xy:="$MAP_ORIGIN" -p size_xy:="[$MAP_CELLS, $MAP_CELLS]" \
+  ${MAP_SAVE:+-p map_save:="$MAP_SAVE/map.npz"} ${MAP_LOAD:+-p map_load:="$MAP_LOAD/map.npz"}
 if [[ "$RELOC" == 1 ]]; then
   start reloc.log env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE \
     "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python nav/relocalizer.py --ros-args -p use_sim_time:=false -p recovery_motion:="${RECOVERY_MOTION:-manual}" \
     -p depth_topic:=/camera/depth_est -p scan_anchor:="$SCAN_MATCH" -p keyframe_dump:="$RUN/lap_keyframes.pkl" \
-    -p loop_posegraph:="$([[ "$LOOP_PG" == 1 ]] && echo true || echo false)"
+    -p loop_posegraph:="$([[ "$LOOP_PG" == 1 ]] && echo true || echo false)" \
+    ${MAP_SAVE:+-p map_save:="$MAP_SAVE/keyframes.pkl"} ${MAP_LOAD:+-p map_load:="$MAP_LOAD/keyframes.pkl"}
 fi
+# 流程階段（101）：寫進 $RUN/phase、tools/app_phase.py 發布 /app/phase 給遙控網頁；網頁按鈕的 /app/command 寫進 $RUN/app_command
+echo starting > "$RUN/phase"
+start app_phase.log python tools/app_phase.py --phase-file "$RUN/phase" --command-file "$RUN/app_command"
 start pose_logger.log python tools/pose_logger.py --topic /slam/odom --type odometry --out "$RUN/slam_base.tum" --stats "$RUN/pose_logger.json"
 if [[ "${GUARD:-1}" == 1 ]]; then
   start vio_guard.log python nav/vio_guard.py --ros-args -p use_sim_time:=false \
     -p openvins_match:="config_path:=$RUN/openvins/estimator_config.yaml" -p recovery_motion:="${RECOVERY_MOTION:-manual}" \
-    -p startup_gap_m:="${STARTUP_GAP_M:-99.0}"
+    -p startup_gap_m:="${STARTUP_GAP_M:-99.0}" -p start_unanchored:="$([[ -n "$MAP_LOAD" ]] && echo true || echo false)"
 else
   # GUARD=0（072）：不經過 vio_guard，遙控 / Nav2 指令直接給馬達；VIO 失效時不會停車、不會自己原地掃描，要有人看著
   start vio_guard.log python nav/cmd_passthrough.py
@@ -187,18 +205,25 @@ if [[ "${VIEW:-1}" == 1 ]]; then
   start view.log env NO_GAZEBO=1 INTERACTIVE=1 USE_SIM_TIME=false NAV_DOMAIN_ID="$ROS_DOMAIN_ID" bash scripts/view_sim.sh
 fi
 
+if [[ -z "$MAP_LOAD" ]]; then
+echo mapping > "$RUN/phase"
 # --- 建圖圈（人工遙控）-------------------------------------------------------
 echo
 echo "建圖圈：車子靜止 2 秒讓 VIO 初始化後，另開終端遙控（pixi run env ROS_DOMAIN_ID=$ROS_DOMAIN_ID python hw/teleop_key.py；或 hw/teleop_web.py）"
 echo "  遙控要發 /cmd_vel_teleop（兩個遙控程式的預設，不要加 --topic /cmd_vel：那會繞過 vio_guard；VIO 失效恢復時只轉發這個，094）"
 echo "  慢慢沿房間繞一圈（不要原地快轉），回到出發點、朝出發時的方向停好，再回到這裡按 Enter"
 echo "  （沒回到出發點也可以：途中經過走過的地方時找到的迴環會在按 Enter 約 6 秒後用上，更新紀錄 081）"
+echo "  也可以在遙控網頁按「建圖圈完成」（101）"
 if [[ -n "${REPLAY_BAG:-}" && -n "${REPLAY_ENTER_AT:-}" ]]; then
   # 重播（098）：播到 REPLAY_ENTER_AT 秒時當作按 Enter
   until [[ -f "$RUN/replay_enter" ]]; do sleep 1; done; echo "（重播：第 $REPLAY_ENTER_AT 秒，當作按 Enter）"
 else
-  read -r _
+  while :; do
+    grep -qx finish_lap "$RUN/app_command" 2>/dev/null && { echo "（遙控網頁：建圖圈完成）"; break; }
+    if read -r -t 1 _; then break; elif (( $? <= 128 )); then sleep 1; fi   # 逾時 > 128；沒有終端（EOF）時只等網頁
+  done
 fi
+echo loop_closing > "$RUN/phase"
 if [[ "$RELOC" == 1 && "$LOOP" == 1 ]]; then
   srv_call /relocalizer/close_loop std_srvs/srv/Trigger | tail -1
   # 等迴環修正的結果（最多 20 s；回到起點的迴環量測要 3 次一致，沒回到起點時 6 s 後改用途中的迴環）
@@ -212,6 +237,25 @@ if [[ "$RELOC" == 1 && "$LOOP" == 1 ]]; then
 fi
 [[ "$RELOC" == 1 ]] && srv_call /relocalizer/localize std_srvs/srv/SetBool "{data: true}" | tail -1
 srv_call /live_mapper/freeze std_srvs/srv/SetBool "{data: true}" | tail -1
+else
+  # --- 載入地圖包（100）：開機定位 ------------------------------------------
+  echo boot_localizing > "$RUN/phase"
+  [[ "${GUARD:-1}" == 1 ]] || echo "GUARD=0：沒有 vio_guard 觸發開機定位，relocalizer 不會錨定" >&2
+  echo
+  echo "載入地圖包 $MAP_LOAD：車子靜止 2 秒讓 VIO 初始化，之後 vio_guard 進入「載入地圖包：開機定位」"
+  echo "  VIO 不重啟、停車等錨定；可以限速遙控（/cmd_vel_teleop）慢慢開到建圖時走過、看得到的地方；錨定前不會開 Nav2"
+  t_boot=$(date +%s); n=0
+  until grep -q "發布新錨點" "$RUN/reloc.log" 2>/dev/null; do
+    sleep 1; n=$((n + 1))
+    (( n % 30 == 0 )) && echo "  還沒錨定（${n} s）"
+    if (( ${BOOT_TIMEOUT_S:-0} > 0 && n >= BOOT_TIMEOUT_S )); then
+      echo "{\"boot_anchor_wall_s\": null}" > "$RUN/boot_localize.json"; echo "開機定位逾時（${BOOT_TIMEOUT_S} s）" >&2; exit 1
+    fi
+  done
+  echo "{\"boot_anchor_wall_s\": $(( $(date +%s) - t_boot ))}" > "$RUN/boot_localize.json"
+  echo "開機定位完成（$(( $(date +%s) - t_boot )) s）：$(grep -m1 "發布新錨點" "$RUN/reloc.log" | grep -o "發布新錨點.*")"
+  sleep 3   # 等 tf_bridge 套用、vio_guard 回到 ok
+fi
 
 # --- Nav2 -------------------------------------------------------------------
 sed -e "s|__BT_XML__|$ROOT/nav/config/navigate_to_pose.xml|" -e "s|use_sim_time: true|use_sim_time: false|" \
@@ -238,7 +282,8 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 timeout 20 ros2 topic pub --once /vio_guard/nav_started std_msgs/msg/Empty "{}" > /dev/null 2>&1 || true
-echo "導航：在 RViz 用 2D Goal Pose（按住目標點、往車頭方向拖、放開）指定目標（要在建圖圈看過的可通行區，097 起不穿越未知區）；Ctrl+C 結束（急停：直接切馬達電源）"
+echo navigating > "$RUN/phase"
+echo "導航：在遙控網頁的地圖上點目標（101），或在 RViz 用 2D Goal Pose（按住目標點、往車頭方向拖、放開）指定目標（要在建圖圈看過的可通行區，097 起不穿越未知區）；Ctrl+C 結束（急停：直接切馬達電源）"
 python nav/goal_marker.py --out "$RUN/goals_log.json" --wall-time &
 GOAL_PID=$!
 trap 'kill -INT "$GOAL_PID" 2>/dev/null' INT
