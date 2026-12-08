@@ -1214,3 +1214,18 @@ def test_view_travel():
     from nav.relocalizer import view_travel
     assert view_travel([]) == 0.0
     assert view_travel([(0.0, 0.0), None, (0.3, 0.4), (0.1, 0.0)]) == 0.5
+
+
+def test_explore_turn_counter_full_circle():
+    """探索原地轉（102）：累加朝向變化，跨過 ±180° 也連續；轉滿一圈 = 2π。"""
+    import math
+    from nav.explore import TurnCounter
+    c = TurnCounter()
+    yaws = [math.atan2(math.sin(a), math.cos(a)) for a in [i * 0.3 for i in range(22)]]   # 0 → 6.3 rad
+    for y in yaws:
+        total = c.update(y)
+    assert abs(total - 6.3) < 1e-9
+    c2 = TurnCounter()
+    for y in [3.0, -3.0, -2.5]:   # 3.0 → -3.0 是往正方向轉 0.28 rad
+        t2 = c2.update(y)
+    assert abs(t2 - (2 * math.pi - 6.0 + 0.5)) < 1e-9

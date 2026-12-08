@@ -23,6 +23,9 @@
 #   STARTUP_GAP_M（091，預設 99 = 停用）：建圖圈起步「VIO 位移和指令積分差」的門檻。實車指令和實際車速不成比例
 #     （12-08 VIO 2.59 m、地板里程 2.50 m、指令積分 2.08 m，差 0.5 m 被誤判失效）；「VIO 比指令快」的速度偵測照舊
 #   MAP_SIZE_M（091，預設 20）地圖邊長（m，以出發點為中心）
+#   EXPLORE（102，預設 0）：1 = Nav2 起來後先自動探索建圖圈沒看到的地方（nav/explore.py：只走已知空地、到視點原地慢轉一圈），
+#     補起來的格子鎖進地圖（MAP_SAVE 時也重存 map.npz）再開始導航；EXPLORE_SPIN_RATE（預設 0.25 rad/s 指令）EXPLORE_MAX_VIEWS（預設 4）EXPLORE_VIEW_CLEAR（視點離障礙 / 未知，預設 0.5 m）
+#     EXPLORE_BUDGET_S（預設 300）
 #   MAP_SAVE=<目錄>（100）：建圖圈結束時存地圖包（keyframes.pkl + map.npz，099）
 #   MAP_LOAD=<目錄>（100）：不跑建圖圈，載入地圖包；VIO 起來後走一次恢復，遙控慢慢開到 relocalizer 錨定（等 BOOT_TIMEOUT_S，預設 0 = 不限）再開 Nav2。
 #     地圖大小、原點取自 map.npz（MAP_SIZE_M 不作用）；重播時 REPLAY_ENTER_AT 不作用
@@ -282,6 +285,16 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 timeout 20 ros2 topic pub --once /vio_guard/nav_started std_msgs/msg/Empty "{}" > /dev/null 2>&1 || true
+if [[ "${EXPLORE:-0}" == 1 ]]; then
+  # 補死角（102）：只走已知空地（探索時 allow_unknown false，結束改回原值）、到視點原地慢轉一圈；VIO 恢復中會等
+  echo exploring > "$RUN/phase"
+  echo "探索建圖圈沒看到的地方（最多 ${EXPLORE_MAX_VIEWS:-4} 個視點、${EXPLORE_BUDGET_S:-300} s）：車子會自己開，要有人看著，急停直接切馬達電源"
+  timeout -k 10 $(( ${EXPLORE_BUDGET_S:-300} * 3 + 60 )) python nav/explore.py --wall-time --out "$RUN/explore.json" \
+    --spin-rate "${EXPLORE_SPIN_RATE:-0.25}" --view-clear "${EXPLORE_VIEW_CLEAR:-0.5}" --max-views "${EXPLORE_MAX_VIEWS:-4}" --budget-s "${EXPLORE_BUDGET_S:-300}" > "$RUN/explore.log" 2>&1
+  tail -1 "$RUN/explore.log"
+  srv_call /live_mapper/freeze std_srvs/srv/SetBool "{data: true}" | tail -1
+  [[ "$RELOC" == 1 ]] && srv_call /relocalizer/localize std_srvs/srv/SetBool "{data: true}" | tail -1
+fi
 echo navigating > "$RUN/phase"
 echo "導航：在遙控網頁的地圖上點目標（101），或在 RViz 用 2D Goal Pose（按住目標點、往車頭方向拖、放開）指定目標（要在建圖圈看過的可通行區，097 起不穿越未知區）；Ctrl+C 結束（急停：直接切馬達電源）"
 python nav/goal_marker.py --out "$RUN/goals_log.json" --wall-time &

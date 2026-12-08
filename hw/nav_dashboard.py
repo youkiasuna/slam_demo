@@ -21,6 +21,7 @@ PHASE_NAMES = {
     "mapping": "建圖圈：遙控繞一圈，回到出發點後按「建圖圈完成」",
     "loop_closing": "迴環修正、重建地圖中",
     "boot_localizing": "載入地圖包：遙控慢慢開，等開機定位",
+    "exploring": "自動探索建圖圈沒看到的地方（車子會自己開）",
     "navigating": "導航：在地圖上點目標",
 }
 COMMANDS = {"finish_lap"}

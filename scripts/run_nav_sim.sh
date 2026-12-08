@@ -389,7 +389,7 @@ fi
 timeout -k 5 20 ros2 topic pub --once /vio_guard/nav_started std_msgs/msg/Empty "{}" > /dev/null 2>&1 || true
 if [[ "${EXPLORE:-0}" == 1 ]]; then
   # 建圖圈後先探索房間內部（原地轉一圈補死角），再把補起來的格子鎖住、當成掃描比對的參考（更新紀錄 046）
-  timeout -k 10 900 python nav/explore.py --out "$RUN/explore.json" 2>&1 | tail -1
+  timeout -k 10 900 python nav/explore.py --out "$RUN/explore.json" > "$RUN/explore.log" 2>&1; tail -1 "$RUN/explore.log"   # 每個視點與原地轉的紀錄留在 explore.log（102）
   [[ "$FREEZE_MAP" != 0 ]] && srv_call /live_mapper/freeze std_srvs/srv/SetBool "{data: true}" | tail -1
   [[ "$RELOC" == 1 ]] && srv_call /relocalizer/localize std_srvs/srv/SetBool "{data: true}" | tail -1
 fi

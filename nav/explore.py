@@ -14,6 +14,9 @@
 
 live_mapper 在 FREEZE_MAP=2 時只鎖建圖圈看過的格子，unknown 的格子導航中照常補，所以探索看到的會進地圖。
 探索完 run_nav_sim.sh 再呼叫一次 freeze / localize，把補起來的格子也鎖住、當成掃描比對的參考。
+
+實車（run_real.sh EXPLORE=1，更新紀錄 102）：--wall-time 用系統時間；原地轉改成看 TF 累加的朝向轉滿一圈才停
+（實車實際轉速是指令的 1.46–1.8 倍，096，照時間算會轉超過一圈）；結束時 allow_unknown 改回探索前的值（097 起實車是 false）。
 """
 
 from __future__ import annotations
@@ -79,6 +82,23 @@ def choose_viewpoint(grid: np.ndarray, origin_xy, res: float, robot_xy, visited:
     return None if best is None else best[1:]
 
 
+def wrap(a: float) -> float:
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+class TurnCounter:
+    """累加朝向變化（每次取最短的角度差），用來判斷原地轉滿一圈。"""
+
+    def __init__(self):
+        self.last, self.total = None, 0.0
+
+    def update(self, yaw: float) -> float:
+        if self.last is not None:
+            self.total += wrap(yaw - self.last)
+        self.last = yaw
+        return self.total
+
+
 def lethal_within(costmap, radius_m: float) -> bool:
     """rolling window local costmap（車子在中心）上 radius_m 內有沒有致命格（100）。"""
     g = np.array(costmap.data, np.int16).reshape(costmap.info.height, costmap.info.width)
@@ -111,9 +131,12 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=90.0, help="每個視點的導航上限（模擬秒）")
     parser.add_argument("--spin-rate", type=float, default=0.4, help="原地轉的角速度（rad/s，同 045 建圖圈角落轉圈）")
     parser.add_argument("--spin-clear", type=float, default=0.32, help="local costmap 這個半徑內有致命格就不轉（車角半徑約 0.27 m）")
+    parser.add_argument("--wall-time", action="store_true", help="實車：用系統時間（沒有 /clock）")
+    parser.add_argument("--view-clear", type=float, default=0.35,
+                        help="視點離地圖上 occupied / unknown 至少這麼遠（m）；實車 run_real 用 0.5（102：模擬 explore102b 第 4 個視點旁的障礙物距車身 0.04 m）")
     args = parser.parse_args()
     rclpy.init()
-    node = GoalRunner()
+    node = GoalRunner(sim_time=not args.wall_time)
     node.get_logger().info("探索開始")
     # 原地轉不用 Nav2 Spin：b40_s33、b41_s33 視點上離最近真實障礙物 0.47–0.68 m、local costmap 0.7 m 內也沒有致命格，
     # Spin 仍轉到一半就「Collision Ahead」中止（7 次全部）。改成自己送角速度到控制器的輸出話題，照樣經過 collision monitor
@@ -132,6 +155,14 @@ def main() -> int:
     planner_params = AsyncParameterClient(node, "planner_server")
     freeze = node.create_client(SetBool, "/live_mapper/freeze")
 
+    def get_allow_unknown():
+        if planner_params.wait_for_services(timeout_sec=5.0):
+            fut = planner_params.get_parameters(["GridBased.allow_unknown"])
+            rclpy.spin_until_future_complete(node, fut, timeout_sec=5.0)
+            if fut.result() is not None and fut.result().values:
+                return bool(fut.result().values[0].bool_value)
+        return None
+
     def set_allow_unknown(value: bool) -> None:
         if planner_params.wait_for_services(timeout_sec=5.0):
             fut = planner_params.set_parameters([Parameter("GridBased.allow_unknown", value=value)])
@@ -144,19 +175,25 @@ def main() -> int:
             fut = freeze.call_async(SetBool.Request(data=True))
             rclpy.spin_until_future_complete(node, fut, timeout_sec=10.0)
 
+    allow_unknown_before = get_allow_unknown()
     set_allow_unknown(False)
     deadline = time.monotonic() + 30.0
     while (node.now_s() <= 0.0 or "map" not in state) and time.monotonic() < deadline:
         rclpy.spin_once(node, timeout_sec=0.1)
 
-    def robot_xy():
+    def robot_pose():
         for _ in range(50):
             try:
-                t = tf_buffer.lookup_transform("map", "base_link", Time()).transform.translation
-                return t.x, t.y
+                tf = tf_buffer.lookup_transform("map", "base_link", Time()).transform
+                q = tf.rotation
+                return tf.translation.x, tf.translation.y, math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
             except TransformException:
                 rclpy.spin_once(node, timeout_sec=0.1)
         return None
+
+    def robot_xy():
+        p = robot_pose()
+        return None if p is None else p[:2]
 
     def rotate_in_place() -> str:
         """原地轉一圈：轉之前和轉的時候 local costmap 在 spin_clear 內有致命格、或 VIO 失效就停。"""
@@ -165,19 +202,34 @@ def main() -> int:
         if "local" in state and lethal_within(state["local"], args.spin_clear):
             return "too_close"
         cmd = Twist()
-        t0, wall_end = node.now_s(), time.monotonic() + 60.0   # 模擬時間停住時也會結束
+        # 看 TF 累加的朝向轉滿一圈才停（102）；查不到 TF 或轉不動時，照指令的兩倍時間結束
+        t0, wall_end = node.now_s(), time.monotonic() + 60.0 + 4 * math.pi / args.spin_rate   # 模擬時間停住時也會結束
+        turns = TurnCounter()
+        p = robot_pose()
+        if p is not None:
+            turns.update(p[2])
         result = "succeeded"
-        while node.now_s() - t0 < 2 * math.pi / args.spin_rate and time.monotonic() < wall_end:
+        while node.now_s() - t0 < 4 * math.pi / args.spin_rate and time.monotonic() < wall_end:
             rclpy.spin_once(node, timeout_sec=0.05)
+            try:
+                q = tf_buffer.lookup_transform("map", "base_link", Time()).transform.rotation
+                if abs(turns.update(math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)))) >= 2 * math.pi:
+                    break
+            except TransformException:
+                pass
             if node.guard_state != "ok":
                 result = "vio_failed"; break
             if "local" in state and lethal_within(state["local"], args.spin_clear - 0.02):
                 result = "obstacle"; break
             cmd.angular.z = args.spin_rate
             cmd_pub.publish(cmd)
+        else:
+            if result == "succeeded":
+                result = "time_limit"   # 指令兩倍時間還沒轉滿一圈
         cmd.angular.z = 0.0
         for _ in range(3):
             cmd_pub.publish(cmd)
+        node.get_logger().info(f"原地轉 {math.degrees(turns.total):.0f}°，{node.now_s() - t0:.1f} s：{result}")
         return result
 
     def unknown_count(m) -> int:
@@ -198,7 +250,7 @@ def main() -> int:
             break
         grid = np.array(m.data, np.int8).reshape(m.info.height, m.info.width)
         origin = (m.info.origin.position.x, m.info.origin.position.y)
-        view = choose_viewpoint(grid, origin, m.info.resolution, xy, visited)
+        view = choose_viewpoint(grid, origin, m.info.resolution, xy, visited, spin_clear_m=args.view_clear)
         if view is None or view[2] < args.min_gain:
             node.get_logger().info(f"沒有值得去的視點（最好 {None if view is None else view[2]} 格），結束探索")
             break
@@ -215,7 +267,7 @@ def main() -> int:
         entry = {"view": [x, y], "gain": gain, "nav": r["status"]}
         if r["status"] == "succeeded":
             entry["spin"] = rotate_in_place()
-            if entry["spin"] == "succeeded":
+            if entry["spin"] in ("succeeded", "time_limit"):
                 relock()
         node.get_logger().info(f"  → 導航 {entry['nav']}、原地轉 {entry.get('spin', '-')}")
         log.append(entry)
@@ -227,7 +279,7 @@ def main() -> int:
             break
     for _ in range(30):   # 等最後一圈整合進地圖
         rclpy.spin_once(node, timeout_sec=0.1)
-    set_allow_unknown(True)   # run_nav_sim.sh 在 ALLOW_UNKNOWN=1 時開；探索只在這種設定下跑
+    set_allow_unknown(True if allow_unknown_before is None else allow_unknown_before)   # 改回探索前的值（102）
     after = unknown_count(state["map"])
     summary = {"views": log, "unknown_before": before, "unknown_after": after, "duration_s": node.now_s() - start}
     args.out.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

@@ -26,8 +26,9 @@ STATUS = {GoalStatus.STATUS_SUCCEEDED: "succeeded", GoalStatus.STATUS_ABORTED: "
 
 
 class GoalRunner(Node):
-    def __init__(self):
-        super().__init__("goal_runner", parameter_overrides=[Parameter("use_sim_time", value=True)])
+    def __init__(self, sim_time: bool = True):
+        # sim_time=False：實車（沒有 /clock，用系統時間；nav/explore.py --wall-time，更新紀錄 102）
+        super().__init__("goal_runner", parameter_overrides=[Parameter("use_sim_time", value=sim_time)])
         self.client = ActionClient(self, NavigateToPose, "navigate_to_pose")
         # vio_guard 的狀態：恢復期間不送新目標；目標若在恢復期間失敗，恢復後重送
         self.guard_state = "ok"
