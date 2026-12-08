@@ -527,8 +527,11 @@ class VioGuard(Node):
         self.declare_parameter("wedge_backup_m", 0.15)
         # 重新錨定後離最近致命格 < scan_clearance_m（原地轉會擦到）就先直線移開，最多這麼遠（backoff_plan，103）；0 關閉
         self.declare_parameter("anchor_backoff_m", 0.25)
+        self.declare_parameter("anchor_backoff_clear_m", -1.0, ParameterDescriptor(dynamic_typing=True))   # 移開的門檻；< 0 用 scan_clearance_m
         # 測試用：導航開始後幾秒強制觸發一次失效。允許整數或浮點數（命令列傳 40 會被當成整數）
         self.declare_parameter("test_fault_after_nav_s", -1.0, ParameterDescriptor(dynamic_typing=True))
+        # 測試用（104）：導航開始後，local costmap 上車子中心離最近致命格 < 這個距離時強制觸發一次失效（測錨定後先移開）
+        self.declare_parameter("test_fault_near_m", -1.0, ParameterDescriptor(dynamic_typing=True))
         # 測試用：節點啟動（建圖圈開始）後幾秒強制觸發一次失效，測建圖圈中的恢復
         self.declare_parameter("test_fault_after_start_s", -1.0, ParameterDescriptor(dynamic_typing=True))
         g = lambda n: self.get_parameter(n).value
@@ -559,6 +562,9 @@ class VioGuard(Node):
         self.wedge_on = g("wedge_stuck_s") > 0 and g("wedge_backup_m") > 0
         self.escape_until = None   # 正在倒退脫困時：結束時間
         self.anchor_backoff_m = g("anchor_backoff_m")
+        self.anchor_backoff_clear = float(g("anchor_backoff_clear_m"))
+        if self.anchor_backoff_clear < 0:
+            self.anchor_backoff_clear = g("scan_clearance_m")
         self.backoff_pending = False   # 剛重新錨定、還沒檢查要不要先移開（103）
         self.backoffs = 0
         self.escapes = 0
@@ -581,6 +587,7 @@ class VioGuard(Node):
         self.blind_logged = False
         self.recover_started = None
         self.test_fault_after = float(g("test_fault_after_nav_s"))
+        self.test_fault_near = float(g("test_fault_near_m"))
         self.test_fault_start = float(g("test_fault_after_start_s"))
         self.nav_started = None
         self.state = "ok"
@@ -795,6 +802,13 @@ class VioGuard(Node):
             self.test_fault_after = -1.0
             self.trigger("測試用強制失效")
             return
+        if self.test_fault_near > 0 and self.nav_started is not None and self.local_costmap is not None:
+            cm = self.local_costmap
+            d = nearest_lethal_m(cm.data, cm.info.width, cm.info.height, cm.info.resolution)
+            if d < self.test_fault_near:
+                self.test_fault_near = -1.0
+                self.trigger(f"測試用強制失效（離障礙物 {d:.2f} m）")
+                return
         stale = self.last_vio is not None and t - self.last_vio > self.stale_s
         if stale or self.detector.faulty():
             self.trigger("VIO 輸出中斷" if stale else "VIO 速度與指令不符")
@@ -805,7 +819,7 @@ class VioGuard(Node):
             cm, (x, y, yaw) = self.local_costmap, self.last_pose_xyyaw
             pts = lethal_points(cm.data, cm.info.width, cm.info.height, cm.info.resolution,
                                 (cm.info.origin.position.x, cm.info.origin.position.y))
-            direction, dist = backoff_plan(pts, (x, y), yaw, self.scan_clearance, self.anchor_backoff_m)
+            direction, dist = backoff_plan(pts, (x, y), yaw, self.anchor_backoff_clear, self.anchor_backoff_m)
             if direction != 0:
                 self.backoffs += 1
                 self.escape_dir, self.escape_until = direction, t + dist / 0.05
