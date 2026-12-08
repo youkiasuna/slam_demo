@@ -17,6 +17,7 @@
 #   GUARD（預設 1；0 = 不用 nav/vio_guard.py，指令直接轉給馬達，見 nav/cmd_passthrough.py，072）
 #   AUTO（只錄影模式用，預設 0；1 = 同時開自動駕駛 drive/auto_drive.py，從遙控網頁按「開始自動駕駛」，073）
 #     AUTO_V（直走速度，預設 0.15 m/s）AUTO_MAX_S（一次最多幾秒，預設 30）AUTO_POLICY（模型，預設 outputs/policy/bc_v2/best.pt）
+#   RPP_ANG_ACCEL（096，預設 20）：RPP 原地轉的角加速度上限。實車轉得比指令快，2.0 時指令會被量到的角速度一路拉高
 #   STARTUP_GAP_M（091，預設 99 = 停用）：建圖圈起步「VIO 位移和指令積分差」的門檻。實車指令和實際車速不成比例
 #     （12-08 VIO 2.59 m、地板里程 2.50 m、指令積分 2.08 m，差 0.5 m 被誤判失效）；「VIO 比指令快」的速度偵測照舊
 #   MAP_SIZE_M（091，預設 20）地圖邊長（m，以出發點為中心）
@@ -204,6 +205,10 @@ FOOT="$(python -c "import json; print(json.load(open('$M'))['footprint'])")"
 sed -i "s|      footprint: \".*\"\(.*\)$|      footprint: \"$FOOT\"\1|" "$RUN/nav2_params.yaml"
 sed -i "s|      allow_unknown: false|      allow_unknown: true|" "$RUN/nav2_params.yaml"
 sed -i "s|      yaw_goal_tolerance: 6.28 .*$|      yaw_goal_tolerance: ${GOAL_YAW_TOL:-0.15}|" "$RUN/nav2_params.yaml"
+# RPP 原地轉的輸出被夾在「量到的角速度 ± max_angular_accel × 0.05 s」：實車轉得比指令快（指令 0.77 → 實際 0.90），
+# 2.0 時指令一路被拉高（0.77 → 1.07 → 1.38 rad/s），12-08 full093 原地轉 18% 超過 0.8、最大 2.02，第 5 次 VIO 失效前到 1.47（更新紀錄 096）
+sed -i "s|      max_angular_accel: 2.0$|      max_angular_accel: ${RPP_ANG_ACCEL:-20.0}|" "$RUN/nav2_params.yaml"
+grep -q "max_angular_accel: ${RPP_ANG_ACCEL:-20.0}$" "$RUN/nav2_params.yaml" || { echo "nav2_params 的 max_angular_accel 沒改到" >&2; exit 1; }
 sed -i "s|    cmd_vel_out_topic: cmd_vel$|    cmd_vel_out_topic: cmd_vel_safe|" "$RUN/nav2_params.yaml"
 if [[ "$EXCITE" == 1 ]]; then
   sed -i "s|    cmd_vel_in_topic: cmd_vel_nav|    cmd_vel_in_topic: cmd_vel_exc|" "$RUN/nav2_params.yaml"
