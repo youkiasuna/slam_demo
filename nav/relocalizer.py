@@ -76,6 +76,7 @@ class Keyframe:
     stamp: float = 0.0         # 影像時間戳（秒），VIO 失效回滾用
     origin: bool = False       # 出發前靜止時存的起點關鍵幀（VIO 還沒漂移，迴環修正的基準）
     nav: bool = False          # 導航中定位可信時補存的關鍵幀（只給一般重新定位用）
+    after_recovery: bool = False   # 建圖圈中 VIO 失效、重新錨定後的第一個關鍵幀：和前一個之間的相鄰邊在位姿圖裡斷開（092）
 
 
 def visible_keyframes(keyframes: list[Keyframe], t_map_cam: np.ndarray, intr: np.ndarray, k: int = 4,
@@ -764,6 +765,7 @@ class Relocalizer(Node):
             self.last_kf_pose = None
             # 重新錨定後的位姿和保留的關鍵幀在同一個 map 座標：距離從最後一個關鍵幀接著算
             self.last_vio_xy = self.keyframes[-1].t_map_cam[:2, 3].copy() if self.keyframes else None
+            self.lap_break_pending = True   # 下一個關鍵幀標 after_recovery（092）
             self.get_logger().warn(f"建圖圈中 VIO 失效：丟掉 {n - len(self.keyframes)} 個關鍵幀，"
                                    f"建圖圈距離退回 {self.traveled:.1f} m")
         self.scan_anchors, self.scan_headings = [], []
@@ -1224,7 +1226,11 @@ class Relocalizer(Node):
         pts_cam = rays * z[:, None]
         pts_map = pts_cam @ t_map_cam[:3, :3].T + t_map_cam[:3, 3]
         pts_map[~valid] = np.nan
-        self.keyframes.append(Keyframe(t_map_cam.copy(), uv, desc, pts_map, self.traveled, stamp))
+        brk = getattr(self, "lap_break_pending", False) and not self.localizing and bool(self.keyframes)
+        self.keyframes.append(Keyframe(t_map_cam.copy(), uv, desc, pts_map, self.traveled, stamp, after_recovery=brk))
+        if brk:
+            self.lap_break_pending = False
+            self.get_logger().info(f"重新錨定後第一個建圖圈關鍵幀（第 {len(self.keyframes) - 1} 個）：位姿圖裡和前一個斷開")
         self.last_kf_pose = t_map_cam
         if self.cfg["loop_detect"] and self.cfg["loop_posegraph"] and not self.localizing:
             self.detect_lap_loops(self.keyframes[-1])
@@ -1431,7 +1437,8 @@ class Relocalizer(Node):
         try:
             opt, n_loop = lap_graph(lap, self.intr, last, pose2(loop_frame @ t_map_cam_vio) if close else None,
                                     extra_edges=extra, support={"min_support": self.cfg["loop_support_min"]},
-                                    vio_gate=self.cfg["loop_vio_gate"])
+                                    vio_gate=self.cfg["loop_vio_gate"],
+                                    breaks=[k for k, kf in enumerate(lap) if kf.after_recovery])
         except Exception as e:   # 優化失敗不能讓迴環修正整個失敗
             self.get_logger().warn(f"位姿圖優化失敗：{e!r}" + ("，改用線性分攤" if close else ""))
             return None

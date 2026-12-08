@@ -1157,3 +1157,25 @@ def test_manual_recovery_holds_still_until_vio_back_then_forwards_capped_teleop(
     assert manual_recovery_command(100.0, 97.0, 2.0, (99.0, 0.25, 0.8), 0.5, 0.12, 0.5) == (0.0, 0.0)   # 指令 1 s 前，太舊
     assert manual_recovery_command(100.0, 97.0, 2.0, None, 0.5, 0.12, 0.5) == (0.0, 0.0)                # 沒有遙控
     assert manual_recovery_command(100.0, 97.0, 2.0, (99.9, -0.05, -0.2), 0.5, 0.12, 0.5) == (-0.05, -0.2)  # 倒退、反轉不變
+
+
+def test_lap_graph_break_keeps_reanchor_error_at_the_jump():
+    """092：重新錨定錯了 1 m（第 3 個關鍵幀起整段偏 +1 m），迴環量測說終點要往 −x 移 1 m。斷開 2 → 3 的相鄰邊時
+    修正集中在跳點之後（前段幾乎不動、後段整段 −1 m）；不斷開時會攤到前段。"""
+    from types import SimpleNamespace
+    import numpy as np
+    from nav.posegraph import lap_graph, pose2
+
+    def kf(x, trav):
+        t = np.eye(4); t[0, 3] = x
+        return SimpleNamespace(t_map_cam=t, keypoints=None, descriptors=None, points_map=None, traveled=trav)
+    true_x = np.arange(10) * 0.5
+    est_x = true_x + np.where(np.arange(10) >= 3, 1.0, 0.0)
+    kfs = [kf(x, i * 0.5) for i, x in enumerate(est_x)]
+    last = np.array([est_x[-1] + 0.5, 0.0, 0.0])
+    last_corr = np.array([true_x[-1] + 0.5, 0.0, 0.0])
+    br, _ = lap_graph(kfs, None, last, last_corr, vio_gate=False, breaks=[3])
+    no, _ = lap_graph(kfs, None, last, last_corr, vio_gate=False)
+    assert abs(br[2, 0] - est_x[2]) < 0.05                 # 前段不動
+    assert np.allclose(br[3:10, 0], true_x[3:10], atol=0.05)   # 後段整段修回來
+    assert abs(no[2, 0] - est_x[2]) > 0.1                  # 不斷開：前段也被拉動
