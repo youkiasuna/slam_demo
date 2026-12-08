@@ -1,6 +1,6 @@
 """VIO 健康監測與失效恢復（指令鏈最後一關）。
 
-指令鏈：collision monitor → /cmd_vel_safe → vio_guard → /cmd_vel
+指令鏈：collision monitor → /cmd_vel_safe → vio_guard → /cmd_vel；遙控（hw/teleop_*.py）發 /cmd_vel_teleop → vio_guard（094）
 
 偵測：比較 VIO 估計的車速（/slam/odom）與實際下達的速度指令。單目 VIO 發散時出現過「車子停了，VIO 還以為在動」
 （更新紀錄 013：指令 0、VIO 估計 0.35–0.38 m/s）。視窗內兩者平均差持續超過門檻，或 VIO 輸出中斷，就判定失效。
@@ -480,6 +480,9 @@ class VioGuard(Node):
         self.declare_parameter("manual_release_s", 2.0)
         self.declare_parameter("manual_max_v", 0.12)
         self.declare_parameter("manual_max_w", 0.5)
+        # 遙控指令的 topic（094）：manual 恢復時只轉發這裡的指令。Nav2 也發 /cmd_vel_safe，12-08 full093 恢復中被當成遙控、
+        # 用錯的定位開了約 100 s 撞到東西；平常兩邊都轉發
+        self.declare_parameter("teleop_topic", "/cmd_vel_teleop")
         # 原地掃描前要求車身旋轉半徑（矩形半對角線 0.27 m）+ 餘量內沒有障礙物。掃描指令直接發 /cmd_vel、不經過
         # collision monitor：b16/b17 換場景的接觸樣本大多（215/329、625/670、100/100）發生在恢復期間（更新紀錄 024）
         self.declare_parameter("scan_clearance_m", 0.32)
@@ -568,6 +571,7 @@ class VioGuard(Node):
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
         self.state_pub = self.create_publisher(String, "/vio_guard/state", latched)
         self.create_subscription(Twist, "/cmd_vel_safe", self.on_cmd, 10)
+        self.create_subscription(Twist, g("teleop_topic"), self.on_teleop, 10)
         self.create_subscription(Odometry, "/slam/odom", self.on_odom, 20)
         self.create_subscription(Bool, "/slam/anchored", self.on_anchored, 10)
         self.create_subscription(Empty, "/vio_guard/nav_started", lambda _m: setattr(self, "nav_started", self.now()), 10)
@@ -649,10 +653,19 @@ class VioGuard(Node):
             self.wedge.ref = None
         self.goal_active = active
 
-    def on_cmd(self, msg: Twist) -> None:
+    def on_teleop(self, msg: Twist) -> None:
+        """遙控指令：manual 恢復時存起來（由 tick 限速轉發），其他時候和 Nav2 的指令一樣處理。"""
         if self.state == "recovering" and self.recovery_motion == "manual":
             self.op_cmd = (self.now(), msg.linear.x, msg.angular.z)
             return
+        self.forward(msg)
+
+    def on_cmd(self, msg: Twist) -> None:
+        if self.state == "recovering" and self.recovery_motion == "manual":
+            return   # Nav2 的指令：恢復中定位不可信，不轉發（094）
+        self.forward(msg)
+
+    def forward(self, msg: Twist) -> None:
         if self.state != "ok" or self.escape_until is not None:
             return   # 恢復期間的指令由 tick 發出（停車或掃描）；倒退脫困時也不轉發 Nav2 的指令
         self.detector.add_cmd(self.now(), abs(msg.linear.x))
@@ -796,7 +809,7 @@ class VioGuard(Node):
         if chained:
             self.scan_allowed, self.scan_slow, self.chain_noscan = chained_scan_decision(
                 self.chain_scan_allowed, self.chain_noscan, self.escalate_after)
-            if self.scan_slow:
+            if self.scan_slow and self.recovery_motion != "manual":   # manual 不會掃描，別誤導（094）
                 self.get_logger().warn(f"不能掃描的恢復已經連續 {self.chain_noscan} 次沒有錨定：這次改用慢速原地掃描")
             elif not self.scan_allowed:
                 self.get_logger().warn("連續重啟：車子沒有移動，沿用這串恢復第一次的判斷，不做原地掃描")

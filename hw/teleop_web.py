@@ -1,11 +1,11 @@
 """網頁遙控（更新紀錄 070）：瀏覽器開 http://<電腦 IP>:8445，用虛擬搖桿或鍵盤開車，同時看手機鏡頭的即時畫面。
 
-和 hw/teleop_key.py 一樣發布 Twist 到 --topic：預設 /cmd_vel_safe（經過 vio_guard），只錄影模式（RECORD_ONLY=1）給 /cmd_vel。
+和 hw/teleop_key.py 一樣發布 Twist 到 --topic：預設 /cmd_vel_teleop（經過 vio_guard，094 前是 /cmd_vel_safe），只錄影模式（RECORD_ONLY=1）給 /cmd_vel。
 手機夾在車上，所以這個網頁是給另一台裝置（電腦、另一支手機）開的；不需要相機權限，用 http 就好。
 
 安全：
   - 網頁按住搖桿 / 按鍵時每 100 ms 送一次指令；伺服器 --deadman-s 內沒收到新指令就送 0，網頁斷線也立刻送 0
-  - 沒在遙控時不發布（指令歸零後再送 QUIET_AFTER_S 秒的 0 就停）：完整模式 Nav2 也發布到 /cmd_vel_safe，閒置的網頁一直送 0 會蓋掉導航（072）
+  - 沒在遙控時不發布（指令歸零後再送 QUIET_AFTER_S 秒的 0 就停）：閒置的網頁一直送 0 會蓋掉導航（072；vio_guard 平常兩個 topic 都轉發）
   - 導航中接手：推搖桿 / 按鍵 / 按停車時取消 Nav2 的所有目標（/navigate_to_pose/_action/cancel_goal），改由網頁控制（072）
   - 同時只給一台裝置開車：別的 IP 連進來會被拒絕（網頁顯示原因），同一個 IP 重連就取代舊連線
   - 速度限制在 --max-v / --max-w 以內（網頁的滑桿只能調低）
@@ -16,7 +16,7 @@
 
 畫面：訂閱 /camera/image_raw，縮成 320×240、JPEG 傳給網頁（--preview-hz，0 表示不傳）。
 
-  pixi run python hw/teleop_web.py [--topic /cmd_vel_safe] [--port 8445] [--max-v 0.25] [--max-w 0.8]
+  pixi run python hw/teleop_web.py [--topic /cmd_vel_teleop] [--port 8445] [--max-v 0.25] [--max-w 0.8]
 """
 
 from __future__ import annotations
@@ -237,7 +237,7 @@ def local_ips() -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--topic", default="/cmd_vel_safe")
+    parser.add_argument("--topic", default="/cmd_vel_teleop")
     parser.add_argument("--port", type=int, default=8445)
     parser.add_argument("--max-v", type=float, default=0.25, help="m/s")
     parser.add_argument("--max-w", type=float, default=0.8, help="rad/s")

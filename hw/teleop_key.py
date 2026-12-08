@@ -3,10 +3,10 @@
 按住 w / s 前進 / 後退，a / d 左轉 / 右轉（可同時按方向鍵組合：w 後 a），空白鍵立刻停；放開超過 deadman_s 秒自動停（死人開關）。
 z / x 調整最高速度。q 或 Ctrl+C 離開（離開前送 0）。
 
-預設發到 /cmd_vel_safe：經過 vio_guard（VIO 失效時停車、等恢復）再到 /cmd_vel → esp32_bridge，和模擬建圖圈的駕駛同一條路。
+預設發到 /cmd_vel_teleop：經過 vio_guard（VIO 失效時停車、等恢復；manual 恢復時只轉發這個 topic，094）再到 /cmd_vel → esp32_bridge。
 不跑 vio_guard 時給 --topic /cmd_vel。
 
-  pixi run python hw/teleop_key.py [--topic /cmd_vel_safe] [--max-v 0.25] [--max-w 0.8]
+  pixi run python hw/teleop_key.py [--topic /cmd_vel_teleop] [--max-v 0.25] [--max-w 0.8]
 """
 
 from __future__ import annotations
@@ -63,7 +63,7 @@ def read_key(timeout: float) -> str | None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--topic", default="/cmd_vel_safe")
+    parser.add_argument("--topic", default="/cmd_vel_teleop")
     parser.add_argument("--max-v", type=float, default=0.25, help="m/s")
     parser.add_argument("--max-w", type=float, default=0.8, help="rad/s")
     parser.add_argument("--rate", type=float, default=20.0)

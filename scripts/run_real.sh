@@ -171,7 +171,7 @@ else
   echo "VIO 監測關閉（GUARD=0）：VIO 發散時車子不會自動停"
 fi
 start record.log ros2 bag record -s mcap --storage-preset-profile zstd_fast -o "$RUN/bag" "${BAG_TOPICS[@]}" \
-  /slam/odom /cmd_vel_safe /cmd_vel_nav /map /reloc/correction /reloc/anchor /vio_guard/state /local_costmap/costmap /global_costmap/costmap /plan
+  /slam/odom /cmd_vel_safe /cmd_vel_teleop /cmd_vel_nav /map /reloc/correction /reloc/anchor /vio_guard/state /local_costmap/costmap /global_costmap/costmap /plan
 if [[ "${VIEW:-1}" == 1 ]]; then
   start view.log env NO_GAZEBO=1 INTERACTIVE=1 USE_SIM_TIME=false NAV_DOMAIN_ID="$ROS_DOMAIN_ID" bash scripts/view_sim.sh
 fi
@@ -179,7 +179,7 @@ fi
 # --- 建圖圈（人工遙控）-------------------------------------------------------
 echo
 echo "建圖圈：車子靜止 2 秒讓 VIO 初始化後，另開終端遙控（pixi run env ROS_DOMAIN_ID=$ROS_DOMAIN_ID python hw/teleop_key.py；或 hw/teleop_web.py）"
-echo "  遙控要發 /cmd_vel_safe（兩個遙控程式的預設，不要加 --topic /cmd_vel：那會繞過 vio_guard，090）"
+echo "  遙控要發 /cmd_vel_teleop（兩個遙控程式的預設，不要加 --topic /cmd_vel：那會繞過 vio_guard；VIO 失效恢復時只轉發這個，094）"
 echo "  慢慢沿房間繞一圈（不要原地快轉），回到出發點、朝出發時的方向停好，再回到這裡按 Enter"
 echo "  （沒回到出發點也可以：途中經過走過的地方時找到的迴環會在按 Enter 約 6 秒後用上，更新紀錄 081）"
 read -r _

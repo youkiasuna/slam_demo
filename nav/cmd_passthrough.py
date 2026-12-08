@@ -77,6 +77,7 @@ def main() -> int:
             counts["stationary"] += 1
 
     node.create_subscription(Twist, "/cmd_vel_safe", on_cmd, 10)
+    node.create_subscription(Twist, "/cmd_vel_teleop", on_cmd, 10)   # 遙控（094）
     if hints:
         node.create_timer(0.05, tick)
     node.get_logger().warn("VIO 監測關閉：/cmd_vel_safe 直接轉給 /cmd_vel，VIO 發散時車子不會自動停"
