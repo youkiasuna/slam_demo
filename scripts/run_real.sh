@@ -17,6 +17,7 @@
 #   GUARD（預設 1；0 = 不用 nav/vio_guard.py，指令直接轉給馬達，見 nav/cmd_passthrough.py，072）
 #   AUTO（只錄影模式用，預設 0；1 = 同時開自動駕駛 drive/auto_drive.py，從遙控網頁按「開始自動駕駛」，073）
 #     AUTO_V（直走速度，預設 0.15 m/s）AUTO_MAX_S（一次最多幾秒，預設 30）AUTO_POLICY（模型，預設 outputs/policy/bc_v2/best.pt）
+#   ALLOW_UNKNOWN（097，預設 0：規劃不穿越建圖圈沒看過的區域）GOAL_YAW_TOL（097，預設不設 = 不要求終點朝向；之前 0.15）
 #   RPP_ANG_ACCEL（096，預設 20）：RPP 原地轉的角加速度上限。實車轉得比指令快，2.0 時指令會被量到的角速度一路拉高
 #   STARTUP_GAP_M（091，預設 99 = 停用）：建圖圈起步「VIO 位移和指令積分差」的門檻。實車指令和實際車速不成比例
 #     （12-08 VIO 2.59 m、地板里程 2.50 m、指令積分 2.08 m，差 0.5 m 被誤判失效）；「VIO 比指令快」的速度偵測照舊
@@ -203,8 +204,10 @@ sed -e "s|__BT_XML__|$ROOT/nav/config/navigate_to_pose.xml|" -e "s|use_sim_time:
     "$ROOT/nav/config/nav2_params.yaml" > "$RUN/nav2_params.yaml"
 FOOT="$(python -c "import json; print(json.load(open('$M'))['footprint'])")"
 sed -i "s|      footprint: \".*\"\(.*\)$|      footprint: \"$FOOT\"\1|" "$RUN/nav2_params.yaml"
-sed -i "s|      allow_unknown: false|      allow_unknown: true|" "$RUN/nav2_params.yaml"
-sed -i "s|      yaw_goal_tolerance: 6.28 .*$|      yaw_goal_tolerance: ${GOAL_YAW_TOL:-0.15}|" "$RUN/nav2_params.yaml"
+# 097：預設和模擬一樣不穿越 unknown、不要求終點朝向。12-08 full093 第 1 個目標路線改穿建圖圈沒看過的區域、繞進死角（095）；
+# 第 5 次 VIO 失效前就是到達後轉向終點朝向的原地轉（096）。ALLOW_UNKNOWN=1、GOAL_YAW_TOL=0.15 是 060–096 的實車設定
+[[ "${ALLOW_UNKNOWN:-0}" == 1 ]] && sed -i "s|      allow_unknown: false|      allow_unknown: true|" "$RUN/nav2_params.yaml"
+[[ -n "${GOAL_YAW_TOL:-}" ]] && sed -i "s|      yaw_goal_tolerance: 6.28 .*$|      yaw_goal_tolerance: $GOAL_YAW_TOL|" "$RUN/nav2_params.yaml"
 # RPP 原地轉的輸出被夾在「量到的角速度 ± max_angular_accel × 0.05 s」：實車轉得比指令快（指令 0.77 → 實際 0.90），
 # 2.0 時指令一路被拉高（0.77 → 1.07 → 1.38 rad/s），12-08 full093 原地轉 18% 超過 0.8、最大 2.02，第 5 次 VIO 失效前到 1.47（更新紀錄 096）
 sed -i "s|      max_angular_accel: 2.0$|      max_angular_accel: ${RPP_ANG_ACCEL:-20.0}|" "$RUN/nav2_params.yaml"
@@ -221,7 +224,7 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 timeout 20 ros2 topic pub --once /vio_guard/nav_started std_msgs/msg/Empty "{}" > /dev/null 2>&1 || true
-echo "導航：在 RViz 用 2D Goal Pose（按住目標點、往車頭方向拖、放開）指定目標；Ctrl+C 結束（急停：直接切馬達電源）"
+echo "導航：在 RViz 用 2D Goal Pose（按住目標點、往車頭方向拖、放開）指定目標（要在建圖圈看過的可通行區，097 起不穿越未知區）；Ctrl+C 結束（急停：直接切馬達電源）"
 python nav/goal_marker.py --out "$RUN/goals_log.json" --wall-time &
 GOAL_PID=$!
 trap 'kill -INT "$GOAL_PID" 2>/dev/null' INT
