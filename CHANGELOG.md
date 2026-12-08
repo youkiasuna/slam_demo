@@ -4,6 +4,7 @@
 
 | 日期 | 編號 | 摘要 | 完整紀錄 |
 | --- | --- | --- | --- |
+| 2026-12-08 | 098 | 實車流程不接硬體重播：`tools/replay_real.py`（bag 的影像、camera_info、IMU、遙控指令照錄影節奏、時間戳換成現在重發）、run_real 的 `REPLAY_BAG` / `REPLAY_UNTIL` / `REPLAY_ENTER_AT`。重播 full093：建圖圈 34.7 m 沒失效、迴環 0.48 m；實際載入 max_angular_accel 20、yaw 6.28、allow_unknown false、teleop_topic /cmd_vel_teleop；遙控經 vio_guard 轉發、失效後 Nav2 指令不再到 /cmd_vel；路線 100% 走已知空地。車不會照指令動，導航本身驗證不了 | [098](docs/updates/2026-12-08_098_實車流程不接硬體重播.md) |
 | 2026-12-08 | 097 | 實車導航改回和模擬一樣：預設不穿越未知區（`ALLOW_UNKNOWN`，預設 0）、不要求終點朝向（`GOAL_YAW_TOL`，預設不設）。060 起實車是 allow_unknown true、0.15 rad，full093 第 1 個目標穿未知區繞進死角（095），第 5 次失效在到達後轉向終點朝向時（096）。bash -n 與預設 nav2_params 檢查通過；實車未驗證 | [097](docs/updates/2026-12-08_097_實車導航不穿越未知區_不要求終點朝向.md) |
 | 2026-12-08 | 096 | 查 095 到達時原地轉 1.02 rad/s 的來源：不是激勵，是 RPP `rotateToHeading` 把輸出夾在 odom 角速度 ±`max_angular_accel`×0.05（±0.1）；實車轉得比指令快（原地轉實際/指令 1.46–1.80），指令一路被拉高（0.77 → 1.07 → 1.38）。full093 原地轉 18% 超過 0.8、最大 2.02；第 2、5 次失效前都有 > 1.1 的段落。run_real 把 RPP `max_angular_accel` 改成 `RPP_ANG_ACCEL`（預設 20），模擬不變。模型：2.0 時 1 s 到 1.41（實車 1.38–1.47），20 時固定 0.60。實車未驗證 | [096](docs/updates/2026-12-08_096_實車原地轉越轉越快.md) |
 | 2026-12-08 | 095 | 離線分析 full093 導航中的 VIO 失效。更正 094：(4.82, 0.78) 是車真的開到的位置，不是 VIO 漂 2.6 m。貼紙（新工具 `tools/tags/nav_tag_check.py`）：導航中 16 次造訪定位差中位 0.02–0.18 m。第 1 個目標失敗：929 s 通道在 costmap 被暫時擋住，路線改穿未知區（`allow_unknown: true`）繞進死角。真正發散的 3 次失效前分別是貼近櫃子、人的腳擋住鏡頭、到達時原地快轉（陀螺儀最大 1.78 rad/s、畫面模糊）；另 3 次是 120 s 沒錨定。程式沒改 | [095](docs/updates/2026-12-08_095_實車導航中VIO失效原因.md) |

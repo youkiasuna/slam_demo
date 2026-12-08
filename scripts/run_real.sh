@@ -17,6 +17,7 @@
 #   GUARD（預設 1；0 = 不用 nav/vio_guard.py，指令直接轉給馬達，見 nav/cmd_passthrough.py，072）
 #   AUTO（只錄影模式用，預設 0；1 = 同時開自動駕駛 drive/auto_drive.py，從遙控網頁按「開始自動駕駛」，073）
 #     AUTO_V（直走速度，預設 0.15 m/s）AUTO_MAX_S（一次最多幾秒，預設 30）AUTO_POLICY（模型，預設 outputs/policy/bc_v2/best.pt）
+#   REPLAY_BAG（098）：不接硬體，重播實車錄影 <run>/bag 取代 ESP32 與手機；REPLAY_UNTIL 重播到 bag 開始後幾秒、REPLAY_ENTER_AT 播到幾秒時當作按 Enter、REPLAY_CMD_FROM 錄影的遙控 topic
 #   ALLOW_UNKNOWN（097，預設 0：規劃不穿越建圖圈沒看過的區域）GOAL_YAW_TOL（097，預設不設 = 不要求終點朝向；之前 0.15）
 #   RPP_ANG_ACCEL（096，預設 20）：RPP 原地轉的角加速度上限。實車轉得比指令快，2.0 時指令會被量到的角速度一路拉高
 #   STARTUP_GAP_M（091，預設 99 = 停用）：建圖圈起步「VIO 位移和指令積分差」的門檻。實車指令和實際車速不成比例
@@ -72,12 +73,19 @@ FLOOR="${FLOOR:-0}"
 [[ "$FLOOR" == 1 && "$RECORD_ONLY" == 1 ]] && echo "RECORD_ONLY=1 時 FLOOR 不作用：即時看用 scripts/view_vio_live.sh（預設開地板里程），離線用 tools/floor_odom.py --bag"
 
 # --- 感測器 -----------------------------------------------------------------
-if [[ "${FAKE_ESP32:-0}" == 1 ]]; then
+if [[ -n "${REPLAY_BAG:-}" ]]; then
+  # 不接硬體重播實車錄影（098）：tools/replay_real.py 取代 esp32_bridge 與 phone_bridge，時間戳換成現在；
+  # 錄影的遙控指令（REPLAY_CMD_FROM，094 前是 /cmd_vel_safe）發到 /cmd_vel_teleop。REPLAY_UNTIL：重播到 bag 開始後幾秒
+  start replay.log python tools/replay_real.py "$REPLAY_BAG" --until "${REPLAY_UNTIL:-inf}" \
+    --cmd-from "${REPLAY_CMD_FROM:-/cmd_vel_safe}" --cmd-to /cmd_vel_teleop \
+    ${REPLAY_ENTER_AT:+--mark-at "$REPLAY_ENTER_AT" --mark-file "$RUN/replay_enter"}
+elif [[ "${FAKE_ESP32:-0}" == 1 ]]; then
   FAKE_ARGS=(); [[ "$WHEEL" == 1 ]] && FAKE_ARGS=(--wheels)
   start fake_esp32.log python hw/fake_esp32.py "${FAKE_ARGS[@]}"
   ESP32_IP=127.0.0.1
 fi
-: "${ESP32_IP:?需要 ESP32_IP（韌體開機時序列埠會印出），或 FAKE_ESP32=1}"
+if [[ -z "${REPLAY_BAG:-}" ]]; then
+: "${ESP32_IP:?需要 ESP32_IP（韌體開機時序列埠會印出），或 FAKE_ESP32=1，或 REPLAY_BAG}"
 start esp32.log python hw/esp32_bridge.py --ros-args -p esp32_ip:="$ESP32_IP" \
   -p track_width:="$(jget "m['track_width']")" -p imu_axes:="$(jget "m['imu']['axes']")" \
   -p imu_rpy_deg:="[$(jget "m['imu']['rpy_in_base_deg']" | tr ' ' ',')]" \
@@ -87,6 +95,7 @@ start esp32.log python hw/esp32_bridge.py --ros-args -p esp32_ip:="$ESP32_IP" \
 start phone.log python phone/phone_bridge.py --port "${PHONE_PORT:-8443}" --imu-topic /phone/imu \
   --expect-size "$(jget "m['camera']['width']")x$(jget "m['camera']['height']")" \
   --camera-config "$ROOT/$(python -c "import yaml;print(yaml.safe_load(open('${CAR:-$ROOT/hw/car.yaml}'))['camera']['calibration'])")"
+fi
 start rsp.log ros2 run robot_state_publisher robot_state_publisher --ros-args -p robot_description:="$(< "$RUN/car/car.urdf")"
 echo "手機 Chrome 開 phone.log 裡的 https 網址（$(grep -m1 -o 'https://[^ ]*' "$RUN/phone.log" 2>/dev/null || echo "https://<這台主機 IP>:${PHONE_PORT:-8443}")），按開始"
 CHECK_ARGS=(--real --timeout "${TOPIC_TIMEOUT:-180}" --min-camera-hz 10); [[ "$WHEEL" == 1 ]] && CHECK_ARGS+=(--wheel)
@@ -184,7 +193,12 @@ echo "建圖圈：車子靜止 2 秒讓 VIO 初始化後，另開終端遙控（
 echo "  遙控要發 /cmd_vel_teleop（兩個遙控程式的預設，不要加 --topic /cmd_vel：那會繞過 vio_guard；VIO 失效恢復時只轉發這個，094）"
 echo "  慢慢沿房間繞一圈（不要原地快轉），回到出發點、朝出發時的方向停好，再回到這裡按 Enter"
 echo "  （沒回到出發點也可以：途中經過走過的地方時找到的迴環會在按 Enter 約 6 秒後用上，更新紀錄 081）"
-read -r _
+if [[ -n "${REPLAY_BAG:-}" && -n "${REPLAY_ENTER_AT:-}" ]]; then
+  # 重播（098）：播到 REPLAY_ENTER_AT 秒時當作按 Enter
+  until [[ -f "$RUN/replay_enter" ]]; do sleep 1; done; echo "（重播：第 $REPLAY_ENTER_AT 秒，當作按 Enter）"
+else
+  read -r _
+fi
 if [[ "$RELOC" == 1 && "$LOOP" == 1 ]]; then
   srv_call /relocalizer/close_loop std_srvs/srv/Trigger | tail -1
   # 等迴環修正的結果（最多 20 s；回到起點的迴環量測要 3 次一致，沒回到起點時 6 s 後改用途中的迴環）
