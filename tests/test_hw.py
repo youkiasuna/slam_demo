@@ -469,7 +469,7 @@ def test_nav_dashboard_grid_goal_and_downsample():
 
 
 def test_teleop_web_dashboard_goal_and_command():
-    """網頁點目標 → dashboard.send_goal；流程按鈕 → dashboard.command；還沒進入導航階段時提示。"""
+    """網頁點目標 → dashboard.send_goal（回傳的文字轉給網頁）；流程按鈕 → dashboard.command。"""
     import asyncio
     import json
     from aiohttp import web
@@ -495,10 +495,53 @@ def test_teleop_web_dashboard_goal_and_command():
             assert json.loads((await ws.receive()).data)["dashboard"] is True
             await ws.send_str(json.dumps({"type": "goal", "x": 1.5, "y": -0.5}))
             info = json.loads((await ws.receive()).data)
-            assert dash.goals == [(1.5, -0.5)] and "還沒進入導航階段" in info["text"]
+            assert dash.goals == [(1.5, -0.5)] and info["text"] == "已送出目標"
             await ws.send_str(json.dumps({"type": "app_cmd", "cmd": "finish_lap"}))
             json.loads((await ws.receive()).data)
             assert dash.cmds == ["finish_lap"]
+            await ws.close()
+
+    asyncio.run(run())
+
+
+def test_nav_dashboard_goal_gate_and_path_length():
+    """websim 12-09：導航階段之前送的目標沒有程式收，直接擋下並說明；路線剩餘長度。"""
+    import math
+    from hw.nav_dashboard import GOAL_STATUS, NavDashboard, goal_allowed, path_length
+    assert goal_allowed(None) and goal_allowed("navigating")
+    assert not goal_allowed("exploring") and not goal_allowed("mapping")
+    assert math.isclose(path_length([(0, 0), (3, 4), (3, 5)]), 6.0) and path_length([]) == 0.0
+    assert GOAL_STATUS[4] == "已到達" and GOAL_STATUS[6].startswith("失敗")
+    d = NavDashboard.__new__(NavDashboard)        # 不建 ROS 節點，只測擋下的分支
+    d.phase = "exploring"
+    assert "進入導航階段後" in d.send_goal(1.0, 2.0)
+
+
+def test_teleop_web_cancels_nav_once_per_takeover():
+    """websim 12-09：一直推搖桿時每秒取消一次（連送 97 次）→ 只在停著 → 開始推時取消一次。"""
+    import asyncio
+    import json
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from hw.teleop_web import TeleopWeb
+
+    async def run():
+        node = _TeleopNode()
+        t = TeleopWeb(node, "/cmd_vel", 0.25, 0.8)
+        t.CANCEL_EVERY_S = 0.0
+        app = web.Application()
+        app.router.add_get("/ws", t.websocket)
+        async with TestClient(TestServer(app)) as client:
+            ws = await client.ws_connect("/ws")
+            await ws.receive()                     # hello
+            for _ in range(5):
+                await ws.send_str(json.dumps({"type": "cmd", "v": 0.1, "w": 0.0}))
+                await asyncio.sleep(0.02)
+            assert node.cancel.calls == 1
+            await ws.send_str(json.dumps({"type": "cmd", "v": 0.0, "w": 0.0}))   # 放開
+            await ws.send_str(json.dumps({"type": "cmd", "v": 0.0, "w": 0.3}))   # 再推
+            await asyncio.sleep(0.05)
+            assert node.cancel.calls == 2
             await ws.close()
 
     asyncio.run(run())

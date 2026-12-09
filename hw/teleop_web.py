@@ -73,6 +73,7 @@ class TeleopWeb:
         self.cancel_cli = node.create_client(CancelGoal, "/navigate_to_pose/_action/cancel_goal")
         self.last_active = -1e9     # 最後一次送非 0 指令的時間
         self.last_cancel = -1e9
+        self.manual_driving = False   # 正在推搖桿 / 按鍵（cancel_nav 只在開始推的那一下）
         self.node = node
         self.pub = node.create_publisher(Twist, topic, 10)
         self.topic = topic
@@ -165,10 +166,15 @@ class TeleopWeb:
                     if self.state.v or self.state.w:
                         if self.auto:
                             await self.auto_off(ws, "手動接手：自動駕駛已關閉")
-                        if self.cancel_nav(now):
+                        # 只在「停著 → 開始推」時取消一次；一直推著不再重送（websim 12-09：每秒一次，連送 97 次）
+                        if not self.manual_driving and self.cancel_nav(now):
                             await ws.send_str(json.dumps({"type": "info", "text": "已取消導航目標，改由網頁控制"}))
+                        self.manual_driving = True
+                    else:
+                        self.manual_driving = False
                 elif m.get("type") == "stop":
                     self.state.stop()
+                    self.manual_driving = False
                     self.last_active = now          # 再送 QUIET_AFTER_S 秒的 0
                     if self.auto:
                         await self.auto_off(ws, "已停車：自動駕駛已關閉")
@@ -182,8 +188,6 @@ class TeleopWeb:
                         await self.auto_off(ws, "自動駕駛已關閉")
                 elif m.get("type") == "goal" and self.dashboard is not None:
                     text = self.dashboard.send_goal(float(m["x"]), float(m["y"]))
-                    if self.dashboard.phase not in (None, "navigating"):
-                        text += "（還沒進入導航階段，Nav2 開了才會執行）"
                     await ws.send_str(json.dumps({"type": "info", "text": text}))
                 elif m.get("type") == "app_cmd" and self.dashboard is not None:
                     await ws.send_str(json.dumps({"type": "info", "text": self.dashboard.command(str(m.get("cmd")))}))

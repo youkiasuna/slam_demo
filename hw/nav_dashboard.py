@@ -44,6 +44,18 @@ def goal_yaw(robot_xy: tuple[float, float] | None, goal_xy: tuple[float, float])
     return math.atan2(dy, dx) if math.hypot(dx, dy) > 1e-3 else 0.0
 
 
+GOAL_STATUS = {1: "已接受", 2: "前往中", 3: "取消中", 4: "已到達", 5: "已取消", 6: "失敗（Nav2 中止）"}
+GOAL_PHASES = (None, "navigating")   # 這些流程階段才收目標（None：沒有流程狀態，例如模擬）
+
+
+def goal_allowed(phase: str | None) -> bool:
+    return phase in GOAL_PHASES
+
+
+def path_length(points: list) -> float:
+    return float(sum(math.dist(points[k], points[k + 1]) for k in range(len(points) - 1)))
+
+
 def downsample(points: list, limit: int = 200) -> list:
     if len(points) <= limit:
         return points
@@ -70,6 +82,9 @@ class NavDashboard:
         node.create_subscription(Path, "/plan", self.on_plan, 1)
         node.create_subscription(String, "/vio_guard/state", lambda m: setattr(self, "guard", m.data), latched)
         node.create_subscription(String, "/app/phase", lambda m: setattr(self, "phase", m.data), latched)
+        from action_msgs.msg import GoalStatusArray
+        self.goal_status = None     # Nav2 最新一個目標的狀態碼（GOAL_STATUS）
+        node.create_subscription(GoalStatusArray, "/navigate_to_pose/_action/status", self.on_goal_status, latched)
         self.goal_pub = node.create_publisher(PoseStamped, goal_topic, 10)
         self.cmd_pub = node.create_publisher(String, "/app/command", 10)
         self.tf_buffer = Buffer()
@@ -77,6 +92,11 @@ class NavDashboard:
 
     def on_map(self, msg) -> None:
         self.grid, self.grid_seq = msg, self.grid_seq + 1
+
+    def on_goal_status(self, msg) -> None:
+        if msg.status_list:
+            latest = max(msg.status_list, key=lambda st: (st.goal_info.stamp.sec, st.goal_info.stamp.nanosec))
+            self.goal_status = int(latest.status)
 
     def on_plan(self, msg) -> None:
         self.plan = downsample([(round(p.pose.position.x, 3), round(p.pose.position.y, 3)) for p in msg.poses])
@@ -108,9 +128,14 @@ class NavDashboard:
 
     def status_message(self) -> dict:
         return {"type": "nav", "pose": self.pose(), "plan": self.plan, "guard": self.guard, "phase": self.phase,
-                "phase_text": PHASE_NAMES.get(self.phase, self.phase), "goal": self.last_goal}
+                "phase_text": PHASE_NAMES.get(self.phase, self.phase), "goal": self.last_goal,
+                "goal_allowed": goal_allowed(self.phase), "goal_status": GOAL_STATUS.get(self.goal_status),
+                "remaining_m": round(path_length(self.plan), 2) if self.plan and self.goal_status in (1, 2) else None}
 
     def send_goal(self, x: float, y: float) -> str:
+        if not goal_allowed(self.phase):
+            # 導航階段之前沒有程式收目標（模擬 goal_marker、實車 run_real 都在導航階段才開），送了也會不見（websim 12-09）
+            return f"現在是「{PHASE_NAMES.get(self.phase, self.phase)}」，進入導航階段後才能送目標"
         p = self.pose()
         yaw = goal_yaw(p[:2] if p else None, (x, y))
         msg = self.PoseStamped()

@@ -42,6 +42,7 @@
     <tr><td>流程</td><td id="nPhase">—</td></tr>
     <tr><td>VIO / 定位</td><td id="nGuard">—</td></tr>
     <tr><td>車子位置（map）</td><td id="nPose">—</td></tr>
+    <tr><td>目標</td><td id="nGoal">—</td></tr>
   </table>
   <button id="finishLap" class="go hidden">建圖圈完成</button>
   <canvas id="map" width="600" height="600"></canvas>
@@ -59,7 +60,7 @@
     <button id="stop">停車</button>
   </div>
 </div>
-<div class="card">
+<div class="card hidden" id="autoCard">
   <button id="auto" class="go">開始自動駕駛</button>
   <p class="muted">車子照模型的判斷開（一次有時間上限，預設 30 秒；前方太近時不會往前）。推搖桿、按鍵盤、按停車、切到別的分頁或關掉網頁都會立刻停止自動駕駛。</p>
   <table>
@@ -133,6 +134,7 @@ function showAuto(on) {
   $("auto").className = on ? "" : "go";
 }
 function showAutoStatus(m) {
+  $("autoCard").classList.remove("hidden");   // 有自動駕駛程式回報才顯示（沒開時按了沒反應，websim 12-09）
   const s = m.status;
   if (m.age > 2) { $("aState").textContent = "自動駕駛程式沒有回應"; $("aState").className = "bad"; return; }
   $("aState").textContent = STATE_NAMES[s.state] || s.state;
@@ -251,6 +253,7 @@ function draw() {
     g.closePath(); g.fill();
   }
 }
+let goalAllowed = true;
 function showNav(m) {
   nav = m;
   $("nPhase").textContent = m.phase_text || "—（run_real 沒開流程狀態）";
@@ -258,6 +261,15 @@ function showNav(m) {
   $("nGuard").className = m.guard && m.guard !== "ok" ? "bad" : "";
   $("nPose").textContent = m.pose ? `${m.pose[0].toFixed(2)}, ${m.pose[1].toFixed(2)}，${(m.pose[2] * 180 / Math.PI).toFixed(0)}°` : "—（還沒有 map → base_link）";
   $("finishLap").classList.toggle("hidden", m.phase !== "mapping");
+  if (m.goal) {
+    const rest = m.remaining_m != null ? `，路線剩 ${m.remaining_m.toFixed(1)} m` : "";
+    $("nGoal").textContent = `(${m.goal[0].toFixed(2)}, ${m.goal[1].toFixed(2)})：${m.goal_status || "等待 Nav2"}${rest}`;
+    $("nGoal").className = m.goal_status && m.goal_status.startsWith("失敗") ? "bad" : "";
+  } else {
+    $("nGoal").textContent = "—";
+  }
+  goalAllowed = m.goal_allowed !== false;
+  updateSendGoal();
   draw();
 }
 $("map").addEventListener("pointerdown", (e) => {
@@ -265,14 +277,21 @@ $("map").addEventListener("pointerdown", (e) => {
   const cv = $("map"), r = cv.getBoundingClientRect(), v = curView();
   const px = v.x0 + (e.clientX - r.left) / r.width * v.size, py = v.y0 + (e.clientY - r.top) / r.height * v.size;
   pick = imgToWorld(px, py);
-  $("sendGoal").disabled = false; $("sendGoal").textContent = `送出目標 (${pick[0].toFixed(2)}, ${pick[1].toFixed(2)})`;
+  updateSendGoal();
   draw();
 });
 $("sendGoal").onclick = () => {
   if (!pick) return;
   send({ type: "goal", x: pick[0], y: pick[1] });
-  pick = null; $("sendGoal").disabled = true; $("sendGoal").textContent = "送出目標"; draw();
+  pick = null; updateSendGoal(); draw();
 };
+function updateSendGoal() {
+  // 導航階段之前沒有程式收目標（伺服器也會擋），按鈕不給按並寫原因
+  const b = $("sendGoal");
+  if (!goalAllowed) { b.disabled = true; b.textContent = "進入導航階段後才能送目標"; return; }
+  b.disabled = !pick;
+  b.textContent = pick ? `送出目標 (${pick[0].toFixed(2)}, ${pick[1].toFixed(2)})` : "送出目標（先點地圖）";
+}
 $("fitMap").onclick = () => { follow = !follow; draw(); };
 $("finishLap").onclick = () => {
   if (confirm("車子已回到出發點、朝出發時的方向停好了嗎？確定後開始迴環修正、建地圖")) send({ type: "app_cmd", cmd: "finish_lap" });
