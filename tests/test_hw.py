@@ -517,6 +517,15 @@ def test_nav_dashboard_goal_gate_and_path_length():
     assert "進入導航階段後" in d.send_goal(1.0, 2.0)
 
 
+def test_costmap_to_bgra_colors():
+    """會撞（253–254）紅、膨脹區橘且越近越不透明、空地與未知透明；上下翻轉同地圖。"""
+    from hw.nav_dashboard import costmap_to_bgra
+    img = costmap_to_bgra([0, 254, 253, 100, 10, -1], 3, 2)   # 第 0 列（y 最小）：0、254、253
+    assert img.shape == (2, 3, 4)
+    assert img[1, 0, 3] == 0 and tuple(img[1, 1]) == (40, 40, 220, 150) and tuple(img[1, 2]) == (40, 40, 220, 150)
+    assert img[0, 0, 3] > img[0, 1, 3] > 0 and img[0, 2, 3] == 0       # 100 比 10 不透明；−1 透明
+
+
 def test_footprint_clearance_from_local_costmap():
     """車身矩形（半長 0.21、半寬 0.16）到致命格的距離；車子轉 90° 後側邊變前方。"""
     import math

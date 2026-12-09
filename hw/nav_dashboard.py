@@ -36,6 +36,20 @@ def grid_to_gray(data, width: int, height: int) -> np.ndarray:
     return img[::-1].copy()
 
 
+def costmap_to_bgra(data, width: int, height: int) -> np.ndarray:
+    """Nav2 costmap → 疊在地圖上的半透明影像（BGRA，上下翻轉同 grid_to_gray）：
+    253–254（車子中心進去就會撞：障礙物本身與內切半徑）紅色；1–252（膨脹區，越近障礙越不透明）橘色；0 與 255（未知）透明。"""
+    g = np.asarray(data, dtype=np.int16).reshape(height, width)
+    g = np.where(g < 0, 255, g)   # OccupancyGrid 的 −1（未知）
+    img = np.zeros((height, width, 4), np.uint8)
+    lethal = (g >= 253) & (g <= 254)
+    inflated = (g >= 1) & (g <= 252)
+    img[lethal] = (40, 40, 220, 150)
+    img[inflated, :3] = (0, 140, 255)
+    img[inflated, 3] = (20 + g[inflated] * 90 // 252).astype(np.uint8)
+    return img[::-1].copy()
+
+
 def goal_yaw(robot_xy: tuple[float, float] | None, goal_xy: tuple[float, float]) -> float:
     """目標朝向：從車子指向目標；不知道車子在哪時 0。"""
     if robot_xy is None:
@@ -102,6 +116,8 @@ class NavDashboard:
         node.create_subscription(Path, "/plan", self.on_plan, 1)
         node.create_subscription(String, "/vio_guard/state", lambda m: setattr(self, "guard", m.data), latched)
         node.create_subscription(String, "/app/phase", lambda m: setattr(self, "phase", m.data), latched)
+        self.costmap, self.costmap_seq = None, 0   # /global_costmap/costmap（map 座標）
+        node.create_subscription(OccupancyGrid, "/global_costmap/costmap", self.on_costmap, latched)
         self.local = None           # /local_costmap/costmap（odom 座標）
         self.monitor = None         # /collision_monitor_state 的 action_type
         node.create_subscription(OccupancyGrid, "/local_costmap/costmap", lambda m: setattr(self, "local", m), 1)
@@ -121,6 +137,24 @@ class NavDashboard:
 
     def on_map(self, msg) -> None:
         self.grid, self.grid_seq = msg, self.grid_seq + 1
+
+    def on_costmap(self, msg) -> None:
+        self.costmap, self.costmap_seq = msg, self.costmap_seq + 1
+
+    def costmap_message(self) -> tuple[int, dict] | None:
+        """(序號, 網頁訊息)：global costmap 的半透明 PNG；沒有時 None。"""
+        import base64
+
+        import cv2
+        msg, seq = self.costmap, self.costmap_seq
+        if msg is None:
+            return None
+        info = msg.info
+        ok, png = cv2.imencode(".png", costmap_to_bgra(msg.data, info.width, info.height))
+        if not ok:
+            return None
+        return seq, {"type": "costmap", "png": base64.b64encode(png.tobytes()).decode(), "resolution": info.resolution,
+                     "origin": [info.origin.position.x, info.origin.position.y], "width": info.width, "height": info.height}
 
     def on_goal_status(self, msg) -> None:
         if msg.status_list:

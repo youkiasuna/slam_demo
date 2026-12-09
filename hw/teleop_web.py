@@ -92,6 +92,7 @@ class TeleopWeb:
         node.create_subscription(String, "/auto_drive/status", self.on_auto_status, 10)
         self.dashboard = dashboard          # NavDashboard 或 None
         self.map_sent = {}                  # 每個連線已送過的地圖序號
+        self.cost_sent, self.cost_sent_t = {}, -1e9   # global costmap 已送的序號、時間
 
     def on_auto_status(self, msg) -> None:
         self.auto_status, self.auto_status_t = msg.data, time.monotonic()
@@ -242,6 +243,13 @@ class TeleopWeb:
                     if mm is not None:
                         self.map_sent = {id(ws): mm[0]}
                         await ws.send_str(json.dumps(mm[1]))
+                # global costmap（會撞的範圍）：改了才送，最多每 2 秒一次（Nav2 約 1 Hz 整張重發）
+                now = time.monotonic()
+                if self.cost_sent.get(id(ws)) != self.dashboard.costmap_seq and now - self.cost_sent_t >= 2.0:
+                    cm = self.dashboard.costmap_message()
+                    if cm is not None:
+                        self.cost_sent, self.cost_sent_t = {id(ws): cm[0]}, now
+                        await ws.send_str(json.dumps(cm[1]))
             except ConnectionResetError:
                 pass
 

@@ -49,7 +49,8 @@
   <button id="finishLap" class="go hidden">建圖圈完成</button>
   <canvas id="map" width="600" height="600"></canvas>
   <p class="muted" id="mapNote">等待地圖…（點地圖選目標，再按「送出目標」；灰 = 沒看過、白 = 空地、黑 = 障礙；藍箭頭 = 車子、綠線 = 規劃路線）</p>
-  <div class="row"><button id="sendGoal" class="blue" disabled>送出目標</button><button id="fitMap" class="go">全圖 / 跟隨車子</button></div>
+  <div class="row"><button id="sendGoal" class="blue" disabled>送出目標</button><button id="fitMap" class="go">全圖 / 跟隨車子</button><button id="costBtn" class="go">隱藏會撞的範圍</button></div>
+  <p class="muted">紅 = 會撞（車子中心進去車身就碰到障礙物）、橘 = 靠近障礙物（越深越近，Nav2 規劃會避開）；地圖記住的障礙物加上即時深度看到的</p>
 </div>
 <div class="grid">
   <div class="card">
@@ -124,6 +125,8 @@ function connect() {
       showAutoStatus(m);
     } else if (m.type === "map") {
       loadMap(m);
+    } else if (m.type === "costmap") {
+      loadCostmap(m);
     } else if (m.type === "nav") {
       showNav(m);
     }
@@ -219,6 +222,12 @@ function loadMap(m) {
   };
   img.src = "data:image/png;base64," + m.png;
 }
+let costImg = null, costInfo = null, showCost = true;
+function loadCostmap(m) {
+  const img = new Image();
+  img.onload = () => { costImg = img; costInfo = m; draw(); };
+  img.src = "data:image/png;base64," + m.png;
+}
 function curView() {   // 影像像素座標的顯示範圍
   if (!follow || !nav || !nav.pose || !mapInfo) return view;
   const [px, py] = worldToImg(nav.pose[0], nav.pose[1]), size = 6 / mapInfo.resolution;
@@ -238,6 +247,12 @@ function draw() {
   const toCv = (x, y) => { const [px, py] = worldToImg(x, y); return [(px - v.x0) * k, (py - v.y0) * k]; };
   g.imageSmoothingEnabled = false;
   g.drawImage(mapImg, v.x0, v.y0, v.size, v.size, 0, 0, cv.width, cv.height);
+  if (showCost && costImg) {
+    // global costmap 疊在地圖上：左上角是 (origin.x, origin.y + 高)，用世界座標換到畫布
+    const [cx0, cy0] = toCv(costInfo.origin[0], costInfo.origin[1] + costInfo.height * costInfo.resolution);
+    const s = costInfo.resolution / mapInfo.resolution * k;
+    g.drawImage(costImg, cx0, cy0, costInfo.width * s, costInfo.height * s);
+  }
   if (nav && nav.plan && nav.plan.length > 1) {
     g.strokeStyle = "#16a34a"; g.lineWidth = 3; g.beginPath();
     nav.plan.forEach(([x, y], i) => { const [cx, cy] = toCv(x, y); i ? g.lineTo(cx, cy) : g.moveTo(cx, cy); });
@@ -303,6 +318,9 @@ function updateSendGoal() {
   b.textContent = pick ? `送出目標 (${pick[0].toFixed(2)}, ${pick[1].toFixed(2)})` : "送出目標（先點地圖）";
 }
 $("fitMap").onclick = () => { follow = !follow; draw(); };
+$("costBtn").onclick = () => {
+  showCost = !showCost; $("costBtn").textContent = showCost ? "隱藏會撞的範圍" : "顯示會撞的範圍"; draw();
+};
 $("finishLap").onclick = () => {
   if (confirm("車子已回到出發點、朝出發時的方向停好了嗎？確定後開始迴環修正、建地圖")) send({ type: "app_cmd", cmd: "finish_lap" });
 };
