@@ -1269,3 +1269,10 @@ def test_relocalizer_counts_lap_on_strong_start_match():
     assert fake.laps == 1
     count(51.0, [(kfs[2], 260)])          # 1.2 + 2.0 = 3.2 m 內
     assert fake.laps == 2 and sent == [1, 2]
+
+
+def test_loop_drift_limit_grows_with_lap_length():
+    from nav.relocalizer import loop_drift_limit
+    assert loop_drift_limit(2.0, 0.06, 20.0) == 2.0            # 一圈短：固定下限
+    assert abs(loop_drift_limit(2.0, 0.06, 51.6) - 3.096) < 1e-9   # rs11 兩圈 51.6 m：2.20 m 的量測要能接受
+    assert loop_drift_limit(2.0, 0.06, 51.6) > 2.20

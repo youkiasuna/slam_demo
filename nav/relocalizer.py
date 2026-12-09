@@ -66,6 +66,11 @@ from nav.live_mapper import scan_ok, transform_to_matrix  # noqa: E402
 from nav.slam_tf_bridge import matrix_to_quat, partial_loop_correction, quat_to_matrix, rot_z, se3, yaw_of  # noqa: E402
 
 
+def loop_drift_limit(base_m: float, frac: float, traveled_m: float) -> float:
+    """終點對起點迴環量測可接受的最大漂移（114）：固定下限 base_m，建圖圈越長越寬（frac × 走過距離）。"""
+    return max(base_m, frac * traveled_m)
+
+
 @dataclass
 class Keyframe:
     t_map_cam: np.ndarray
@@ -587,6 +592,9 @@ class Relocalizer(Node):
         p("corr_free_radius_m", 0.15)     # 一般重新定位的修正同理（見 correction_into_obstacle）
         p("loop_early_frac", 0.3)      # 迴環修正只比對建圖圈前段（走過距離的前 30%）的關鍵幀
         p("loop_max_m", 2.0)           # 整圈漂移超過這個值視為誤匹配
+        # 114：上限隨建圖圈長度放寬 max(loop_max_m, loop_max_frac × 走過距離)。rs11（兩圈 51.6 m）6 次一致量到 2.20 m 被丟掉，
+        # 退回只用途中迴環，地圖整體偏 0.75 m；實車 full090 44 m 漂 1.93 m（4.4%）。誤匹配仍要 anchor_votes 票一致
+        p("loop_max_frac", 0.06)
         p("loop_detect", True)         # 建圖圈每個關鍵幀找外觀迴環（位姿圖用，loop_posegraph 開才有作用）
         p("loop_top_k", 5)             # 外觀分數前幾名做 PnP
         p("loop_min_gap_m", 3.0)       # 走過距離差這麼多以上才算迴環
@@ -617,7 +625,7 @@ class Relocalizer(Node):
                                       "scan_recover_edge", "scan_recover_min_turn_deg", "scan_recover_orb_veto_m", "loop_posegraph", "scan_recover_agree_m",
                                       "scan_recover_agree_deg",
                                       "mv_min_spread_deg", "boot_narrow_travel_m", "mv_max_rms_px", "mv_max_sigma_m", "mv_max_sigma_deg", "mv_narrow_max_sigma_m", "anchor_free_radius_m", "corr_free_radius_m",
-                                      "loop_early_frac", "loop_max_m", "nav_kf_window_s", "nav_kf_max_shift_m",
+                                      "loop_early_frac", "loop_max_m", "loop_max_frac", "nav_kf_window_s", "nav_kf_max_shift_m",
                                       "loop_detect", "loop_top_k", "loop_min_gap_m", "loop_support_min", "loop_fallback_s",
                                       "loop_open_min_edges", "loop_edge_min_inliers", "loop_vio_gate", "anchor_settle_s", "lap_start_window_m", "lap_min_inliers",
                                       "nav_kf_max_deg", "nav_kf_dist_m", "nav_kf_max")}
@@ -1418,10 +1426,11 @@ class Relocalizer(Node):
             if self.open_lap(t_map_cam_vio, stamp):
                 return
         early = [kf for kf in self.keyframes if kf.traveled <= self.cfg["loop_early_frac"] * self.traveled]
+        loop_max = loop_drift_limit(self.cfg["loop_max_m"], self.cfg["loop_max_frac"], self.traveled)
         here = t_map_cam_vio[:3, 3]
         fwd = t_map_cam_vio[:3, 2]
         # 漂移可能比一般重新定位大：搜尋半徑放寬到 loop_max_m + 1 m
-        cands = [kf for kf in early if np.linalg.norm(kf.t_map_cam[:2, 3] - here[:2]) < self.cfg["loop_max_m"] + 1.0
+        cands = [kf for kf in early if np.linalg.norm(kf.t_map_cam[:2, 3] - here[:2]) < loop_max + 1.0
                  and float(kf.t_map_cam[:3, 2] @ fwd) > 0.5]
         cands.sort(key=lambda kf: np.linalg.norm(kf.t_map_cam[:2, 3] - here[:2]))
         # 起點關鍵幀在候選內就先單獨用它：它是唯一沒有漂移的基準，和已經偏掉的前段關鍵幀混在一起會被拉偏
@@ -1439,8 +1448,8 @@ class Relocalizer(Node):
         corr = correction_4dof(res[0], t_map_cam_vio)
         shift_xy = corr[:2, 3] + corr[:2, :2] @ here[:2] - here[:2]
         yaw = yaw_of(corr[:3, :3])
-        if np.linalg.norm(shift_xy) > self.cfg["loop_max_m"]:
-            self.get_logger().warn(f"迴環修正：漂移 {np.linalg.norm(shift_xy):.2f} m 超過上限，忽略")
+        if np.linalg.norm(shift_xy) > loop_max:
+            self.get_logger().warn(f"迴環修正：漂移 {np.linalg.norm(shift_xy):.2f} m 超過上限 {loop_max:.2f} m，忽略")
             return
         if self.loop_votes and not all(consistent(v, (shift_xy, yaw), self.cfg["consistency_m"], self.cfg["consistency_deg"])
                                        for v in self.loop_votes):
