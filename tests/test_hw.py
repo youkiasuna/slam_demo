@@ -517,6 +517,14 @@ def test_nav_dashboard_goal_gate_and_path_length():
     assert "進入導航階段後" in d.send_goal(1.0, 2.0)
 
 
+def test_start_offset_distance_and_heading():
+    import math
+    from hw.nav_dashboard import start_offset
+    assert start_offset(None, (0, 0, 0)) is None and start_offset((0, 0, 0), None) is None
+    d, a = start_offset((3.0, 4.0, math.radians(170)), (0.0, 0.0, math.radians(-170)))
+    assert math.isclose(d, 5.0) and math.isclose(a, 20.0, abs_tol=1e-6)   # 跨 ±180° 取小的那邊
+
+
 def test_costmap_to_bgra_colors():
     """會撞（253–254）紅、膨脹區橘且越近越不透明、空地與未知透明；上下翻轉同地圖。"""
     from hw.nav_dashboard import costmap_to_bgra

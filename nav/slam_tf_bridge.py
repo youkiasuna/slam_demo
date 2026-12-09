@@ -121,6 +121,16 @@ class SlamTfBridge(Node):
         self.t_map_global = None
         self.tf = TransformBroadcaster(self)
         self.odom_pub = self.create_publisher(Odometry, "/slam/odom", 20)
+        # 出發點（map 座標，latched）：網頁儀表板在建圖圈標出來、算離出發點多遠（110）。
+        # map → odom 由出發點決定，所以這就是車子出發時的位姿；VIO 初始化前車子可能已經在動，不能拿第一筆 TF 當出發點
+        from rclpy.qos import DurabilityPolicy, QoSProfile
+        start_pub = self.create_publisher(PoseStamped, "/slam/start_pose", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        sp = PoseStamped()
+        sp.header.frame_id = "map"
+        sp.pose.position.x, sp.pose.position.y = float(self.start[0]), float(self.start[1])
+        sp.pose.orientation.z, sp.pose.orientation.w = math.sin(self.start[2] / 2), math.cos(self.start[2] / 2)
+        start_pub.publish(sp)
+        self._start_pub = start_pub
         self.smoothing = self.get_parameter("correction_smoothing").value
         self.min_period = 1.0 / self.get_parameter("max_rate_hz").value
         self.last_stamp = -1.0

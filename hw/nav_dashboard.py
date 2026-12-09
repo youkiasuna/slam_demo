@@ -86,6 +86,14 @@ def footprint_clearance(grid_data, width: int, height: int, resolution: float, o
     return float(d.min())
 
 
+def start_offset(pose, start) -> tuple[float, float] | None:
+    """離出發點多遠（m）、朝向差幾度；任一個不知道時 None。"""
+    if pose is None or start is None:
+        return None
+    dyaw = math.degrees(abs(math.remainder(pose[2] - start[2], 2 * math.pi)))
+    return math.dist(pose[:2], start[:2]), dyaw
+
+
 def path_length(points: list) -> float:
     return float(sum(math.dist(points[k], points[k + 1]) for k in range(len(points) - 1)))
 
@@ -116,6 +124,8 @@ class NavDashboard:
         node.create_subscription(Path, "/plan", self.on_plan, 1)
         node.create_subscription(String, "/vio_guard/state", lambda m: setattr(self, "guard", m.data), latched)
         node.create_subscription(String, "/app/phase", lambda m: setattr(self, "phase", m.data), latched)
+        self.start = None           # 建圖圈的出發點 (x, y, yaw)：slam_tf_bridge 的 /slam/start_pose；沒有時用進入 mapping 後第一個位姿
+        node.create_subscription(PoseStamped, "/slam/start_pose", self.on_start_pose, latched)
         self.costmap, self.costmap_seq = None, 0   # /global_costmap/costmap（map 座標）
         node.create_subscription(OccupancyGrid, "/global_costmap/costmap", self.on_costmap, latched)
         self.local = None           # /local_costmap/costmap（odom 座標）
@@ -137,6 +147,12 @@ class NavDashboard:
 
     def on_map(self, msg) -> None:
         self.grid, self.grid_seq = msg, self.grid_seq + 1
+
+    def on_start_pose(self, msg) -> None:
+        q = msg.pose.orientation
+        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        self.start = (round(msg.pose.position.x, 3), round(msg.pose.position.y, 3), round(yaw, 3))
+        self.node.get_logger().info(f"建圖圈出發點（slam_tf_bridge）：({self.start[0]:.2f}, {self.start[1]:.2f}, {math.degrees(yaw):.0f}°)")
 
     def on_costmap(self, msg) -> None:
         self.costmap, self.costmap_seq = msg, self.costmap_seq + 1
@@ -205,7 +221,13 @@ class NavDashboard:
                      "origin": [info.origin.position.x, info.origin.position.y], "width": info.width, "height": info.height}
 
     def status_message(self) -> dict:
-        return {"type": "nav", "pose": self.pose(), "plan": self.plan, "guard": self.guard, "phase": self.phase,
+        pose = self.pose()
+        if self.start is None and self.phase == "mapping" and pose is not None:
+            self.start = pose
+            self.node.get_logger().info(f"記下建圖圈出發點 ({pose[0]:.2f}, {pose[1]:.2f}, {math.degrees(pose[2]):.0f}°)")
+        off = start_offset(pose, self.start)
+        return {"type": "nav", "pose": pose, "plan": self.plan, "start": self.start,
+                "start_dist_m": None if off is None else round(off[0], 2), "start_dyaw_deg": None if off is None else round(off[1]), "guard": self.guard, "phase": self.phase,
                 "phase_text": PHASE_NAMES.get(self.phase, self.phase), "goal": self.last_goal,
                 "goal_allowed": goal_allowed(self.phase), "goal_status": GOAL_STATUS.get(self.goal_status),
                 "remaining_m": round(path_length(self.plan), 2) if self.plan and self.goal_status in (1, 2) else None,

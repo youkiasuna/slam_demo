@@ -125,3 +125,18 @@ def test_texture_density_keeps_subset_of_same_patches(tmp_path):
     assert poses(ws) and poses(ws) <= poses(wf)
     with pytest.raises(ValueError):
         _generate(tmp_path / "bad", texture_density=0.0)
+
+
+def test_real_layout_rectangles_cover_mask_exactly():
+    import numpy as np
+    from real_layout import rectangles, simplify
+    rng = np.random.default_rng(0)
+    mask = rng.random((12, 15)) < 0.4
+    mask[3:7, 2:9] = True
+    cover = np.zeros(mask.shape, int)
+    for r0, c0, nr, nc in rectangles(mask):
+        cover[r0:r0 + nr, c0:c0 + nc] += 1
+    assert (cover == mask).all()          # 不重疊、剛好蓋滿
+    line = np.column_stack([np.linspace(0, 1, 11), np.zeros(11)])
+    line[5, 1] = 0.3
+    assert simplify(line, 0.05) == [0, 4, 5, 6, 10]

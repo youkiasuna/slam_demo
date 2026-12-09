@@ -25,12 +25,20 @@ def yaw_from_quat(qx, qy, qz, qw):
     return np.arctan2(2 * (qw * qz + qx * qy), 1 - 2 * (qy * qy + qz * qz))
 
 
-def footprint_points(x: float, y: float, yaw: float, step: float = 0.05) -> np.ndarray:
-    hx, hy = FOOTPRINT_HALF
-    xs = np.arange(-hx, hx + 1e-9, step)
+def footprint_box(manifest: dict | None) -> tuple[float, float, float]:
+    """車身矩形 (後緣 x, 前緣 x, 半寬)：場景清單有實車 footprint（110 實際場地）就用它，否則用模擬車的 FOOTPRINT_HALF。"""
+    fp = (manifest or {}).get("footprint")
+    if fp:
+        return min(p[0] for p in fp), max(p[0] for p in fp), max(abs(p[1]) for p in fp)
+    return -FOOTPRINT_HALF[0], FOOTPRINT_HALF[0], FOOTPRINT_HALF[1]
+
+
+def footprint_points(x: float, y: float, yaw: float, step: float = 0.05, box=None) -> np.ndarray:
+    x0, x1, hy = box if box is not None else footprint_box(None)
+    xs = np.arange(x0, x1 + 1e-9, step)
     ys = np.arange(-hy, hy + 1e-9, step)
     edge = np.concatenate([np.stack([xs, np.full_like(xs, -hy)], 1), np.stack([xs, np.full_like(xs, hy)], 1),
-                           np.stack([np.full_like(ys, -hx), ys], 1), np.stack([np.full_like(ys, hx), ys], 1)])
+                           np.stack([np.full_like(ys, x0), ys], 1), np.stack([np.full_like(ys, x1), ys], 1)])
     c, s = math.cos(yaw), math.sin(yaw)
     return edge @ np.array([[c, s], [-s, c]]) + (x, y)
 
@@ -51,7 +59,8 @@ def clearance(points: np.ndarray, manifest: dict) -> float:
 
 def evaluate(truth: np.ndarray, manifest: dict, goals: list[dict], stride: int = 5) -> dict:
     yaw = yaw_from_quat(truth[:, 4], truth[:, 5], truth[:, 6], truth[:, 7])
-    clearances = np.array([clearance(footprint_points(truth[k, 1], truth[k, 2], yaw[k]), manifest)
+    box = footprint_box(manifest)
+    clearances = np.array([clearance(footprint_points(truth[k, 1], truth[k, 2], yaw[k], box=box), manifest)
                            for k in range(0, len(truth), stride)])
     per_goal = []
     replaced = [g for g in goals if g["status"] == "replaced"]   # 互動模式被新目標取代的，不算成敗（更新紀錄 053）

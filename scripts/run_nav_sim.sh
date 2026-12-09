@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 階段 4 閉環測試：Gazebo → OpenVINS（即時）→ TF 橋接 → 即時建圖 → 建圖圈 → Nav2 導航到多個目標 → 評估。
 # 在 pixi 環境內執行：pixi run nav-sim
-# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）TEST_MAP_FAULT_S（同上，建圖圈開始後幾秒；088 起不受起步寬限期限制）TEST_FAULT_NEAR_M（導航中離障礙物小於這個距離 m 時強制失效一次，104）BACKOFF_CLEAR_M（重新錨定後離障礙物小於這個距離就先移開，預設同 scan_clearance_m 0.32，104）ALLOW_UNKNOWN（1 規劃可穿過未知區）WARMUP（1：建圖圈前先暖機）INFLATION（膨脹半徑 m）COST_SCALING（膨脹成本衰減）RELOC_GPU（1：重新定位的特徵比對用 GPU）CLOCK_HZ（/clock 降頻，0 不降）FREEZE_MAP（預設 2：只鎖建圖圈已知的格子；1：建圖圈後全部凍結；0：不凍結）CORNER_SPIN（1：建圖圈在中間三個角原地轉一圈）SCAN_MATCH（1：深度和建圖圈地圖比對、只記錄；2：發布修正、用深度確認錨點）EXPLORE（1：建圖圈後探索房間內部、原地轉補死角；EXPLORE_VIEW_CLEAR 視點離障礙物 m，預設 explore.py 的 0.5）LAP_SCAN（1：建圖圈中深度和幾秒前的地圖比對、邊建圖邊修正，需 SCAN_MATCH=2）LOOP_PG（1：迴環修正用位姿圖優化，需 LOOP=1）SCAN_PARTIAL（1：掃描比對只有一個軸退化時只修可觀的分量，需 SCAN_MATCH=2）GLOBAL_PADDING（全域 costmap 車身外擴 m，比 inscribed 0.16 + 外擴 還窄的縫不規劃）INTERACTIVE（1：建圖後在 Gazebo 地面拉箭頭或用 RViz 2D Goal Pose 指定目標位置與朝向，INTERACTIVE_S 秒或 Ctrl+C 結束；GOAL_YAW_TOL 到點朝向容許 rad，預設 0.15）VIEW（1：在主機桌面開 Gazebo 與 RViz）CONTROLLER（rpp 或 mppi）STATIC_LAYER（0：全域 costmap 不用靜態地圖）DEPTH_DUMP_S（凍結後存離線分析深度的間隔秒，預設 2）MAP_WRITE（導航中寫地圖：verified、registered 比對通過才用修正後位姿寫、registered_orb 再加最近有小修正時、registered_verified 再加位姿確認過時；SCAN_MATCH=2 時預設 registered_verified）SCAN_NAV_LAYER（1：掃描比對也用導航中對準過的格子；SCAN_MATCH=2 時預設 1）STEREO_BASELINE（m，> 0 時 OpenVINS 用雙目，057）WHEEL（1：加模擬輪速編碼器，WHEEL_CPR、WHEEL_WINDOW，058）DEGRADE（phone：相機影像先變成像手機拍的，可加覆蓋如 "phone jpeg=0"，063）OV_SET（OpenVINS 設定覆蓋，空白分隔的 key=value，如 'histogram_method="NONE"'，067）SCAN_DOUBT（多視角錨點深度存疑門檻 m，0.0 關閉，087）FALLBACK_VIEWS（0：建圖圈接續不改用單張錨點，088）RUN_NAME FORCE_GPU
+# 環境變數：SEED GOALS（目標 JSON）DEPTH_TOPIC RELOC（1 開啟重新定位）EXCITE（1 導航時注入速度激勵）GUARD（1 VIO 失效偵測與恢復）LOOP（1 建圖圈結束時迴環修正）TEST_FAULT_S（導航開始幾秒後強制觸發一次失效，測試用）TEST_MAP_FAULT_S（同上，建圖圈開始後幾秒；088 起不受起步寬限期限制）TEST_FAULT_NEAR_M（導航中離障礙物小於這個距離 m 時強制失效一次，104）BACKOFF_CLEAR_M（重新錨定後離障礙物小於這個距離就先移開，預設同 scan_clearance_m 0.32，104）ALLOW_UNKNOWN（1 規劃可穿過未知區）WARMUP（1：建圖圈前先暖機）INFLATION（膨脹半徑 m）COST_SCALING（膨脹成本衰減）RELOC_GPU（1：重新定位的特徵比對用 GPU）CLOCK_HZ（/clock 降頻，0 不降）FREEZE_MAP（預設 2：只鎖建圖圈已知的格子；1：建圖圈後全部凍結；0：不凍結）CORNER_SPIN（1：建圖圈在中間三個角原地轉一圈）SCAN_MATCH（1：深度和建圖圈地圖比對、只記錄；2：發布修正、用深度確認錨點）EXPLORE（1：建圖圈後探索房間內部、原地轉補死角；EXPLORE_VIEW_CLEAR 視點離障礙物 m，預設 explore.py 的 0.5）LAP_SCAN（1：建圖圈中深度和幾秒前的地圖比對、邊建圖邊修正，需 SCAN_MATCH=2）LOOP_PG（1：迴環修正用位姿圖優化，需 LOOP=1）SCAN_PARTIAL（1：掃描比對只有一個軸退化時只修可觀的分量，需 SCAN_MATCH=2）GLOBAL_PADDING（全域 costmap 車身外擴 m，比 inscribed 0.16 + 外擴 還窄的縫不規劃）INTERACTIVE（1：建圖後在 Gazebo 地面拉箭頭或用 RViz 2D Goal Pose 指定目標位置與朝向，INTERACTIVE_S 秒或 Ctrl+C 結束；GOAL_YAW_TOL 到點朝向容許 rad，預設 0.15）VIEW（1：在主機桌面開 Gazebo 與 RViz）CONTROLLER（rpp 或 mppi）STATIC_LAYER（0：全域 costmap 不用靜態地圖）DEPTH_DUMP_S（凍結後存離線分析深度的間隔秒，預設 2）MAP_WRITE（導航中寫地圖：verified、registered 比對通過才用修正後位姿寫、registered_orb 再加最近有小修正時、registered_verified 再加位姿確認過時；SCAN_MATCH=2 時預設 registered_verified）SCAN_NAV_LAYER（1：掃描比對也用導航中對準過的格子；SCAN_MATCH=2 時預設 1）STEREO_BASELINE（m，> 0 時 OpenVINS 用雙目，057）WHEEL（1：加模擬輪速編碼器，WHEEL_CPR、WHEEL_WINDOW，058）DEGRADE（phone：相機影像先變成像手機拍的，可加覆蓋如 "phone jpeg=0"，063）OV_SET（OpenVINS 設定覆蓋，空白分隔的 key=value，如 'histogram_method="NONE"'，067）SCAN_DOUBT（多視角錨點深度存疑門檻 m，0.0 關閉，087）FALLBACK_VIEWS（0：建圖圈接續不改用單張錨點，088）REAL_RUN REAL_MAP（實際場地：實車輸出資料夾與地圖包的 map.npz，110；MOTOR_GAIN、REAL_DRIVE_SPEED）RUN_NAME FORCE_GPU
 #
 # 真值的用途只有兩個：建圖圈用它開車（代替實際上人工遙控繞場）、事後評估。
 # SLAM、建圖、Nav2 都只看相機與 IMU。
@@ -81,11 +81,23 @@ if [[ -n "$MAP_LOAD" ]]; then for f in keyframes.pkl map.npz; do [[ -f "$MAP_LOA
 STEREO_BASELINE="${STEREO_BASELINE:-0}"
 STEREO=0; python -c "import sys; sys.exit(0 if float(sys.argv[1]) > 0 else 1)" "$STEREO_BASELINE" && STEREO=1
 [[ "$STEREO" == 1 ]] && MARKER_ARG+=(--stereo-baseline "$STEREO_BASELINE")
+# 實際場地（110）：REAL_RUN=<實車輸出資料夾> REAL_MAP=<實車 map.npz>：障礙物、建圖圈路線、車子尺寸、馬達比例（MOTOR_GAIN="直線 原地轉"）照實車
+REAL_ARG=()
+if [[ -n "${REAL_RUN:-}" ]]; then
+  REAL_ARG=(--real-run "$REAL_RUN" --real-map "${REAL_MAP:?REAL_RUN 要配 REAL_MAP}" --motor-gain ${MOTOR_GAIN:-1.2 2.1})
+fi
 if [[ "$DEPTH_TOPIC" == "/sim/depth" ]]; then
-  python sim/generate_world.py --seed "$SEED" --output "$RUN/world" --depth-rate 5 "${MARKER_ARG[@]}" "${SPAWN_ARG[@]}"
+  python sim/generate_world.py --seed "$SEED" --output "$RUN/world" --depth-rate 5 "${MARKER_ARG[@]}" "${SPAWN_ARG[@]}" "${REAL_ARG[@]}"
 else
   # 純相機：不產生真值深度相機，省下 Gazebo 算圖與橋接的 CPU
-  python sim/generate_world.py --seed "$SEED" --output "$RUN/world" --no-depth "${MARKER_ARG[@]}" "${SPAWN_ARG[@]}"
+  python sim/generate_world.py --seed "$SEED" --output "$RUN/world" --no-depth "${MARKER_ARG[@]}" "${SPAWN_ARG[@]}" "${REAL_ARG[@]}"
+fi
+# 實際場地的地圖比 9 m 大、車子是實車的 footprint；建圖圈照實車的速度（31.8 m / 254 s，平均 0.125 m/s）
+MAP_ARGS=(); DRIVE_SPEED=(0.05 0.32 3.0)
+if [[ -n "${REAL_RUN:-}" ]]; then
+  read -r MAP_OX MAP_N < <(python -c "import json;m=json.load(open('$RUN/world.json'))['map'];print(m['origin_xy'][0], m['size_xy'][0])")
+  MAP_ARGS=(-p "origin_xy:=[$MAP_OX, $MAP_OX]" -p "size_xy:=[$MAP_N, $MAP_N]")
+  DRIVE_SPEED=(${REAL_DRIVE_SPEED:-0.08 0.18 8.0})
 fi
 start gazebo.log gz sim -r -s --headless-rendering "$RUN/world.sdf" -v 2
 # /clock 降頻（CLOCK_HZ，預設 100；0 = 不降頻）：Gazebo 每個物理步（2.5 ms）發一次 /clock，每個 use_sim_time 的
@@ -178,7 +190,7 @@ fi
 # 預設 2（更新紀錄 044）：b35–b37 三批 93/96、0.2 m 內 66/96、接觸 1 筆；0 會讓偏掉的定位擦掉建圖圈畫對的障礙物（041）
 FREEZE_MAP="${FREEZE_MAP:-2}"
 FREEZE_MODE=all; [[ "$FREEZE_MAP" == 2 ]] && FREEZE_MODE=known
-start mapper.log python nav/live_mapper.py --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC" -p freeze_mode:=$FREEZE_MODE \
+start mapper.log python nav/live_mapper.py --ros-args -p use_sim_time:=true -p depth_topic:="$DEPTH_TOPIC" -p freeze_mode:=$FREEZE_MODE "${MAP_ARGS[@]}" \
   -p scan_match:="${SCAN_MATCH:-0}" -p scan_lap:="$([[ "${LAP_SCAN:-0}" == 1 ]] && echo true || echo false)" -p scan_match_partial:="$([[ "${SCAN_PARTIAL:-0}" == 1 ]] && echo true || echo false)" -p depth_dump:="$RUN/nav_depth.npz" -p depth_dump_period_s:="${DEPTH_DUMP_S:-2.0}" -p map_write:="$MAP_WRITE" -p scan_nav_layer:="$([[ "$SCAN_NAV_LAYER" == 1 ]] && echo true || echo false)" -p lap_dump:="$RUN/lap_records.npz" \
   ${MAP_SAVE:+-p map_save:="$MAP_SAVE/map.npz"} ${MAP_LOAD:+-p map_load:="$MAP_LOAD/map.npz"}
 RELOC="${RELOC:-1}"   # 1：建圖圈存關鍵幀、導航時對建圖圈重新定位
@@ -262,7 +274,7 @@ echo "建圖圈開始：$(date +%T)"
 FACE=(); [[ "${LOOP:-0}" == 1 ]] && FACE=(--face-start)
 [[ "${CORNER_SPIN:-0}" == 1 ]] && FACE+=(--corner-spin)   # 補沿牆往回看的關鍵幀（更新紀錄 045）
 # 放背景再 wait：前景指令執行中 bash 不處理 SIGTERM，建圖圈卡住時（b1_cam2：一直重新錨定不了）整個腳本停不下來
-python sim/collect_driver.py --manifest "$RUN/world.json" --laps 1 --style smooth --speed 0.05 0.32 3.0 \
+python sim/collect_driver.py --manifest "$RUN/world.json" --laps 1 --style smooth --speed "${DRIVE_SPEED[@]}" \
   --summary "$RUN/mapping_drive.json" --cmd-topic "$DRIVE_CMD" "${FACE[@]}" &
 wait $!
 python - "$RUN" <<'EOF'
@@ -319,6 +331,12 @@ fi
 
 # --- Nav2 導航 --------------------------------------------------------------
 sed "s|__BT_XML__|$ROOT/nav/config/navigate_to_pose.xml|" "$ROOT/nav/config/nav2_params.yaml" > "$RUN/nav2_params.yaml"
+if [[ -n "${REAL_RUN:-}" ]]; then
+  # 實車的車身（同 run_real.sh 從 car.json 換 footprint）
+  FOOT="$(python -c "import json; print(json.load(open('$RUN/world.json'))['footprint'])")"
+  sed -i "s|      footprint: \".*\"\(.*\)$|      footprint: \"$FOOT\"\1|" "$RUN/nav2_params.yaml"
+  grep -qF "footprint: \"$FOOT\"" "$RUN/nav2_params.yaml" || { echo "footprint 沒有換成實車的" >&2; exit 1; }   # -F：footprint 裡有 [ ]
+fi
 if [[ "${ALLOW_UNKNOWN:-0}" == 1 ]]; then
   # 探索式導航：路線可以穿過建圖圈沒看過的區域，邊走邊由即時深度補上障礙物、重新規劃
   sed -i "s|      allow_unknown: false|      allow_unknown: true|" "$RUN/nav2_params.yaml"

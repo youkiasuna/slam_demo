@@ -34,7 +34,36 @@ def clearance_map(manifest: dict, step: float = 0.1) -> tuple[np.ndarray, np.nda
     return xx, yy, d
 
 
+def pick_goals_real(manifest: dict, n: int, min_clearance: float, min_spacing: float) -> list[list[float]]:
+    """實際場地（110）：沿實車建圖圈路線每 0.1 m 取候選點（車子真的開過、確定能到），
+    離障礙物 ≥ min_clearance 的裡面，先挑離出發點最遠的，之後每次挑離已選的最遠的（間距 ≥ min_spacing）。"""
+    route = np.array(manifest["loop_route_world"], float)
+    cand = []
+    for a, b in zip(route[:-1], route[1:]):
+        k = max(1, int(np.hypot(*(b - a)) / 0.1))
+        cand += [a + (b - a) * t / k for t in range(k)]
+    cand = np.array(cand)
+    xx, yy, d = clearance_map(manifest)
+    step = xx[0, 1] - xx[0, 0]
+    ix = np.clip(np.round((cand[:, 0] - xx[0, 0]) / step).astype(int), 0, xx.shape[1] - 1)
+    iy = np.clip(np.round((cand[:, 1] - yy[0, 0]) / step).astype(int), 0, yy.shape[0] - 1)
+    pts = cand[d[iy, ix] >= min_clearance]
+    start = np.array(manifest["start_xy_yaw"][:2])
+    chosen = [start]
+    goals = []
+    while len(goals) < n and len(pts):
+        dist = np.min([np.hypot(*(pts - c).T) for c in chosen], axis=0)
+        if dist.max() < min_spacing:
+            break
+        p = pts[np.argmax(dist)]
+        chosen.append(p)
+        goals.append([round(float(p[0]), 2), round(float(p[1]), 2)])
+    return goals + [[float(start[0]), float(start[1])]]
+
+
 def pick_goals(manifest: dict, n: int = 3, min_clearance: float = 0.6, min_spacing: float = 1.5) -> list[list[float]]:
+    if manifest.get("real"):
+        return pick_goals_real(manifest, n, min_clearance, min_spacing)
     xx, yy, d = clearance_map(manifest)
     r = manifest["loop_route_world"][0][0] if manifest.get("loop_route_world") else -manifest["room_half_m"] + 1.2
     inner = abs(r) - LOOP_CORRIDOR_HALF_M - INTERIOR_MARGIN_M

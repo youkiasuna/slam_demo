@@ -28,6 +28,7 @@
   input[type=range] { width: 100%; }
   .muted { color: var(--muted); font-size: 0.85rem; }
   .bad { color: #c2410c; }
+  .ok { color: #15803d; font-weight: bold; }
   #map { width: 100%; aspect-ratio: 1; border-radius: 8px; background: #888; display: block; touch-action: none; }
   .row { display: flex; gap: 8px; margin-top: 8px; } .row button { flex: 1; }
   button.blue { background: var(--accent); } button:disabled { opacity: 0.4; }
@@ -42,6 +43,7 @@
     <tr><td>流程</td><td id="nPhase">—</td></tr>
     <tr><td>VIO / 定位</td><td id="nGuard">—</td></tr>
     <tr><td>車子位置（map）</td><td id="nPose">—</td></tr>
+    <tr id="startRow" class="hidden"><td>離出發點</td><td id="nStart">—</td></tr>
     <tr><td>目標</td><td id="nGoal">—</td></tr>
     <tr><td>最近障礙物（車身外）</td><td id="nClear">—</td></tr>
     <tr><td>碰撞監控</td><td id="nMonitor">—</td></tr>
@@ -50,7 +52,7 @@
   <canvas id="map" width="600" height="600"></canvas>
   <p class="muted" id="mapNote">等待地圖…（點地圖選目標，再按「送出目標」；灰 = 沒看過、白 = 空地、黑 = 障礙；藍箭頭 = 車子、綠線 = 規劃路線）</p>
   <div class="row"><button id="sendGoal" class="blue" disabled>送出目標</button><button id="fitMap" class="go">全圖 / 跟隨車子</button><button id="costBtn" class="go">隱藏會撞的範圍</button></div>
-  <p class="muted">紅 = 會撞（車子中心進去車身就碰到障礙物）、橘 = 靠近障礙物（越深越近，Nav2 規劃會避開）；地圖記住的障礙物加上即時深度看到的</p>
+  <p class="muted">紫圈 = 建圖圈出發點（半徑 0.3 m，線是出發時的朝向）；紅 = 會撞（車子中心進去車身就碰到障礙物）、橘 = 靠近障礙物（越深越近，Nav2 規劃會避開）；地圖記住的障礙物加上即時深度看到的</p>
 </div>
 <div class="grid">
   <div class="card">
@@ -259,6 +261,13 @@ function draw() {
     g.stroke();
   }
   const mark = (p, color) => { const [cx, cy] = toCv(p[0], p[1]); g.fillStyle = color; g.beginPath(); g.arc(cx, cy, 7, 0, 2 * Math.PI); g.fill(); };
+  if (nav && nav.start) {
+    // 出發點：紫色圈加出發時的朝向（建圖圈要開回這裡、朝同一個方向停）
+    const [sx, sy] = toCv(nav.start[0], nav.start[1]), a = -nav.start[2], rr = 0.3 / mapInfo.resolution * k;
+    g.strokeStyle = "#9333ea"; g.lineWidth = 3; g.beginPath(); g.arc(sx, sy, rr, 0, 2 * Math.PI); g.stroke();
+    g.beginPath(); g.moveTo(sx, sy); g.lineTo(sx + Math.cos(a) * rr * 1.5, sy + Math.sin(a) * rr * 1.5); g.stroke();
+    g.fillStyle = "#9333ea"; g.font = "bold 14px sans-serif"; g.fillText("出發點", sx + rr + 4, sy - 4);
+  }
   if (nav && nav.goal) mark(nav.goal, "#16a34a");
   if (pick) mark(pick, "#ea580c");
   if (nav && nav.pose) {
@@ -293,6 +302,13 @@ function showNav(m) {
   }
   $("nMonitor").textContent = m.monitor || "—（沒有碰撞監控資料）";
   $("nMonitor").className = m.monitor_code && m.monitor_code !== 0 ? "bad" : "";
+  // 建圖圈：離出發點多遠、朝向差多少（回到出發點附近、朝出發時的方向，迴環修正才對得上）
+  $("startRow").classList.toggle("hidden", !(m.start && m.phase === "mapping"));
+  if (m.start_dist_m != null) {
+    const near = m.start_dist_m < 0.3 && m.start_dyaw_deg < 15;
+    $("nStart").textContent = `${m.start_dist_m.toFixed(2)} m、朝向差 ${m.start_dyaw_deg}°${near ? "（已回到出發點附近）" : ""}`;
+    $("nStart").className = near ? "ok" : "";
+  }
   goalAllowed = m.goal_allowed !== false;
   updateSendGoal();
   draw();

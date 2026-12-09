@@ -13,6 +13,7 @@ import copy
 import json
 import math
 import random
+import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -92,9 +93,10 @@ def _configure_imu(world: ET.Element, rate_hz: float, mount: str) -> dict:
 
 
 def _configure_camera(world: ET.Element, width: int, height: int, rate_hz: float,
-                      hfov_rad: float, pitch_deg: float, with_depth: bool, depth_rate_hz: float) -> dict:
+                      hfov_rad: float, pitch_deg: float, with_depth: bool, depth_rate_hz: float,
+                      camera_xyz=CAMERA_XYZ) -> dict:
     link = world.find("./model[@name='rover']/link[@name='camera_link']")
-    link.find("pose").text = _fmt((*CAMERA_XYZ, 0, math.radians(pitch_deg), 0))
+    link.find("pose").text = _fmt((*camera_xyz, 0, math.radians(pitch_deg), 0))
     for name in ("rgb_camera", "depth_camera"):
         sensor = link.find(f"sensor[@name='{name}']")
         if name == "depth_camera" and not with_depth:
@@ -187,7 +189,8 @@ def _random_color(rng: random.Random) -> tuple[float, float, float]:
     return tuple(rng.uniform(0.05, 0.95) for _ in range(3))
 
 
-def _add_texture(world: ET.Element, rng: random.Random, density: float = 1.0, keep_rng: random.Random | None = None) -> int:
+def _add_texture(world: ET.Element, rng: random.Random, density: float = 1.0, keep_rng: random.Random | None = None,
+                 room_half: float = ROOM_HALF_M) -> int:
     """在牆面與地板貼上不碰撞的色塊。素面場景會讓特徵點式 SLAM 跟丟。
 
     density < 1：每塊再以這個機率保留（用另一個亂數，位置和 density 1 完全相同，稀疏場景是密的子集；更新紀錄 059）。"""
@@ -195,13 +198,14 @@ def _add_texture(world: ET.Element, rng: random.Random, density: float = 1.0, ke
     keep = (lambda: True) if density >= 1 else (lambda: keep_rng.random() < density)
     floor = world.find("./model[@name='floor']/link")
     step = 0.55
-    cells = int(2 * WALL_INNER_M / step)
+    inner = room_half - 0.1
+    cells = int(2 * inner / step)
     for row in range(cells):
         for col in range(cells):
             if rng.random() < 0.35:
                 continue
-            x = -WALL_INNER_M + (col + 0.5) * step + rng.uniform(-0.15, 0.15)
-            y = -WALL_INNER_M + (row + 0.5) * step + rng.uniform(-0.15, 0.15)
+            x = -inner + (col + 0.5) * step + rng.uniform(-0.15, 0.15)
+            y = -inner + (row + 0.5) * step + rng.uniform(-0.15, 0.15)
             size = (rng.uniform(0.06, 0.30), rng.uniform(0.06, 0.30), 0.004)
             color = _random_color(rng)
             if keep():
@@ -211,11 +215,12 @@ def _add_texture(world: ET.Element, rng: random.Random, density: float = 1.0, ke
     walls = (("wall_north", 1, -1), ("wall_south", 1, 1), ("wall_east", 0, -1), ("wall_west", 0, 1))
     for wall_name, normal_axis, inward in walls:
         link = world.find(f"./model[@name='{wall_name}']/link")
+        cols = 18 if room_half == ROOM_HALF_M else int((2 * inner - 0.1) / 0.45) + 1   # 預設房間維持原本的 18 欄（同 seed 同紋理）
         for row in range(8):
-            for col in range(18):
+            for col in range(cols):
                 if rng.random() < 0.2:
                     continue
-                along = -3.85 + col * 0.45 + rng.uniform(-0.1, 0.1)
+                along = -(inner - 0.05) + col * 0.45 + rng.uniform(-0.1, 0.1)
                 height = -1.35 + row * 0.33 + rng.uniform(-0.06, 0.06)  # 牆中心在 z=1.5
                 width, tall = rng.uniform(0.08, 0.38), rng.uniform(0.06, 0.26)
                 if normal_axis == 1:
@@ -255,33 +260,98 @@ def _place_obstacles(world: ET.Element, rng: random.Random, count: int, layout: 
         item = {"name": f"obstacle_{len(obstacles):02d}", "x": round(x, 3), "y": round(y, 3),
                 "sx": round(sx, 3), "sy": round(sy, 3), "height": round(height, 3)}
         obstacles.append(item)
-        model = _sub(world, "model", name=item["name"])
-        _sub(model, "static", "true")
-        _sub(model, "pose", _fmt((item["x"], item["y"], item["height"] / 2, 0, 0, 0)))
-        link = _sub(model, "link", name="link")
-        box_size = _fmt((item["sx"], item["sy"], item["height"]))
-        _sub(_sub(_sub(_sub(link, "collision", name="collision"), "geometry"), "box"), "size", box_size)
-        visual = _sub(link, "visual", name="visual")
-        _sub(_sub(_sub(visual, "geometry"), "box"), "size", box_size)
-        material = _sub(visual, "material")
-        _sub(material, "ambient", _fmt((*color, 1)))
-        _sub(material, "diffuse", _fmt((*color, 1)))
-        # 四個側面各貼兩塊色塊
-        for side, (nx, ny) in enumerate(((1, 0), (-1, 0), (0, 1), (0, -1))):
-            for k in range(2):
-                z = rng.uniform(-item["height"] / 2 + 0.1, item["height"] / 2 - 0.1)
-                along = rng.uniform(-0.3, 0.3) * (item["sy"] if nx else item["sx"])
-                px = nx * (item["sx"] / 2 + 0.003) if nx else along
-                py = ny * (item["sy"] / 2 + 0.003) if ny else along
-                w = rng.uniform(0.06, 0.16)
-                size = (0.004, w, w * rng.uniform(0.6, 1.5)) if nx else (w, 0.004, w * rng.uniform(0.6, 1.5))
-                _add_patch(link, f"tex_{side}_{k}", (px, py, z), size, _random_color(rng))
+        _add_box(world, rng, item, color)
     if len(obstacles) != count:
         raise RuntimeError(f"只放得下 {len(obstacles)} / {count} 個障礙物")
     return obstacles
 
 
-def _robot_urdf(imu_xyz, pitch_deg: float, stereo_baseline_m: float = 0.0) -> ET.ElementTree:
+def _add_box(world: ET.Element, rng: random.Random, item: dict, color, patches_per_side: int = 2) -> None:
+    """靜態方塊障礙物加四個側面的色塊（每面 patches_per_side 塊）。"""
+    model = _sub(world, "model", name=item["name"])
+    _sub(model, "static", "true")
+    _sub(model, "pose", _fmt((item["x"], item["y"], item["height"] / 2, 0, 0, 0)))
+    link = _sub(model, "link", name="link")
+    box_size = _fmt((item["sx"], item["sy"], item["height"]))
+    _sub(_sub(_sub(_sub(link, "collision", name="collision"), "geometry"), "box"), "size", box_size)
+    visual = _sub(link, "visual", name="visual")
+    _sub(_sub(_sub(visual, "geometry"), "box"), "size", box_size)
+    material = _sub(visual, "material")
+    _sub(material, "ambient", _fmt((*color, 1)))
+    _sub(material, "diffuse", _fmt((*color, 1)))
+    # 四個側面各貼兩塊色塊
+    for side, (nx, ny) in enumerate(((1, 0), (-1, 0), (0, 1), (0, -1))):
+        for k in range(patches_per_side):
+            z = rng.uniform(-item["height"] / 2 + 0.1, item["height"] / 2 - 0.1)
+            along = rng.uniform(-0.3, 0.3) * (item["sy"] if nx else item["sx"])
+            px = nx * (item["sx"] / 2 + 0.003) if nx else along
+            py = ny * (item["sy"] / 2 + 0.003) if ny else along
+            w = rng.uniform(0.06, 0.16)
+            size = (0.004, w, w * rng.uniform(0.6, 1.5)) if nx else (w, 0.004, w * rng.uniform(0.6, 1.5))
+            _add_patch(link, f"tex_{side}_{k}", (px, py, z), size, _random_color(rng))
+
+
+REAL_WHEEL_INSET_M = 0.035   # 實車模式：輪子中心離車身前後緣（car.json 沒有輪子前後位置，這是假設）
+
+
+def _set_room(world: ET.Element, room_half: float) -> None:
+    """四面牆移到 ±room_half、長度跟著改；地板放大到牆外 1 m。"""
+    length = 2 * room_half + 0.2
+    for name, pose, size in (("wall_north", (0, room_half), (length, 0.2)), ("wall_south", (0, -room_half), (length, 0.2)),
+                             ("wall_east", (room_half, 0), (0.2, length)), ("wall_west", (-room_half, 0), (0.2, length))):
+        model = world.find(f"./model[@name='{name}']")
+        model.find("pose").text = _fmt((*pose, 1.5, 0, 0, 0))
+        for box in model.iter("box"):
+            box.find("size").text = _fmt((*size, 3))
+    for plane in world.find("./model[@name='floor']").iter("plane"):
+        plane.find("size").text = _fmt((2 * room_half + 2, 2 * room_half + 2))
+
+
+def _apply_real_car(world: ET.Element, car: dict, motor_gain: tuple[float, float]) -> dict:
+    """模擬車換成實車的尺寸（hw/car.yaml → car.json）：車身照 footprint、輪半徑、相機與 IMU 位置；
+    馬達比例 motor_gain = (直線, 原地轉)：實車實際速度 ÷ 指令（091 直線約 1.2、096 原地轉 1.46–1.80）。
+    DiffDrive 用設定的輪徑、輪距把指令換成輪子轉速，設定值故意和實際不同就重現「走得比指令快」：
+    輪徑設定 = 實際 ÷ 直線比例；輪距設定 = 實際 × 原地轉比例 ÷ 直線比例。回傳 base_link 座標的相機、IMU 位置。"""
+    rover = world.find("./model[@name='rover']")
+    fp = car["footprint"]
+    x0, x1 = min(p[0] for p in fp), max(p[0] for p in fp)
+    half_w = max(abs(p[1]) for p in fp)
+    r = float(car["wheel_radius"])
+    ground = float(car.get("base_height", r))          # 實車 base_link 離地高度
+    rover.find("pose").text = _fmt((0, 0, r, 0, 0, 0))  # 模擬的 base_link 在輪軸高度
+    lift = ground - r                                    # 實車量的「base_link 以上」換到模擬的 base_link
+    base = rover.find("./link[@name='base_link']")
+    for tag in ("collision", "visual"):
+        el = base.find(f"{tag}[@name='chassis_{tag}']")
+        el.find("pose").text = _fmt(((x0 + x1) / 2, 0, lift + 0.03, 0, 0, 0))
+        el.find("geometry/box/size").text = _fmt((x1 - x0, 2 * half_w, 0.06))
+    wheel_y = half_w - 0.0125                            # 輪子（寬 0.025）在車身範圍內
+    wheel_x = {"front": x1 - REAL_WHEEL_INSET_M, "rear": x0 + REAL_WHEEL_INSET_M}
+    for name in ("front_left_wheel", "front_right_wheel", "rear_left_wheel", "rear_right_wheel"):
+        link = rover.find(f"./link[@name='{name}']")
+        side = 1 if "left" in name else -1
+        link.find("pose").text = _fmt((wheel_x[name.split("_")[0]], side * wheel_y, 0, 0, 0, 0))
+        for cyl in link.iter("cylinder"):
+            cyl.find("radius").text = f"{r:g}"
+            cyl.find("length").text = "0.025"
+    lin, ang = motor_gain
+    dd = rover.find("./plugin[@name='gz::sim::systems::DiffDrive']")
+    dd.find("wheel_separation").text = f"{2 * wheel_y * ang / lin:.4g}"
+    dd.find("wheel_radius").text = f"{r / lin:.4g}"
+    v_max = float(car.get("esp32", {}).get("max_wheel_speed", 0.33))
+    dd.find("max_linear_velocity").text = f"{v_max:g}"
+    dd.find("min_linear_velocity").text = f"{-v_max:g}"
+    for wheel in rover.iter("wheel"):
+        wheel.find("wheel_radius").text = f"{r:g}"
+    cam = car["camera_xyz_in_base"]
+    camera_xyz = (cam[0], cam[1], cam[2] + lift)
+    imu = car["imu"]["xyz_in_base"]
+    imu_xyz = (imu[0], imu[1], imu[2] + lift)
+    return {"camera_xyz": camera_xyz, "imu_xyz": imu_xyz, "wheel_y": wheel_y, "wheel_x": wheel_x,
+            "diff_drive": {"wheel_separation": 2 * wheel_y * ang / lin, "wheel_radius": r / lin}}
+
+
+def _robot_urdf(imu_xyz, pitch_deg: float, stereo_baseline_m: float = 0.0, camera_xyz=CAMERA_XYZ) -> ET.ElementTree:
     robot = ET.Element("robot", name="rover")
     links = ["base_link", "camera_link", "camera_optical_frame", "imu_link"]
     if stereo_baseline_m > 0:
@@ -289,7 +359,7 @@ def _robot_urdf(imu_xyz, pitch_deg: float, stereo_baseline_m: float = 0.0) -> ET
     for name in links:
         _sub(robot, "link", name=name)
     joints = [
-        ("camera_joint", "base_link", "camera_link", CAMERA_XYZ, (0, math.radians(pitch_deg), 0)),
+        ("camera_joint", "base_link", "camera_link", camera_xyz, (0, math.radians(pitch_deg), 0)),
         # REP 103 光學座標：z 朝前、x 朝右、y 朝下
         ("camera_optical_joint", "camera_link", "camera_optical_frame", (0, 0, 0),
          (-math.pi / 2, 0, -math.pi / 2)),
@@ -313,7 +383,9 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
                    with_depth: bool = True, depth_rate_hz: float = 5.0,
                    start_xy_yaw: tuple[float, float, float] = (-LOOP_HALF_M, -LOOP_HALF_M, math.pi / 2),
                    goal_marker: bool = False, stereo_baseline_m: float = 0.0, texture_density: float = 1.0,
-                   spawn_xy_yaw: tuple[float, float, float] | None = None) -> dict:
+                   spawn_xy_yaw: tuple[float, float, float] | None = None, real: dict | None = None) -> dict:
+    """real（110）：實際場地模式，sim/real_layout.py 的版面加 car.json，
+    {"layout": ..., "car": ..., "motor_gain": (直線, 原地轉), "room_half": m, "source": {...}}。"""
     if layout not in ("loop", "random"):
         raise ValueError("layout 必須是 loop 或 random")
     if imu_mount not in IMU_MOUNTS:
@@ -322,8 +394,12 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
         raise ValueError("obstacles 必須介於 0 到 30")
     if not (50 <= imu_rate_hz <= 1000 and 5 <= camera_rate_hz <= 60):
         raise ValueError("IMU 頻率需介於 50–1000 Hz，相機 5–60 Hz")
+    room_half = real["room_half"] if real else ROOM_HALF_M
+    if real:
+        start_xy_yaw = tuple(real["layout"]["start"])
+        layout = "loop"
     start_x, start_y, start_yaw = start_xy_yaw
-    if max(abs(start_x), abs(start_y)) > ROOM_HALF_M - 0.5:
+    if max(abs(start_x), abs(start_y)) > room_half - 0.5:
         raise ValueError("出生點離牆至少 0.5 m")
     if not 0 <= stereo_baseline_m <= 0.3:
         raise ValueError("雙目基線需介於 0–0.3 m（0 表示單目）")
@@ -332,14 +408,29 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
     world = tree.getroot().find("world")
     rng = random.Random(seed)
     imu_discrete = _configure_imu(world, imu_rate_hz, imu_mount)
+    camera_xyz, imu_xyz, car_info = CAMERA_XYZ, IMU_MOUNTS[imu_mount], None
+    if real:
+        _set_room(world, room_half)
+        car_info = _apply_real_car(world, real["car"], real["motor_gain"])
+        camera_xyz, imu_xyz = car_info["camera_xyz"], car_info["imu_xyz"]
+        world.find("./model[@name='rover']/link[@name='base_link']/sensor[@name='imu']/pose").text = _fmt((*imu_xyz, 0, 0, 0))
+        cam = real["car"]["camera"]
+        camera_width, camera_height, camera_rate_hz = cam["width"], cam["height"], cam["rate_hz"]
+        camera_hfov_rad, camera_pitch_deg = cam["horizontal_fov_rad"], cam["pitch_deg"]
     camera = _configure_camera(world, camera_width, camera_height, camera_rate_hz,
-                               camera_hfov_rad, camera_pitch_deg, with_depth, depth_rate_hz)
+                               camera_hfov_rad, camera_pitch_deg, with_depth, depth_rate_hz, camera_xyz)
     if stereo_baseline_m > 0:
         _add_right_camera(world, stereo_baseline_m)
-    placed =_place_obstacles(world, rng, obstacles, layout, (start_x, start_y))
+    if real:
+        placed = real["layout"]["obstacles"]
+        for item in placed:   # 小方塊每面 1 塊色塊（260 個方塊，色塊太多 Gazebo 渲染變慢）
+            _add_box(world, rng, item, _random_color(rng), 1 if min(item["sx"], item["sy"]) < 0.3 else 2)
+    else:
+        placed = _place_obstacles(world, rng, obstacles, layout, (start_x, start_y))
     if not 0 < texture_density <= 1:
         raise ValueError("texture_density 需介於 0（不含）到 1")
-    texture_count = (_add_texture(world, random.Random(seed ^ 0x7E57), texture_density, random.Random(seed ^ 0xD3)) if texture else 0)
+    texture_count = (_add_texture(world, random.Random(seed ^ 0x7E57), texture_density, random.Random(seed ^ 0xD3), room_half)
+                     if texture else 0)
     # spawn_xy_yaw（099）：只移動車子的出生位置，障礙物照 start_xy_yaw 擺（同一個場景），載入地圖包開機定位的測試用
     rx, ry, ryaw = spawn_xy_yaw if spawn_xy_yaw is not None else (start_x, start_y, start_yaw)
     world.find("./model[@name='rover']/pose").text = _fmt((rx, ry, 0.067, 0, 0, ryaw))
@@ -351,24 +442,25 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
     sdf_path, urdf_path, json_path = (output.with_suffix(s) for s in (".sdf", ".urdf", ".json"))
     ET.indent(tree, space="  ")
     tree.write(sdf_path, encoding="utf-8", xml_declaration=True)
-    urdf = _robot_urdf(IMU_MOUNTS[imu_mount], camera_pitch_deg, stereo_baseline_m)
+    urdf = _robot_urdf(imu_xyz, camera_pitch_deg, stereo_baseline_m, camera_xyz)
     ET.indent(urdf, space="  ")
     urdf.write(urdf_path, encoding="utf-8", xml_declaration=True)
 
     r = LOOP_HALF_M
+    route = real["layout"]["route"] if real else ([[-r, -r], [-r, r], [r, r], [r, -r], [-r, -r]] if layout == "loop" else None)
     manifest = {
         "seed": seed,
-        "room_half_m": ROOM_HALF_M,
+        "room_half_m": room_half,
         "layout": layout,
         "obstacles": placed,
         "texture_patches": texture_count,
         "texture_density": texture_density,
         "start_xy_yaw": [start_x, start_y, start_yaw],
         "spawn_xy_yaw": [rx, ry, ryaw],
-        "loop_route_world": [[-r, -r], [-r, r], [r, r], [r, -r], [-r, -r]] if layout == "loop" else None,
+        "loop_route_world": route,
         "camera": camera,
-        "camera_xyz_in_base": list(CAMERA_XYZ),
-        "imu": {"mount": imu_mount, "xyz_in_base": list(IMU_MOUNTS[imu_mount]),
+        "camera_xyz_in_base": list(camera_xyz),
+        "imu": {"mount": imu_mount, "xyz_in_base": list(imu_xyz),
                 "rate_hz": imu_rate_hz, **MPU6050_NOISE, **imu_discrete, "accel_scale": list(SIM_ACCEL_SCALE)},
         # 右相機的光學座標系 = 左相機光學座標系沿 x（朝右）平移 baseline_m
         "stereo": {"baseline_m": stereo_baseline_m, "right_topic": "/camera_right/image_raw"}
@@ -379,6 +471,13 @@ def generate_world(output: Path, seed: int = 42, obstacles: int = 8, layout: str
     }
     if goal_marker:
         manifest["goal_marker_xy"] = [round(v, 3) for v in marker_xy]
+    if real:
+        cells = int(round(2 * (room_half + 0.5) / 0.05))
+        manifest["real"] = {"source": real["source"], "motor_gain": list(real["motor_gain"]), "center_in_real_map": real["layout"]["center"],
+                            "lap_length_m": real["layout"]["lap_length_m"], "lap_duration_s": real["layout"]["lap_duration_s"],
+                            "wheels": {"y": car_info["wheel_y"], "x": car_info["wheel_x"]}, "diff_drive": car_info["diff_drive"]}
+        manifest["footprint"] = real["car"]["footprint"]
+        manifest["map"] = {"origin_xy": [-(room_half + 0.5)] * 2, "size_xy": [cells, cells]}   # live_mapper 要裝得下房間
     json_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return manifest
 
@@ -407,7 +506,26 @@ def main() -> int:
                         help="雙目基線（m），0 為單目；右相機發布 /camera_right/image（更新紀錄 056）")
     parser.add_argument("--spawn-xy-yaw", type=float, nargs=3, default=None,
                         help="車子出生位置與朝向（rad），障礙物照預設出生點擺（099 開機定位測試）")
+    parser.add_argument("--real-run", type=Path, default=None,
+                        help="實際場地（110）：實車的輸出資料夾（loop_closure.json、slam_base.tum、car/car.json）")
+    parser.add_argument("--real-map", type=Path, default=None, help="實際場地：實車建圖圈後的 map.npz（地圖包）")
+    parser.add_argument("--motor-gain", type=float, nargs=2, default=(1.2, 2.1),
+                        help="實際場地：DiffDrive 的比例參數 直線 原地轉。實車實際 ÷ 指令：091 直線約 1.2、096 原地轉 1.46–1.80；"
+                             "四輪原地轉會打滑，參數 1.6 時模擬量到 1.13（realsim1），所以原地轉參數用 2.1")
+    parser.add_argument("--room-half", type=float, default=5.0, help="實際場地：房間半寬 m（要裝得下實車地圖）")
     args = parser.parse_args()
+    real = None
+    if args.real_run or args.real_map:
+        if not (args.real_run and args.real_map):
+            parser.error("--real-run 和 --real-map 要一起給")
+        sys.path.insert(0, str(ROOT))
+        from real_layout import load_real_layout
+        lay = load_real_layout(args.real_map, args.real_run / "loop_closure.json", args.real_run / "slam_base.tum")
+        if max(lay["half_extent"]) > args.room_half - 0.2:
+            parser.error(f"實車地圖半寬 {max(lay['half_extent']):.2f} m，--room-half 要再大")
+        real = {"layout": lay, "car": json.loads((args.real_run / "car" / "car.json").read_text(encoding="utf-8")),
+                "motor_gain": tuple(args.motor_gain), "room_half": args.room_half,
+                "source": {"run": str(args.real_run), "map": str(args.real_map)}}
     manifest = generate_world(
         args.output, seed=args.seed, obstacles=args.obstacles, layout=args.layout,
         texture=not args.no_texture, imu_mount=args.imu_mount, imu_rate_hz=args.imu_rate,
@@ -415,7 +533,7 @@ def main() -> int:
         camera_rate_hz=args.camera_rate, camera_hfov_rad=args.camera_hfov,
         camera_pitch_deg=args.camera_pitch_deg, with_depth=not args.no_depth, depth_rate_hz=args.depth_rate,
         goal_marker=args.goal_marker, stereo_baseline_m=args.stereo_baseline, texture_density=args.texture_density,
-        spawn_xy_yaw=tuple(args.spawn_xy_yaw) if args.spawn_xy_yaw else None)
+        spawn_xy_yaw=tuple(args.spawn_xy_yaw) if args.spawn_xy_yaw else None, real=real)
     print(f"已產生 {manifest['files']['sdf']}：{len(manifest['obstacles'])} 個障礙物、"
           f"{manifest['texture_patches']} 塊紋理（seed={args.seed}）")
     return 0
