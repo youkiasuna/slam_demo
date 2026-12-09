@@ -43,6 +43,8 @@
     <tr><td>VIO / 定位</td><td id="nGuard">—</td></tr>
     <tr><td>車子位置（map）</td><td id="nPose">—</td></tr>
     <tr><td>目標</td><td id="nGoal">—</td></tr>
+    <tr><td>最近障礙物（車身外）</td><td id="nClear">—</td></tr>
+    <tr><td>碰撞監控</td><td id="nMonitor">—</td></tr>
   </table>
   <button id="finishLap" class="go hidden">建圖圈完成</button>
   <canvas id="map" width="600" height="600"></canvas>
@@ -268,6 +270,14 @@ function showNav(m) {
   } else {
     $("nGoal").textContent = "—";
   }
+  // 車身邊緣到 local costmap（即時深度、車子周圍 3 m）最近障礙格；costmap 一格 5 cm，數字是格子中心的距離
+  if (m.clearance_m == null) { $("nClear").textContent = "—（周圍 1.5 m 內沒有障礙格）"; $("nClear").className = ""; }
+  else {
+    $("nClear").textContent = m.clearance_m <= 0 ? "車身範圍內有障礙格" : `${(m.clearance_m * 100).toFixed(0)} cm`;
+    $("nClear").className = m.clearance_m < 0.1 ? "bad" : "";
+  }
+  $("nMonitor").textContent = m.monitor || "—（沒有碰撞監控資料）";
+  $("nMonitor").className = m.monitor_code && m.monitor_code !== 0 ? "bad" : "";
   goalAllowed = m.goal_allowed !== false;
   updateSendGoal();
   draw();

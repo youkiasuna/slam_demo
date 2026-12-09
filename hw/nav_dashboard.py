@@ -52,6 +52,26 @@ def goal_allowed(phase: str | None) -> bool:
     return phase in GOAL_PHASES
 
 
+FOOTPRINT_HALF = (0.21, 0.16)   # 車身（含輪子）半長、半寬 m，同 nav2_params.yaml 的 footprint
+MONITOR_ACTIONS = {0: "正常", 1: "停車（前方太近）", 2: "減速", 3: "接近障礙物，減速", 4: "限速"}
+
+
+def footprint_clearance(grid_data, width: int, height: int, resolution: float, origin_xy, base_pose,
+                        half=FOOTPRINT_HALF) -> float | None:
+    """local costmap 的致命格（100）到車身矩形邊緣的最短距離 m（車身內為負）；沒有致命格時 None。
+    base_pose = (x, y, yaw)：車子在 costmap 座標（odom）的位姿。"""
+    g = np.asarray(grid_data, dtype=np.int16).reshape(height, width)
+    rows, cols = np.nonzero(g == 100)
+    if len(rows) == 0:
+        return None
+    px = origin_xy[0] + (cols + 0.5) * resolution - base_pose[0]
+    py = origin_xy[1] + (rows + 0.5) * resolution - base_pose[1]
+    c, s = math.cos(base_pose[2]), math.sin(base_pose[2])
+    bx, by = np.abs(px * c + py * s) - half[0], np.abs(-px * s + py * c) - half[1]
+    d = np.hypot(np.maximum(bx, 0), np.maximum(by, 0)) + np.minimum(np.maximum(bx, by), 0)
+    return float(d.min())
+
+
 def path_length(points: list) -> float:
     return float(sum(math.dist(points[k], points[k + 1]) for k in range(len(points) - 1)))
 
@@ -82,6 +102,15 @@ class NavDashboard:
         node.create_subscription(Path, "/plan", self.on_plan, 1)
         node.create_subscription(String, "/vio_guard/state", lambda m: setattr(self, "guard", m.data), latched)
         node.create_subscription(String, "/app/phase", lambda m: setattr(self, "phase", m.data), latched)
+        self.local = None           # /local_costmap/costmap（odom 座標）
+        self.monitor = None         # /collision_monitor_state 的 action_type
+        node.create_subscription(OccupancyGrid, "/local_costmap/costmap", lambda m: setattr(self, "local", m), 1)
+        try:
+            from nav2_msgs.msg import CollisionMonitorState
+            node.create_subscription(CollisionMonitorState, "/collision_monitor_state",
+                                     lambda m: setattr(self, "monitor", int(m.action_type)), 10)
+        except ImportError:   # 沒有 nav2_msgs（只裝遙控的環境）
+            pass
         from action_msgs.msg import GoalStatusArray
         self.goal_status = None     # Nav2 最新一個目標的狀態碼（GOAL_STATUS）
         node.create_subscription(GoalStatusArray, "/navigate_to_pose/_action/status", self.on_goal_status, latched)
@@ -111,6 +140,21 @@ class NavDashboard:
         yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
         return round(t.x, 3), round(t.y, 3), round(yaw, 3)
 
+    def clearance(self) -> float | None:
+        """車身邊緣到 local costmap 最近障礙格的距離 m；沒有 costmap / TF / 障礙格時 None。"""
+        from rclpy.time import Time
+        cm = self.local
+        if cm is None:
+            return None
+        try:
+            tf = self.tf_buffer.lookup_transform(cm.header.frame_id or "odom", "base_link", Time())
+        except Exception:
+            return None
+        t, q = tf.transform.translation, tf.transform.rotation
+        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        return footprint_clearance(cm.data, cm.info.width, cm.info.height, cm.info.resolution,
+                                   (cm.info.origin.position.x, cm.info.origin.position.y), (t.x, t.y, yaw))
+
     def map_message(self) -> tuple[int, dict] | None:
         """(序號, 網頁訊息)：地圖 PNG（base64）與座標資訊；沒有地圖時 None。"""
         import base64
@@ -130,7 +174,9 @@ class NavDashboard:
         return {"type": "nav", "pose": self.pose(), "plan": self.plan, "guard": self.guard, "phase": self.phase,
                 "phase_text": PHASE_NAMES.get(self.phase, self.phase), "goal": self.last_goal,
                 "goal_allowed": goal_allowed(self.phase), "goal_status": GOAL_STATUS.get(self.goal_status),
-                "remaining_m": round(path_length(self.plan), 2) if self.plan and self.goal_status in (1, 2) else None}
+                "remaining_m": round(path_length(self.plan), 2) if self.plan and self.goal_status in (1, 2) else None,
+                "clearance_m": None if (c := self.clearance()) is None else round(c, 2),
+                "monitor": MONITOR_ACTIONS.get(self.monitor), "monitor_code": self.monitor}
 
     def send_goal(self, x: float, y: float) -> str:
         if not goal_allowed(self.phase):

@@ -517,6 +517,22 @@ def test_nav_dashboard_goal_gate_and_path_length():
     assert "進入導航階段後" in d.send_goal(1.0, 2.0)
 
 
+def test_footprint_clearance_from_local_costmap():
+    """車身矩形（半長 0.21、半寬 0.16）到致命格的距離；車子轉 90° 後側邊變前方。"""
+    import math
+    from hw.nav_dashboard import footprint_clearance
+    w = h = 60
+    data = [0] * (w * h)
+    col, row = 40, 30                       # 格子中心 (−1.5 + 40.5·0.05, −1.5 + 30.5·0.05) = (0.525, 0.025)
+    data[row * w + col] = 100
+    d = footprint_clearance(data, w, h, 0.05, (-1.5, -1.5), (0.0, 0.0, 0.0))
+    assert math.isclose(d, 0.525 - 0.21, abs_tol=1e-6)
+    d90 = footprint_clearance(data, w, h, 0.05, (-1.5, -1.5), (0.0, 0.0, math.pi / 2))
+    assert math.isclose(d90, 0.525 - 0.16, abs_tol=1e-6)
+    assert footprint_clearance(data, w, h, 0.05, (-1.5, -1.5), (0.5, 0.0, 0.0)) < 0   # 在車身裡
+    assert footprint_clearance([0] * (w * h), w, h, 0.05, (-1.5, -1.5), (0.0, 0.0, 0.0)) is None
+
+
 def test_teleop_web_cancels_nav_once_per_takeover():
     """websim 12-09：一直推搖桿時每秒取消一次（連送 97 次）→ 只在停著 → 開始推時取消一次。"""
     import asyncio
