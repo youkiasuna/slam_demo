@@ -53,7 +53,7 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
-from std_msgs.msg import Empty, String
+from std_msgs.msg import Empty, Int32, String
 from std_srvs.srv import SetBool, Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
@@ -590,6 +590,8 @@ class Relocalizer(Node):
         p("loop_detect", True)         # 建圖圈每個關鍵幀找外觀迴環（位姿圖用，loop_posegraph 開才有作用）
         p("loop_top_k", 5)             # 外觀分數前幾名做 PnP
         p("loop_min_gap_m", 3.0)       # 走過距離差這麼多以上才算迴環
+        p("lap_start_window_m", 2.0)   # 第一個關鍵幀之後這麼遠內存的算「出發點附近」（112：計建圖圈數）
+        p("lap_min_inliers", 100)      # 對出發點附近的關鍵幀內點這麼多以上才算回到出發點（同 081 迴環接受門檻；路線中途經過出發點附近只有 35–43）
         p("loop_support_min", 1)       # 外觀迴環要有幾條相鄰的邊互相支持（nav/posegraph.py loop_support）
         p("loop_edge_min_inliers", 100)  # 外觀迴環的 PnP 內點下限（模擬 148 圈：全部配對 ≥ 30 時錯 30%，前 5 名 ≥ 100 + 支持時 1.4%，更新紀錄 081）
         p("loop_vio_gate", False)      # 位姿圖也用 050 的 VIO 位置篩選找迴環（和外觀迴環合用時錯的邊變多，預設不用）
@@ -617,7 +619,7 @@ class Relocalizer(Node):
                                       "mv_min_spread_deg", "boot_narrow_travel_m", "mv_max_rms_px", "mv_max_sigma_m", "mv_max_sigma_deg", "mv_narrow_max_sigma_m", "anchor_free_radius_m", "corr_free_radius_m",
                                       "loop_early_frac", "loop_max_m", "nav_kf_window_s", "nav_kf_max_shift_m",
                                       "loop_detect", "loop_top_k", "loop_min_gap_m", "loop_support_min", "loop_fallback_s",
-                                      "loop_open_min_edges", "loop_edge_min_inliers", "loop_vio_gate", "anchor_settle_s",
+                                      "loop_open_min_edges", "loop_edge_min_inliers", "loop_vio_gate", "anchor_settle_s", "lap_start_window_m", "lap_min_inliers",
                                       "nav_kf_max_deg", "nav_kf_dist_m", "nav_kf_max")}
         self.nav_kf_until = -1.0
         self.nav_kf_from = -math.inf   # 補存導航關鍵幀的時段起點（錨定後要等 tf_bridge 套用新錨點）
@@ -680,6 +682,10 @@ class Relocalizer(Node):
         # latched：閉環腳本在呼叫 close_loop 之後才訂閱，結果可能早已發布
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
         self.loop_pub = self.create_publisher(String, "/reloc/loop_closed", latched)
+        self.laps_pub = self.create_publisher(Int32, "/reloc/laps", latched)   # 建圖圈繞了幾圈（外觀回到出發點，112）
+        self.laps, self.last_lap_traveled = 0, None
+        if self.cfg["loop_detect"] and self.cfg["loop_posegraph"]:
+            self.laps_pub.publish(Int32(data=0))   # 有在計圈才發 0；網頁收不到就不顯示圈數
         self.create_service(Trigger, "~/close_loop", self.on_close_loop)
         self.create_subscription(Empty, "/vio_guard/reset", self.on_reset, 10)
         self.create_subscription(Odometry, "/slam/odom", self.on_odom, 200)
@@ -1334,10 +1340,24 @@ class Relocalizer(Node):
             return
         for k, meas, inl, _score in found:
             self.loop_edges.append((new, older[k], meas, inl))
+        self.count_lap(new, [(older[k], inl) for k, _m, inl, _s in found])
         if found:
             best = max(found, key=lambda f: f[2])
             self.get_logger().info(f"外觀迴環：關鍵幀（走了 {new.traveled:.1f} m）對 {len(found)} 個舊關鍵幀通過 PnP，"
                                    f"最多內點 {best[2]}（走了 {older[best[0]].traveled:.1f} m 時存的）；累計 {len(self.loop_edges)} 條")
+
+    def count_lap(self, new: Keyframe, matched: list) -> None:
+        """外觀迴環對到出發點附近的關鍵幀（內點夠多）就算繞完一圈；同一次回到出發點只算一次（再走 2 × loop_min_gap_m 以上才算下一圈）。"""
+        first = next((kf.traveled for kf in self.keyframes if not kf.nav), None)
+        if first is None:
+            return
+        hit = any(kf.traveled - first <= self.cfg["lap_start_window_m"] and inl >= self.cfg["lap_min_inliers"] for kf, inl in matched)
+        if not hit or (self.last_lap_traveled is not None and new.traveled - self.last_lap_traveled < 2 * self.cfg["loop_min_gap_m"]):
+            return
+        self.laps += 1
+        self.last_lap_traveled = new.traveled
+        self.laps_pub.publish(Int32(data=self.laps))
+        self.get_logger().info(f"外觀回到出發點：建圖圈第 {self.laps} 圈（走了 {new.traveled:.1f} m）")
 
     def maybe_add_nav_keyframe(self, gray, depth, t_map_cam, stamp: float) -> None:
         n_nav = sum(kf.nav for kf in self.keyframes)

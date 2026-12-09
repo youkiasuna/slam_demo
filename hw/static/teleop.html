@@ -44,6 +44,7 @@
     <tr><td>VIO / 定位</td><td id="nGuard">—</td></tr>
     <tr><td>車子位置（map）</td><td id="nPose">—</td></tr>
     <tr id="startRow" class="hidden"><td>離出發點</td><td id="nStart">—</td></tr>
+    <tr id="lapRow" class="hidden"><td>建圖圈數</td><td id="nLaps">—</td></tr>
     <tr><td>目標</td><td id="nGoal">—</td></tr>
     <tr><td>最近障礙物（車身外）</td><td id="nClear">—</td></tr>
     <tr><td>碰撞監控</td><td id="nMonitor">—</td></tr>
@@ -309,6 +310,14 @@ function showNav(m) {
     $("nStart").textContent = `${m.start_dist_m.toFixed(2)} m、朝向差 ${m.start_dyaw_deg}°${near ? "（已回到出發點附近）" : ""}`;
     $("nStart").className = near ? "ok" : "";
   }
+  // 圈數：回到出發點附近算一圈；建議繞 laps_target 圈（111：兩圈地圖較準）
+  $("lapRow").classList.toggle("hidden", !(m.start && m.phase === "mapping"));
+  if (m.laps != null) {
+    laps = m.laps; lapsTarget = m.laps_target || 1;
+    $("nLaps").textContent = laps >= lapsTarget ? `${laps} 圈（已夠，停回出發點後按「建圖圈完成」）`
+      : `${laps} / ${lapsTarget} 圈${laps > 0 ? "（建議再繞一圈）" : ""}`;
+    $("nLaps").className = laps >= lapsTarget ? "ok" : "";
+  }
   goalAllowed = m.goal_allowed !== false;
   updateSendGoal();
   draw();
@@ -337,7 +346,9 @@ $("fitMap").onclick = () => { follow = !follow; draw(); };
 $("costBtn").onclick = () => {
   showCost = !showCost; $("costBtn").textContent = showCost ? "隱藏會撞的範圍" : "顯示會撞的範圍"; draw();
 };
+let laps = 0, lapsTarget = 1;
 $("finishLap").onclick = () => {
+  if (laps < lapsTarget && !confirm(`目前繞了 ${laps} 圈，建議 ${lapsTarget} 圈（地圖比較準）。還是要現在結束嗎？`)) return;
   if (confirm("車子已回到出發點、朝出發時的方向停好了嗎？確定後開始迴環修正、建地圖")) send({ type: "app_cmd", cmd: "finish_lap" });
 };
 

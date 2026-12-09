@@ -1248,3 +1248,24 @@ def test_explore_turn_counter_full_circle():
     for y in [3.0, -3.0, -2.5]:   # 3.0 → -3.0 是往正方向轉 0.28 rad
         t2 = c2.update(y)
     assert abs(t2 - (2 * math.pi - 6.0 + 0.5)) < 1e-9
+
+
+def test_relocalizer_counts_lap_on_strong_start_match():
+    """112：外觀迴環對到出發點附近（第一個關鍵幀後 2 m 內）、內點 ≥ 100 才算一圈；中途經過出發點的弱匹配不算；同一次回來只算一次。"""
+    from types import SimpleNamespace
+    from nav.relocalizer import Relocalizer
+    kfs = [SimpleNamespace(traveled=t, nav=False) for t in (1.2, 1.7, 2.6, 4.0, 8.0)]
+    sent = []
+    fake = SimpleNamespace(keyframes=kfs, laps=0, last_lap_traveled=None,
+                           cfg={"lap_start_window_m": 2.0, "lap_min_inliers": 100, "loop_min_gap_m": 3.0},
+                           laps_pub=SimpleNamespace(publish=lambda m: sent.append(m.data)),
+                           get_logger=lambda: SimpleNamespace(info=lambda *_: None))
+    count = lambda traveled, matched: Relocalizer.count_lap(fake, SimpleNamespace(traveled=traveled), matched)
+    count(8.8, [(kfs[0], 43)])            # 中途經過出發點附近，內點少
+    count(10.0, [(kfs[4], 300)])          # 內點多但不是出發點附近
+    assert fake.laps == 0
+    count(26.8, [(kfs[0], 177)])
+    count(27.4, [(kfs[1], 415)])          # 同一次回來
+    assert fake.laps == 1
+    count(51.0, [(kfs[2], 260)])          # 1.2 + 2.0 = 3.2 m 內
+    assert fake.laps == 2 and sent == [1, 2]

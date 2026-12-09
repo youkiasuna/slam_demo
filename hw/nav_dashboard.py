@@ -94,6 +94,10 @@ def start_offset(pose, start) -> tuple[float, float] | None:
     return math.dist(pose[:2], start[:2]), dyaw
 
 
+LAPS_TARGET = 2   # 建議建圖圈數：111 模擬一圈 9/12、兩圈 12/12（第二圈的迴環邊跨過失效處的斷點）
+# 圈數用 relocalizer 的 /reloc/laps（影像對到出發點附近的關鍵幀）；用位置判斷不行：迴環修正前 VIO 漂 0.6–1.5 m（112）
+
+
 def path_length(points: list) -> float:
     return float(sum(math.dist(points[k], points[k + 1]) for k in range(len(points) - 1)))
 
@@ -110,7 +114,7 @@ class NavDashboard:
         from geometry_msgs.msg import PoseStamped
         from nav_msgs.msg import OccupancyGrid, Path
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-        from std_msgs.msg import String
+        from std_msgs.msg import Int32, String
         from tf2_ros import Buffer, TransformListener
         self.node, self.PoseStamped, self.String = node, PoseStamped, String
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
@@ -124,6 +128,8 @@ class NavDashboard:
         node.create_subscription(Path, "/plan", self.on_plan, 1)
         node.create_subscription(String, "/vio_guard/state", lambda m: setattr(self, "guard", m.data), latched)
         node.create_subscription(String, "/app/phase", lambda m: setattr(self, "phase", m.data), latched)
+        self.laps = None            # relocalizer 的 /reloc/laps（latched）；沒收到時網頁不顯示圈數
+        node.create_subscription(Int32, "/reloc/laps", lambda m: setattr(self, "laps", m.data), latched)
         self.start = None           # 建圖圈的出發點 (x, y, yaw)：slam_tf_bridge 的 /slam/start_pose；沒有時用進入 mapping 後第一個位姿
         node.create_subscription(PoseStamped, "/slam/start_pose", self.on_start_pose, latched)
         self.costmap, self.costmap_seq = None, 0   # /global_costmap/costmap（map 座標）
@@ -226,7 +232,7 @@ class NavDashboard:
             self.start = pose
             self.node.get_logger().info(f"記下建圖圈出發點 ({pose[0]:.2f}, {pose[1]:.2f}, {math.degrees(pose[2]):.0f}°)")
         off = start_offset(pose, self.start)
-        return {"type": "nav", "pose": pose, "plan": self.plan, "start": self.start,
+        return {"laps": self.laps, "laps_target": LAPS_TARGET,"type": "nav", "pose": pose, "plan": self.plan, "start": self.start,
                 "start_dist_m": None if off is None else round(off[0], 2), "start_dyaw_deg": None if off is None else round(off[1]), "guard": self.guard, "phase": self.phase,
                 "phase_text": PHASE_NAMES.get(self.phase, self.phase), "goal": self.last_goal,
                 "goal_allowed": goal_allowed(self.phase), "goal_status": GOAL_STATUS.get(self.goal_status),
