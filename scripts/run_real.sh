@@ -279,10 +279,24 @@ if [[ "$EXCITE" == 1 ]]; then
   start excitation.log python nav/excitation.py --ros-args -p use_sim_time:=false
 fi
 grep -q "use_sim_time: true" "$RUN/nav2_params.yaml" && { echo "nav2_params 還有 use_sim_time: true" >&2; exit 1; }
+nav2_ready() {  # bt_navigator 進入 active 才算就緒（115：之前等 60 s 不管成不成功都往下走，卡住時網頁點目標沒反應）
+  for _ in $(seq 1 60); do
+    timeout -k 5 10 ros2 lifecycle get /bt_navigator 2>/dev/null | grep -q "^active" && return 0
+    sleep 1
+  done
+  return 1
+}
 start nav2.log ros2 launch "$ROOT/nav/launch/nav.launch.py" params_file:="$RUN/nav2_params.yaml" use_sim_time:=false
-for _ in $(seq 1 60); do
-  timeout 10 ros2 lifecycle get /bt_navigator 2>/dev/null | grep -q "^active" && break
-  sleep 1
+NAV2_PID="${PIDS[-1]}"
+for try in $(seq 2 "${NAV2_TRIES:-3}") ok; do
+  nav2_ready && break
+  [[ "$try" == ok ]] && { echo "警告：Nav2 試了 ${NAV2_TRIES:-3} 次仍未就緒，導航目標不會動；看 $RUN/nav2*.log" | tee -a "$RUN/nav2_restart.txt"; break; }
+  echo "Nav2 60 秒內沒有就緒，重新啟動（第 $try 次）" | tee -a "$RUN/nav2_restart.txt"
+  kill -TERM -- "-$NAV2_PID" 2>/dev/null || true
+  sleep 5
+  kill -KILL -- "-$NAV2_PID" 2>/dev/null || true
+  start "nav2_retry$try.log" ros2 launch "$ROOT/nav/launch/nav.launch.py" params_file:="$RUN/nav2_params.yaml" use_sim_time:=false
+  NAV2_PID="${PIDS[-1]}"
 done
 timeout 20 ros2 topic pub --once /vio_guard/nav_started std_msgs/msg/Empty "{}" > /dev/null 2>&1 || true
 if [[ "${EXPLORE:-0}" == 1 ]]; then

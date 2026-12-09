@@ -389,16 +389,19 @@ nav2_ready() {  # bt_navigator 進入 active 才算就緒
 timeout -k 5 130 python tools/wait_tf.py --timeout 120 | tee -a "$RUN/wait_tf.txt"   # 111：沒有 base_link → odom 時 Nav2 bringup 會中止
 start nav2.log ros2 launch "$ROOT/nav/launch/nav.launch.py" params_file:="$RUN/nav2_params.yaml"
 NAV2_PID="${PIDS[-1]}"
-if ! nav2_ready; then
-  # 系統負載高時，生命週期切換偶爾逾時而啟動失敗；重啟一次
-  echo "Nav2 60 秒內沒有就緒，重新啟動" | tee -a "$RUN/nav2_restart.txt"
+# 系統負載高時，生命週期切換偶爾卡住（卡在 configure behavior_server / planner_server，TF 是好的）；最多試 NAV2_TRIES 次
+# （115：29 輪裡 3 輪卡住，重啟 1 次救回 2 輪，rs13_A1 重啟後仍卡、整輪 0/4）
+for try in $(seq 2 "${NAV2_TRIES:-3}") ok; do
+  nav2_ready && break
+  [[ "$try" == ok ]] && { echo "Nav2 試了 ${NAV2_TRIES:-3} 次仍未就緒" | tee -a "$RUN/nav2_restart.txt"; break; }
+  echo "Nav2 60 秒內沒有就緒，重新啟動（第 $try 次）" | tee -a "$RUN/nav2_restart.txt"
   kill -TERM -- "-$NAV2_PID" 2>/dev/null || true
   sleep 5
   kill -KILL -- "-$NAV2_PID" 2>/dev/null || true
   timeout -k 5 130 python tools/wait_tf.py --timeout 120 | tee -a "$RUN/wait_tf.txt"
-  start nav2_retry.log ros2 launch "$ROOT/nav/launch/nav.launch.py" params_file:="$RUN/nav2_params.yaml"
-  nav2_ready || echo "Nav2 重啟後仍未就緒" | tee -a "$RUN/nav2_restart.txt"
-fi
+  start "nav2_retry$try.log" ros2 launch "$ROOT/nav/launch/nav.launch.py" params_file:="$RUN/nav2_params.yaml"
+  NAV2_PID="${PIDS[-1]}"
+done
 set +e
 # /clock 只能有一個發布者：殘留的 throttle 也在轉發時，兩路交錯送出，Nav2 每幾秒偵測到時間倒退、清空 TF 暫存，
 # 碰撞檢查一直誤判（b39_s77 殘留到 b41，更新紀錄 046）
