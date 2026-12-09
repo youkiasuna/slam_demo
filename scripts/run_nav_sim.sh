@@ -274,7 +274,7 @@ echo "建圖圈開始：$(date +%T)"
 FACE=(); [[ "${LOOP:-0}" == 1 ]] && FACE=(--face-start)
 [[ "${CORNER_SPIN:-0}" == 1 ]] && FACE+=(--corner-spin)   # 補沿牆往回看的關鍵幀（更新紀錄 045）
 # 放背景再 wait：前景指令執行中 bash 不處理 SIGTERM，建圖圈卡住時（b1_cam2：一直重新錨定不了）整個腳本停不下來
-python sim/collect_driver.py --manifest "$RUN/world.json" --laps 1 --style smooth --speed "${DRIVE_SPEED[@]}" \
+python sim/collect_driver.py --manifest "$RUN/world.json" --laps "${MAP_LAPS:-1}" --style smooth --speed "${DRIVE_SPEED[@]}" \
   --summary "$RUN/mapping_drive.json" --cmd-topic "$DRIVE_CMD" "${FACE[@]}" &
 wait $!
 python - "$RUN" <<'EOF'
@@ -386,6 +386,7 @@ nav2_ready() {  # bt_navigator 進入 active 才算就緒
   done
   return 1
 }
+timeout -k 5 130 python tools/wait_tf.py --timeout 120 | tee -a "$RUN/wait_tf.txt"   # 111：沒有 base_link → odom 時 Nav2 bringup 會中止
 start nav2.log ros2 launch "$ROOT/nav/launch/nav.launch.py" params_file:="$RUN/nav2_params.yaml"
 NAV2_PID="${PIDS[-1]}"
 if ! nav2_ready; then
@@ -394,6 +395,7 @@ if ! nav2_ready; then
   kill -TERM -- "-$NAV2_PID" 2>/dev/null || true
   sleep 5
   kill -KILL -- "-$NAV2_PID" 2>/dev/null || true
+  timeout -k 5 130 python tools/wait_tf.py --timeout 120 | tee -a "$RUN/wait_tf.txt"
   start nav2_retry.log ros2 launch "$ROOT/nav/launch/nav.launch.py" params_file:="$RUN/nav2_params.yaml"
   nav2_ready || echo "Nav2 重啟後仍未就緒" | tee -a "$RUN/nav2_restart.txt"
 fi

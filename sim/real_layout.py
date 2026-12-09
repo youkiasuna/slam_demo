@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 
 CELL_M = 0.1          # 障礙方塊的格子（地圖 0.05 m 兩兩合併，方塊數少一點 Gazebo 才跑得動）
-PATH_CLEAR_M = 0.15   # 實車開過的路線兩側這麼寬內不放障礙（車子真的開過去，那裡是空的；車寬一半 0.08 m）
+PATH_CLEAR_M = 0.22   # 實車開過的路線兩側這麼寬內不放障礙：車身掃過的範圍是空的，車身離 base_link 最遠 hypot(0.195, 0.08) = 0.21 m（0.15 時建圖路線轉彎處車角會擦到，realsim3/4）
 OBSTACLE_HEIGHT_M = 0.8   # 地圖沒有高度資訊，統一用 0.8 m（深度建圖只看 0.08–1.0 m 的障礙）
 
 

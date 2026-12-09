@@ -147,7 +147,7 @@ class CollectDriver(Node):
     def __init__(self, route_world, start_xy_yaw, laps: int, timeout_s: float, summary_path: Path | None,
                  style: str = "stop_turn", speed: tuple[float, float, float] = (MIN_LINEAR, MAX_LINEAR, SPEED_PERIOD_S),
                  face_start: bool = False, cmd_topic: str = "/cmd_vel", search_window: int = 40,
-                 corner_spin: bool = False):
+                 corner_spin: bool = False, max_hold_s: float = 300.0):
         super().__init__("collect_driver", parameter_overrides=[Parameter("use_sim_time", value=True)])
         corners = route_world[1:] * laps
         self.start_xy_yaw = start_xy_yaw
@@ -182,9 +182,10 @@ class CollectDriver(Node):
         self.create_subscription(Odometry, "/sim/truth_odom", self.on_truth, 20)
         self.guard_state = "ok"
         self.held_s = 0.0
+        self.max_hold_s = max_hold_s
         self.last_tick = None
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
-        self.create_subscription(String, "/vio_guard/state", lambda m: setattr(self, "guard_state", m.data), latched)
+        self.create_subscription(String, "/vio_guard/state", self.on_guard_state, latched)
         self.create_timer(0.05, self.tick)
 
     def now_s(self) -> float:
@@ -228,6 +229,11 @@ class CollectDriver(Node):
         self.state_since = self.now_s()
         self.get_logger().info(f"[{self.segment}/{len(self.route) - 1}] {state}")
 
+    def on_guard_state(self, msg: String) -> None:
+        if msg.data != self.guard_state:   # 111：rs5_lap1_r2 停在原地 2000+ s 查不到原因，記下每次變化
+            self.get_logger().info(f"vio_guard 狀態 {self.guard_state} → {msg.data}（累計停車等 VIO {self.held_s:.0f} s）")
+        self.guard_state = msg.data
+
     def finish(self, result: str) -> None:
         self.publish()
         self.result = result
@@ -250,6 +256,10 @@ class CollectDriver(Node):
             self.started += dt
             self.state_since += dt
             self.held_s += dt
+            if self.held_s > self.max_hold_s:
+                # 停車等待的時間不算逾時，沒有上限時 VIO 一直不回來就永遠卡住（只剩外層 timeout，111：rs5_lap1_r2 卡 67 分鐘）
+                self.get_logger().error(f"累計停車等 VIO 超過 {self.max_hold_s:.0f} s（狀態 {self.guard_state}），結束建圖圈")
+                self.finish("vio_hold_timeout")
             return
         if now - self.started > self.timeout_s:
             self.get_logger().error("逾時")
@@ -348,6 +358,7 @@ def main() -> int:
     parser.add_argument("--laps", type=int, default=2)
     parser.add_argument("--timeout", type=float, default=900.0, help="模擬時間上限（秒）")
     parser.add_argument("--summary", type=Path, default=None)
+    parser.add_argument("--max-hold", type=float, default=300.0, help="累計停車等 VIO 的上限（模擬秒），超過就結束")
     parser.add_argument("--style", choices=("stop_turn", "smooth"), default="stop_turn")
     parser.add_argument("--face-start", action="store_true", help="繞完後原地轉回出發時的朝向")
     parser.add_argument("--cmd-topic", default="/cmd_vel", help="閉環時設 /cmd_vel_safe，讓指令經過 vio_guard")
@@ -367,7 +378,8 @@ def main() -> int:
     node = CollectDriver(route, manifest["start_xy_yaw"], args.laps,
                          args.timeout, args.summary, style=args.style,
                          speed=tuple(args.speed), face_start=args.face_start, cmd_topic=args.cmd_topic,
-                         search_window=12 if args.warmup else 40, corner_spin=args.corner_spin)
+                         search_window=12 if args.warmup else 40, corner_spin=args.corner_spin,
+                         max_hold_s=args.max_hold)
     try:
         while rclpy.ok() and not node.done:
             rclpy.spin_once(node, timeout_sec=0.1)
