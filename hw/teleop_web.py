@@ -289,6 +289,7 @@ def main() -> int:
     args = parser.parse_args()
 
     import rclpy
+    import rclpy.executors
     rclpy.init()
     node = rclpy.create_node("teleop_web")
     dashboard = None
@@ -296,7 +297,12 @@ def main() -> int:
         from nav_dashboard import NavDashboard
         dashboard = NavDashboard(node)
     teleop = TeleopWeb(node, args.topic, args.max_v, args.max_w, args.deadman_s, args.preview_hz, dashboard)
-    threading.Thread(target=rclpy.spin, args=(node,), daemon=True).start()   # 收畫面；發布在 asyncio 這邊
+    # 收畫面；發布在 asyncio 這邊。用自己的 executor，結束時先停 spin 再 join：
+    # daemon 執行緒還在 C++ spin 裡就結束直譯器會 "terminate called without an active exception"（113）
+    executor = rclpy.executors.SingleThreadedExecutor()
+    executor.add_node(node)
+    spin_thread = threading.Thread(target=executor.spin, daemon=True)
+    spin_thread.start()
     app = web.Application()
     app.router.add_get("/", lambda r: web.FileResponse(HERE / "static" / "teleop.html"))
     app.router.add_get("/ws", teleop.websocket)
@@ -317,7 +323,12 @@ def main() -> int:
         pass
     finally:
         teleop.state.stop()
-        teleop.publish(time.monotonic(), force=True)
+        try:
+            teleop.publish(time.monotonic(), force=True)   # 停車指令；Ctrl+C 時 context 可能已關
+        except Exception:
+            pass
+        executor.shutdown(timeout_sec=1.0)
+        spin_thread.join(timeout=2.0)
         node.destroy_node()
         rclpy.try_shutdown()
     return 0

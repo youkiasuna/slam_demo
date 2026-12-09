@@ -181,9 +181,13 @@ class SlamTfBridge(Node):
             self.t_map_global = map_from_global(t_global_base, self.start)
             self.get_logger().info(f"map → odom 已設定（出發點 {self.start}，高度修正 {t_odom_vio[2, 3]:+.3f} m）")
         self.last_global_base = t_global_base
-        self.tf.sendTransform([to_transform(self.t_map_global, "map", "odom", msg.header.stamp),
-                               to_transform(t_global_base, "odom", "base_link", msg.header.stamp),
-                               to_transform(t_odom_vio, "odom", "vio_global", msg.header.stamp)])
+        tfs = [to_transform(t_global_base, "odom", "base_link", msg.header.stamp),
+               to_transform(t_odom_vio, "odom", "vio_global", msg.header.stamp)]
+        if self.t_map_global is not None:
+            tfs.insert(0, to_transform(self.t_map_global, "map", "odom", msg.header.stamp))
+        # 113：載入地圖包開機時 VIO 還沒輸出就收到 reset（vio_guard 開機盲掃），沒有 map → odom 可發；
+        # 之前直接 to_transform(None) 讓整個節點當掉（rs9_flowB4），之後 /slam/odom 沒了、relocalizer 永遠「等待 VIO 位姿」
+        self.tf.sendTransform(tfs)
         odom = Odometry()
         odom.header.stamp = msg.header.stamp
         odom.header.frame_id, odom.child_frame_id = "odom", "base_link"

@@ -498,6 +498,8 @@ class VioGuard(Node):
         self.declare_parameter("scan_pause_s", 2.5)
         self.declare_parameter("scan_steps", 12)
         self.declare_parameter("blind_scan_after_s", 15.0)   # 重啟後這麼久 VIO 還沒輸出就直接掃描
+        self.declare_parameter("boot_scan_pause_s", 6.0)   # 113：開機盲掃每步停的秒數
+        self.declare_parameter("boot_no_vio_s", 20.0)   # 113：載入地圖包開機這麼久還沒有 VIO 位姿（畫面沒紋理、初始化不了）就處理
         # 恢復時怎麼動（090）：scan = 自動原地掃描（模擬，預設）；manual = 不自動動，VIO 回來 manual_release_s 後才轉發遙控指令
         # （限速 manual_max_v / manual_max_w），由人慢慢開去重新錨定。實車原地轉時 OpenVINS 初始化不了（12-08 兩次叫停）
         self.declare_parameter("recovery_motion", "scan")
@@ -548,6 +550,9 @@ class VioGuard(Node):
         self.recover_timeout = g("recover_timeout_s")
         self.scan = (g("scan_after_s"), g("scan_turn_s"), g("scan_pause_s"), int(g("scan_steps")), g("scan_rate"))
         self.blind_scan_after = g("blind_scan_after_s")
+        self.boot_no_vio = g("boot_no_vio_s")
+        self.boot_scan_pause = g("boot_scan_pause_s")
+        self.boot_no_vio_warned = False
         self.recovery_motion = g("recovery_motion")
         if self.recovery_motion not in ("scan", "manual"):
             raise ValueError(f"recovery_motion 要是 scan 或 manual：{self.recovery_motion}")
@@ -767,6 +772,11 @@ class VioGuard(Node):
             if self.scan_allowed and t >= scan_t0:
                 vio_back = None if self.vio_back is None else max(self.vio_back, scan_t0)
                 scan = self.scan
+                if self.boot_pending and self.vio_back is None:
+                    # 113：開機盲掃（VIO 從沒起來過）每步停久一點讓靜止初始化有完整的靜止窗，最多 11 步不轉回原本沒紋理的方向
+                    # （rs9_flowB2：停 2.5 s、12 步 × 30° 剛好轉回原方向，600 s 都沒初始化）
+                    after_s, turn_s, pause_s, steps, rate = scan
+                    scan = (after_s, turn_s, max(pause_s, self.boot_scan_pause), min(steps, 11), rate)
                 if self.scan_slow:   # 每步角度不變、轉速減半
                     after_s, turn_s, pause_s, steps, rate = scan
                     scan = (after_s, 2 * turn_s, pause_s, steps, rate / 2)
@@ -780,6 +790,18 @@ class VioGuard(Node):
             return
         # 建圖圈的強制失效不受起步寬限期（startup_grace_s）限制：要能重現出發後 1 m 內就失效、回滾後只剩起點關鍵幀的情況
         # （088；≥ 寬限期的設定和之前一樣）
+        if (self.start_unanchored and self.first_vio is None and self.boot_no_vio > 0
+                and t - self.started >= self.boot_no_vio and not self.boot_no_vio_warned):
+            # 113：rs9_flowB 出發點正對沒有紋理的障礙物面，OpenVINS 一直抓不到特徵點、不初始化（不會印任何訊息），
+            # 開機定位等不到 VIO 就永遠不觸發。模擬 scan：直接進開機恢復，blind_scan_after_s 後原地一步步轉（每步停下讓它靜止初始化）；
+            # 實車 manual：恢復中 VIO 沒回來會鎖住遙控，所以不觸發，只提示人把車轉向有東西的方向
+            self.boot_no_vio_warned = True
+            if self.recovery_motion == "manual":
+                self.get_logger().warn(f"開機 {self.boot_no_vio:.0f} 秒還沒有 VIO 位姿：畫面可能沒有紋理，請把車慢慢轉向有東西的方向後停住")
+            else:
+                self.start_unanchored = False
+                self.trigger(f"載入地圖包：開機 {self.boot_no_vio:.0f} 秒沒有 VIO 位姿，原地掃描找有紋理的方向", restart=False)
+            return
         if self.start_unanchored and self.first_vio is not None and t - self.first_vio >= 2.0:
             # 載入地圖包開機（099）：VIO 起來 2 s 後走一次恢復（relocalizer 全域重新定位；100 起不重啟 OpenVINS），
             # 錨定前車子不接受導航指令；實車 manual 由人慢慢開、模擬 scan 原地掃描

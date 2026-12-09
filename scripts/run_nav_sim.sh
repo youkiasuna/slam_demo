@@ -171,7 +171,7 @@ export OV_BIAS_FILE="$RUN/openvins/bias.txt"
 # 時間戳是 0，每次重啟都讓 Nav2 各節點印 TF_OLD_DATA 警告（更新紀錄 030）
 start openvins.log bash -c 'while true; do
   ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
-    -p use_sim_time:=true -p verbosity:=WARNING -p use_stereo:="$1" -p max_cameras:="$2" \
+    -p use_sim_time:=true -p verbosity:="${OV_VERBOSITY:-WARNING}" -p use_stereo:="$1" -p max_cameras:="$2" \
     -p publish_global_to_imu_tf:=false -p publish_calibration_tf:=false \
     -p config_path:="$0"
   echo "OpenVINS 結束，1 秒後重啟"; sleep 1
