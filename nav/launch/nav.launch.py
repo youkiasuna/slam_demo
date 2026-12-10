@@ -6,7 +6,7 @@
 """
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, TimerAction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
@@ -23,14 +23,15 @@ NODES = [
 def generate_launch_description() -> LaunchDescription:
     params = LaunchConfiguration("params_file")
     actions = [DeclareLaunchArgument("params_file", description="Nav2 參數檔"),
-               DeclareLaunchArgument("use_sim_time", default_value="true", description="模擬 true、實車 false")]
+               DeclareLaunchArgument("use_sim_time", default_value="true", description="模擬 true、實車 false"),
+               DeclareLaunchArgument("manager_delay", default_value="5.0", description="生命週期管理晚幾秒（牆鐘）才開始")]
     sim_time = ParameterValue(LaunchConfiguration("use_sim_time"), value_type=bool)
     for package, executable, remaps in NODES:
         actions.append(Node(package=package, executable=executable, name=executable, output="screen",
                             parameters=[params], remappings=remaps))
-    actions.append(Node(
+    actions.append(TimerAction(period=LaunchConfiguration("manager_delay"), actions=[Node(
         package="nav2_lifecycle_manager", executable="lifecycle_manager", name="lifecycle_manager_navigation",
         output="screen",
         parameters=[{"use_sim_time": sim_time, "autostart": True, "bond_timeout": 0.0,
-                     "node_names": [name for _, name, _ in NODES]}]))
+                     "node_names": [name for _, name, _ in NODES]}])]))
     return LaunchDescription(actions)
