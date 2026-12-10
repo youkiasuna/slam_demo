@@ -1276,3 +1276,14 @@ def test_loop_drift_limit_grows_with_lap_length():
     assert loop_drift_limit(2.0, 0.06, 20.0) == 2.0            # 一圈短：固定下限
     assert abs(loop_drift_limit(2.0, 0.06, 51.6) - 3.096) < 1e-9   # rs11 兩圈 51.6 m：2.20 m 的量測要能接受
     assert loop_drift_limit(2.0, 0.06, 51.6) > 2.20
+
+
+def test_lap_region_mask_keeps_inside_and_near_path():
+    from nav.explore import lap_region_mask
+    path = [(0.0, 0.0), (4.0, 0.0), (4.0, 2.0), (0.0, 2.0), (0.0, 0.0)] * 2   # 4 × 2 m 繞兩圈（重疊不能挖空圈內）
+    m = lap_region_mask((120, 160), (-2.0, -2.0), 0.05, path, 1.0)
+    cell = lambda x, y: m[int((y + 2.0) / 0.05), int((x + 2.0) / 0.05)]
+    assert cell(2.0, 1.0)          # 圈內
+    assert cell(4.8, 1.0)          # 圈外 0.8 m
+    assert not cell(5.5, 1.0)      # 圈外 1.5 m
+    assert not cell(2.0, 3.6)

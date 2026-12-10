@@ -48,6 +48,7 @@ import numpy as np
 import rclpy
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import OccupancyGrid, Odometry
+from nav_msgs.msg import Path as PathMsg
 from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
@@ -691,6 +692,8 @@ class Relocalizer(Node):
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
         self.loop_pub = self.create_publisher(String, "/reloc/loop_closed", latched)
         self.laps_pub = self.create_publisher(Int32, "/reloc/laps", latched)   # 建圖圈繞了幾圈（外觀回到出發點，112）
+        # 迴環修正後的建圖路線（關鍵幀相機位置，map 座標，116）：補死角只選路線圍起來的範圍或路線附近的視點
+        self.lap_path_pub = self.create_publisher(PathMsg, "/reloc/lap_path", latched)
         self.laps, self.last_lap_traveled = 0, None
         if self.cfg["loop_detect"] and self.cfg["loop_posegraph"]:
             self.laps_pub.publish(Int32(data=0))   # 有在計圈才發 0；網頁收不到就不顯示圈數
@@ -724,6 +727,21 @@ class Relocalizer(Node):
         self.boot_unanchored = True
         self.boot_localizing = True     # 載入後還沒錨定過（第一次恢復之後也算，直到發布第一個錨點）
         self.get_logger().info(f"載入地圖包 {path}：關鍵幀 {len(self.keyframes)} 個，定位模式，等開機恢復觸發全域重新定位")
+
+    def publish_lap_path(self) -> None:
+        path = PathMsg()
+        path.header.frame_id = "map"
+        path.header.stamp = self.get_clock().now().to_msg()
+        for kf in self.keyframes:
+            if kf.nav:
+                continue
+            ps = PoseStamped()
+            ps.header.frame_id = "map"
+            ps.pose.position.x, ps.pose.position.y = float(kf.t_map_cam[0, 3]), float(kf.t_map_cam[1, 3])
+            ps.pose.orientation.w = 1.0
+            path.poses.append(ps)
+        self.lap_path_pub.publish(path)
+        self.get_logger().info(f"建圖路線：{len(path.poses)} 個關鍵幀位置發到 /reloc/lap_path")
 
     def save_map_package(self, path: str) -> None:
         import pickle
@@ -780,6 +798,8 @@ class Relocalizer(Node):
             self.build_lap_field()
         if self.localizing and self.cfg["map_save"]:
             self.save_map_package(self.cfg["map_save"])
+        if self.localizing:
+            self.publish_lap_path()
         response.success = True
         response.message = f"{'定位' if self.localizing else '建圖'}模式，關鍵幀 {len(self.keyframes)} 個"
         self.get_logger().info(response.message)

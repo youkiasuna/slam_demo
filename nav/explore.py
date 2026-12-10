@@ -50,9 +50,25 @@ def visible_unknown(grid: np.ndarray, cell: tuple[int, int], res: float, range_m
     return len(set(zip(ii[unk].tolist(), jj[unk].tolist())))
 
 
+def lap_region_mask(shape, origin_xy, res: float, path_xy, near_m: float) -> np.ndarray:
+    """建圖路線圍起來的範圍（路線當多邊形、填滿）或離路線 near_m 內的格子（116）。path_xy 少於 3 點時只用「離路線」。"""
+    import cv2
+    h, w = shape
+    pts = np.round((np.asarray(path_xy, float) - np.asarray(origin_xy, float)) / res - 0.5).astype(np.int32)  # (x→j, y→i)
+    line = np.zeros((h, w), np.uint8)
+    cv2.polylines(line, [pts.reshape(-1, 1, 2)], len(pts) >= 3, 1)   # 頭尾相連（建圖圈回到出發點）
+    near = distance_transform_edt(line == 0) * res <= near_m
+    # 圍起來的範圍：從地圖外框 flood fill 到不了的格子。不用 fillPoly：繞兩圈的路線重疊，奇偶規則會把圈內挖空
+    outside = np.pad(line, 1).copy()
+    ff_mask = np.zeros((h + 4, w + 4), np.uint8)
+    cv2.floodFill(outside, ff_mask, (0, 0), 2)
+    inside = outside[1:-1, 1:-1] == 0
+    return inside | near
+
+
 def choose_viewpoint(grid: np.ndarray, origin_xy, res: float, robot_xy, visited: list, *, spin_clear_m: float = 0.35,
                      reach_clear_m: float = 0.25, range_m: float = 2.5, unknown_cap_m: float = 0.6,
-                     stride: int = 4, dist_cost: float = 10.0, visited_radius_m: float = 0.6):
+                     stride: int = 4, dist_cost: float = 10.0, visited_radius_m: float = 0.6, region=None):
     """回傳 (x, y, gain) 或 None。gain 是看得到的 unknown 格數；選 gain − dist_cost·距離 最大的。"""
     occ, unk = grid == OCCUPIED, grid == UNKNOWN
     d_occ = distance_transform_edt(~occ) * res
@@ -67,6 +83,8 @@ def choose_viewpoint(grid: np.ndarray, origin_xy, res: float, robot_xy, visited:
     k = int(np.argmin((pi - ri) ** 2 + (pj - rj) ** 2))   # 車子所在格不一定 passable（離障礙物近），取最近的
     reach = comp == comp[pi[k], pj[k]]
     cand = reach & (d_blocked >= spin_clear_m)
+    if region is not None:
+        cand &= region   # 116：只選建圖路線圍起來的範圍或路線附近（rs12_flowA1 開到路線外 2 m 多的空地，定位漂、之後卡住）
     mask = np.zeros_like(cand)
     mask[::stride, ::stride] = True
     ci, cj = np.nonzero(cand & mask)
@@ -135,6 +153,8 @@ def main() -> int:
     parser.add_argument("--view-clear", type=float, default=0.5,
                         help="視點離地圖上 occupied / unknown 至少這麼遠（m）。103：0.35 時 explore102b 第 4 個視點離真實障礙物面只有 0.30 m，"
                              "車角半徑 0.264 m，VIO 尺度塌縮多衝 0.1 m 後原地轉就擦到；模擬與實車都用 0.5")
+    parser.add_argument("--path-near", type=float, default=1.0,
+                        help="視點要在建圖路線（/reloc/lap_path）圍起來的範圍內或離路線這麼近（m）；0 不限制（116）")
     args = parser.parse_args()
     rclpy.init()
     node = GoalRunner(sim_time=not args.wall_time)
@@ -148,6 +168,9 @@ def main() -> int:
     latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
     node.create_subscription(OccupancyGrid, "/map", lambda m: state.__setitem__("map", m), latched)
     node.create_subscription(OccupancyGrid, "/local_costmap/costmap", lambda m: state.__setitem__("local", m), latched)
+    from nav_msgs.msg import Path as PathMsg
+    node.create_subscription(PathMsg, "/reloc/lap_path",
+                             lambda m: state.__setitem__("lap_path", [(p.pose.position.x, p.pose.position.y) for p in m.poses]), latched)
     if not node.client.wait_for_server(timeout_sec=60.0):
         print("等不到 navigate_to_pose 動作伺服器")
         return 2
@@ -251,7 +274,12 @@ def main() -> int:
             break
         grid = np.array(m.data, np.int8).reshape(m.info.height, m.info.width)
         origin = (m.info.origin.position.x, m.info.origin.position.y)
-        view = choose_viewpoint(grid, origin, m.info.resolution, xy, visited, spin_clear_m=args.view_clear)
+        region = None
+        if args.path_near > 0 and len(state.get("lap_path", [])) >= 2:
+            region = lap_region_mask(grid.shape, origin, m.info.resolution, state["lap_path"], args.path_near)
+        elif args.path_near > 0 and not visited:
+            node.get_logger().warn("沒有收到建圖路線 /reloc/lap_path：視點不限範圍")
+        view = choose_viewpoint(grid, origin, m.info.resolution, xy, visited, spin_clear_m=args.view_clear, region=region)
         if view is None or view[2] < args.min_gain:
             node.get_logger().info(f"沒有值得去的視點（最好 {None if view is None else view[2]} 格），結束探索")
             break
