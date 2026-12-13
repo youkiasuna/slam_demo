@@ -5,8 +5,12 @@
 控制器輸出 /cmd_vel_nav，經 collision monitor（即時深度點雲緊急煞車）後才到 /cmd_vel。
 """
 
+import os
+import sys
+
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, TimerAction
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, TimerAction
+from launch.conditions import IfCondition, UnlessCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
@@ -24,14 +28,20 @@ def generate_launch_description() -> LaunchDescription:
     params = LaunchConfiguration("params_file")
     actions = [DeclareLaunchArgument("params_file", description="Nav2 參數檔"),
                DeclareLaunchArgument("use_sim_time", default_value="true", description="模擬 true、實車 false"),
-               DeclareLaunchArgument("manager_delay", default_value="5.0", description="生命週期管理晚幾秒（牆鐘）才開始")]
+               DeclareLaunchArgument("manager_delay", default_value="5.0", description="生命週期管理晚幾秒（牆鐘）才開始"),
+               DeclareLaunchArgument("lifecycle_driver", default_value="true",
+                                     description="true：nav/lifecycle_driver.py（每步逾時重送，118）；false：nav2 lifecycle_manager")]
+    use_driver = LaunchConfiguration("lifecycle_driver")
+    names = [name for _, name, _ in NODES]
+    driver = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lifecycle_driver.py")
     sim_time = ParameterValue(LaunchConfiguration("use_sim_time"), value_type=bool)
     for package, executable, remaps in NODES:
         actions.append(Node(package=package, executable=executable, name=executable, output="screen",
                             parameters=[params], remappings=remaps))
-    actions.append(TimerAction(period=LaunchConfiguration("manager_delay"), actions=[Node(
-        package="nav2_lifecycle_manager", executable="lifecycle_manager", name="lifecycle_manager_navigation",
-        output="screen",
-        parameters=[{"use_sim_time": sim_time, "autostart": True, "bond_timeout": 0.0,
-                     "node_names": [name for _, name, _ in NODES]}])]))
+    actions.append(TimerAction(period=LaunchConfiguration("manager_delay"), actions=[
+        Node(package="nav2_lifecycle_manager", executable="lifecycle_manager", name="lifecycle_manager_navigation",
+             output="screen", condition=UnlessCondition(use_driver),
+             parameters=[{"use_sim_time": sim_time, "autostart": True, "bond_timeout": 0.0, "node_names": names}]),
+        ExecuteProcess(cmd=[sys.executable, driver, *names], output="screen", name="lifecycle_driver",
+                       condition=IfCondition(use_driver))]))
     return LaunchDescription(actions)
