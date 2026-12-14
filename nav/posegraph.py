@@ -220,7 +220,7 @@ def optimize(poses0: np.ndarray, edges, fixed: int = 0, max_iter: int = 100) -> 
 def lap_graph(keyframes, intr, last_pose=None, last_corrected=None, origin_index: int = 0, min_gap_m: float = 3.0,
               max_dist_m: float = 1.5, max_angle_deg: float = 45.0, extra_edges=(), support: dict | None = None,
               vio_gate: bool = True, breaks=(), break_weight: float = 1e-3, loop_scale: float = 1.0,
-              close_scale: float = 1.0):
+              close_scale: float = 1.0, odom_scale: float = 1.0, abs_edges=()):
     """建圖圈的位姿圖：keyframes 有 t_map_cam、keypoints、descriptors、points_map、traveled。
     last_pose / last_corrected：迴環量測那一幀修正前後的平面位姿；None 表示沒有迴環量測（沒回到起點），只用途中的迴環邊。
     extra_edges：外觀迴環 [(i, j, i 在 j 座標系的量測)]（detect_loops），要通過 loop_support（support 是它的參數，
@@ -231,6 +231,8 @@ def lap_graph(keyframes, intr, last_pose=None, last_corrected=None, origin_index
     讓迴環量到的誤差落在這個跳點，而不是平均攤到整圈。12-08 實車：起步誤判失效後用失效前的位姿接續、差約 1.9 m，
     終點對起點量到 1.92 m 並攤到整圈，中段貼紙位置差從 0.31 m 變成 0.54 m（更新紀錄 092）。
     loop_scale / close_scale（120）：途中迴環邊 / 終點對起點邊的權重倍數（1 = 081 起的 [3, 3, 9]）。
+    odom_scale（121）：相鄰邊（VIO）平移量的倍數（深度估的尺度，1 = 不改）。
+    abs_edges（121）：另外直接加入的邊 [(i, j, j 在 i 座標系的量測, 權重 (3,))]（例如相近關鍵幀深度 PnP 的公制量測），不做支持檢查。
     回傳 (優化後的平面位姿（關鍵幀 [+ 最後一幀]）, 迴環邊數)。"""
     close = last_pose is not None
     poses0 = np.array([pose2(kf.t_map_cam) for kf in keyframes] + ([last_pose] if close else []))
@@ -241,7 +243,9 @@ def lap_graph(keyframes, intr, last_pose=None, last_corrected=None, origin_index
         info = np.array([1.0, 1.0, 3.0]) / math.sqrt(dist / 0.3)
         if k + 1 in breaks:
             info = info * break_weight
-        edges.append((k, k + 1, rel2(poses0[k], poses0[k + 1]), info))
+        m = rel2(poses0[k], poses0[k + 1])
+        m[:2] *= odom_scale
+        edges.append((k, k + 1, m, info))
     matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
     gated = []
     for i in range(n if vio_gate else 0):
@@ -264,9 +268,39 @@ def lap_graph(keyframes, intr, last_pose=None, last_corrected=None, origin_index
         sup = loop_support(poses0, pool, **cfg)[len(gated):]
         loops += [e for e, s in zip(extra, sup) if s >= min_support]
     edges += [(j, i, m, np.array([3.0, 3.0, 9.0]) * loop_scale) for i, j, m in loops]
+    edges += list(abs_edges)
     if close:
         edges.append((origin_index, n, rel2(poses0[origin_index], last_corrected), np.array([3.0, 3.0, 9.0]) * close_scale))
     return optimize(poses0, edges, fixed=origin_index), len(loops)
+
+
+def depth_odom_edges(keyframes, intr, lo_m: float = 0.6, hi_m: float = 2.0, min_inliers: int = 40, max_yaw_deg: float = 5.0,
+                     weight: float = 3.0, breaks=()):
+    """121：相近關鍵幀的公制位移邊。每個關鍵幀 k 往後找第一個走過 lo_m–hi_m 的 m，m 的特徵對 k 的深度 3D 點（points_map）做 PnP，
+    量到的是有深度尺度的相對位姿；和 VIO 的航向差超過 max_yaw_deg 或 VIO 位移 < 0.3 m 的不用，跨過 breaks（失效重新錨定處）的也不用。
+    回傳 lap_graph 的 abs_edges [(k, m, m 在 k 座標系的量測, 權重)]。
+    VIO 短距離位移有抖動（rs20_A3 建圖紀錄路徑長是真值的 1.08–1.14 倍），所以不用整圈一個尺度，直接當邊（更新紀錄 121）。"""
+    matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
+    poses = [pose2(kf.t_map_cam) for kf in keyframes]
+    bset = set(breaks)
+    out = []
+    for k in range(len(keyframes)):
+        for m in range(k + 1, len(keyframes)):
+            d = keyframes[m].traveled - keyframes[k].traveled
+            if d > hi_m or m in bset:
+                break
+            if d < lo_m:
+                continue
+            r = pnp_relative(keyframes[m].keypoints, keyframes[m].descriptors, keyframes[k].descriptors,
+                             keyframes[k].points_map, keyframes[k].t_map_cam, intr, matcher, min_inliers)
+            if r is None:
+                continue
+            v = rel2(poses[k], poses[m])
+            if abs(wrap(r[0][2] - v[2])) > math.radians(max_yaw_deg) or math.hypot(v[0], v[1]) < 0.3:
+                continue
+            out.append((k, m, r[0], np.array([weight, weight, 3.0 * weight])))
+            break
+    return out
 
 
 def interpolate_corrections(stamps: np.ndarray, corrections: np.ndarray, t: float) -> np.ndarray:

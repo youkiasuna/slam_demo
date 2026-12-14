@@ -16,7 +16,8 @@ for run in map(Path,sys.argv[2:]):
         L=d['loop']
         if L.get('open') or 't_map_cam_vio' not in L: continue
         kfs=[SimpleNamespace(**k) for k in d['keyframes']]
-        breaks=[k for k,kf in enumerate(kfs) if getattr(kf,'after_recovery',False)] or [k for k in range(1,len(kfs)) if kfs[k].stamp-kfs[k-1].stamp>10]
+        # 121：和即時一樣只用 after_recovery（120 時沒有 after_recovery 就用「關鍵幀間隔 > 10 s」，會斷開起步前的第 0→1 條邊，和即時不同）
+        breaks=[k for k,kf in enumerate(kfs) if getattr(kf,'after_recovery',False)]
         extra=[(i,j,np.asarray(m)) for i,j,m,inl in d['loop_edges'] if inl>=100]
         t=np.asarray(z['stamps'],float); ti=np.clip(np.searchsorted(tr[:,0],t),0,len(tr)-1)
         last=pose2(L['t_map_cam_vio']); lc=pose2(partial_loop_correction(L['center'],L['shift_xy'],L['yaw'],1.0)@L['t_map_cam_vio'])

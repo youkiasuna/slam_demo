@@ -62,7 +62,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mapping.occupancy import GridSpec  # noqa: E402
 from mapping.scan_match import LikelihoodField, ScanMatchParams, correction_matrix, match, scan_points  # noqa: E402
 from nav.hamming import RatioMatcher  # noqa: E402
-from nav.posegraph import correction2, correction_matrix2, detect_loops, lap_graph, pose2  # noqa: E402
+from nav.posegraph import correction2, correction_matrix2, depth_odom_edges, detect_loops, lap_graph, pose2  # noqa: E402
 from nav.live_mapper import scan_ok, transform_to_matrix  # noqa: E402
 from nav.slam_tf_bridge import matrix_to_quat, partial_loop_correction, quat_to_matrix, rot_z, se3, yaw_of  # noqa: E402
 
@@ -596,6 +596,10 @@ class Relocalizer(Node):
         # 114：上限隨建圖圈長度放寬 max(loop_max_m, loop_max_frac × 走過距離)。rs11（兩圈 51.6 m）6 次一致量到 2.20 m 被丟掉，
         # 退回只用途中迴環，地圖整體偏 0.75 m；實車 full090 44 m 漂 1.93 m（4.4%）。誤匹配仍要 anchor_votes 票一致
         p("loop_max_frac", 0.06)
+        # 121：位姿圖加相近關鍵幀（走過 0.6–2 m）深度 PnP 的公制位移邊（nav/posegraph.depth_odom_edges），約束建圖圈尺度
+        p("loop_depth_edges", False)
+        p("loop_depth_edge_weight", 3.0)
+        p("loop_depth_edge_min_inliers", 40)   # 60 時起步那段（VIO 尺度還沒穩）常只有 49–57 個內點被丟掉（rs21_A3、rs18_A2），更新紀錄 121
         p("loop_detect", True)         # 建圖圈每個關鍵幀找外觀迴環（位姿圖用，loop_posegraph 開才有作用）
         p("loop_top_k", 5)             # 外觀分數前幾名做 PnP
         p("loop_min_gap_m", 3.0)       # 走過距離差這麼多以上才算迴環
@@ -626,7 +630,7 @@ class Relocalizer(Node):
                                       "scan_recover_edge", "scan_recover_min_turn_deg", "scan_recover_orb_veto_m", "loop_posegraph", "scan_recover_agree_m",
                                       "scan_recover_agree_deg",
                                       "mv_min_spread_deg", "boot_narrow_travel_m", "mv_max_rms_px", "mv_max_sigma_m", "mv_max_sigma_deg", "mv_narrow_max_sigma_m", "anchor_free_radius_m", "corr_free_radius_m",
-                                      "loop_early_frac", "loop_max_m", "loop_max_frac", "nav_kf_window_s", "nav_kf_max_shift_m",
+                                      "loop_early_frac", "loop_max_m", "loop_max_frac", "loop_depth_edges", "loop_depth_edge_weight", "loop_depth_edge_min_inliers", "nav_kf_window_s", "nav_kf_max_shift_m",
                                       "loop_detect", "loop_top_k", "loop_min_gap_m", "loop_support_min", "loop_fallback_s",
                                       "loop_open_min_edges", "loop_edge_min_inliers", "loop_vio_gate", "anchor_settle_s", "lap_start_window_m", "lap_min_inliers",
                                       "nav_kf_max_deg", "nav_kf_dist_m", "nav_kf_max")}
@@ -1570,11 +1574,14 @@ class Relocalizer(Node):
         index = {id(kf): k for k, kf in enumerate(lap)}
         extra = [(index[id(a)], index[id(b)], m) for a, b, m, inl in self.loop_edges
                  if id(a) in index and id(b) in index and inl >= self.cfg["loop_edge_min_inliers"]]
+        breaks = [k for k, kf in enumerate(lap) if kf.after_recovery]
         try:
+            depth_edges = (depth_odom_edges(lap, self.intr, min_inliers=self.cfg["loop_depth_edge_min_inliers"],
+                                            weight=self.cfg["loop_depth_edge_weight"], breaks=breaks)
+                           if self.cfg["loop_depth_edges"] else [])
             opt, n_loop = lap_graph(lap, self.intr, last, pose2(loop_frame @ t_map_cam_vio) if close else None,
                                     extra_edges=extra, support={"min_support": self.cfg["loop_support_min"]},
-                                    vio_gate=self.cfg["loop_vio_gate"],
-                                    breaks=[k for k, kf in enumerate(lap) if kf.after_recovery])
+                                    vio_gate=self.cfg["loop_vio_gate"], breaks=breaks, abs_edges=depth_edges)
         except Exception as e:   # 優化失敗不能讓迴環修正整個失敗
             self.get_logger().warn(f"位姿圖優化失敗：{e!r}" + ("，改用線性分攤" if close else ""))
             return None
@@ -1588,6 +1595,7 @@ class Relocalizer(Node):
             out.append([t_loop, *map(float, correction2(last, opt[-1]))])
         moved = [math.hypot(c[1], c[2]) for c in out]
         self.get_logger().info(f"位姿圖：{len(lap)} 個關鍵幀、{n_loop} 條迴環邊（外觀候選 {len(extra)} 條）"
+                               f"{f'、深度位移邊 {len(depth_edges)} 條' if self.cfg['loop_depth_edges'] else ''}"
                                f"{'' if close else '、沒有迴環量測'}；各節點修正 中位 {np.median(moved):.2f} m、最大 {max(moved):.2f} m")
         return out
 
