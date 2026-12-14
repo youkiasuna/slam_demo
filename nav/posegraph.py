@@ -219,7 +219,8 @@ def optimize(poses0: np.ndarray, edges, fixed: int = 0, max_iter: int = 100) -> 
 
 def lap_graph(keyframes, intr, last_pose=None, last_corrected=None, origin_index: int = 0, min_gap_m: float = 3.0,
               max_dist_m: float = 1.5, max_angle_deg: float = 45.0, extra_edges=(), support: dict | None = None,
-              vio_gate: bool = True, breaks=(), break_weight: float = 1e-3):
+              vio_gate: bool = True, breaks=(), break_weight: float = 1e-3, loop_scale: float = 1.0,
+              close_scale: float = 1.0):
     """建圖圈的位姿圖：keyframes 有 t_map_cam、keypoints、descriptors、points_map、traveled。
     last_pose / last_corrected：迴環量測那一幀修正前後的平面位姿；None 表示沒有迴環量測（沒回到起點），只用途中的迴環邊。
     extra_edges：外觀迴環 [(i, j, i 在 j 座標系的量測)]（detect_loops），要通過 loop_support（support 是它的參數，
@@ -229,6 +230,7 @@ def lap_graph(keyframes, intr, last_pose=None, last_corrected=None, origin_index
     breaks（092）：關鍵幀索引 k，表示 k−1 → k 之間 VIO 失效後重新錨定過（錨點可能錯好幾公尺），這條相鄰邊的權重乘 break_weight，
     讓迴環量到的誤差落在這個跳點，而不是平均攤到整圈。12-08 實車：起步誤判失效後用失效前的位姿接續、差約 1.9 m，
     終點對起點量到 1.92 m 並攤到整圈，中段貼紙位置差從 0.31 m 變成 0.54 m（更新紀錄 092）。
+    loop_scale / close_scale（120）：途中迴環邊 / 終點對起點邊的權重倍數（1 = 081 起的 [3, 3, 9]）。
     回傳 (優化後的平面位姿（關鍵幀 [+ 最後一幀]）, 迴環邊數)。"""
     close = last_pose is not None
     poses0 = np.array([pose2(kf.t_map_cam) for kf in keyframes] + ([last_pose] if close else []))
@@ -261,9 +263,9 @@ def lap_graph(keyframes, intr, last_pose=None, last_corrected=None, origin_index
         pool = gated + extra
         sup = loop_support(poses0, pool, **cfg)[len(gated):]
         loops += [e for e, s in zip(extra, sup) if s >= min_support]
-    edges += [(j, i, m, np.array([3.0, 3.0, 9.0])) for i, j, m in loops]
+    edges += [(j, i, m, np.array([3.0, 3.0, 9.0]) * loop_scale) for i, j, m in loops]
     if close:
-        edges.append((origin_index, n, rel2(poses0[origin_index], last_corrected), np.array([3.0, 3.0, 9.0])))
+        edges.append((origin_index, n, rel2(poses0[origin_index], last_corrected), np.array([3.0, 3.0, 9.0]) * close_scale))
     return optimize(poses0, edges, fixed=origin_index), len(loops)
 
 
