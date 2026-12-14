@@ -11,19 +11,20 @@ wheel_radius: 0.031      # 後輪半徑（2026-11-04 量輪子外徑 6.2 cm；�
 # 但鏡頭比車身前緣（0.25 − 0.07 = 0.18）凸出 1.5 cm → 0.195，兩者差 5 mm，車頭取較大的 0.195
 footprint: [[0.195, 0.08], [0.195, -0.08], [-0.07, -0.08], [-0.07, 0.08]]
 
-camera:                  # 手機後鏡頭（iPhone 11、iOS 的 Chrome，橫放夾在車頭支架）
-  calibration: phone/phone_camera.yaml   # tools/calibrate_camera.py 的結果；未校正時用 hfov_deg_guess 估計
+camera:                  # 手機後鏡頭（2026-12-14 起 iPhone 14 Plus，之前 iPhone 11；iOS 的 Chrome，橫放夾在車頭支架）
+  calibration: phone/iphone14plus_camera.yaml   # tools/calibrate_camera.py 的結果；未校正時用 hfov_deg_guess 估計。iPhone 11：phone/phone_camera.yaml
   width: 640
   height: 480
   rate_hz: 20            # 手機網頁選的影像頻率
-  xyz_in_base: [0.195, 0.065, 0.08]      # 鏡頭（光學中心）相對 base_link；2026-11-05 量：比車身前緣凸出 1.5 cm、偏左 6.5 cm、離地 12 cm
-  rpy_in_base_deg: [-1.22, -2.99, 0.0]   # camera_link（x 前 y 左 z 上）相對 base_link；手機橫放、鏡頭朝前、略朝下 10° → [0, 10, 0]
+  xyz_in_base: [0.195, 0.065, 0.08]      # 2026-12-14 換 iPhone 14 Plus 沿用（使用者說支架位置和之前一樣，沒有重量）。鏡頭（光學中心）相對 base_link；2026-11-05 量：比車身前緣凸出 1.5 cm、偏左 6.5 cm、離地 12 cm
+  rpy_in_base_deg: [-3.17, -0.96, 0.0]   # 2026-12-14 iPhone 14 Plus：hw/calib_cam_imu.py（warmup1214b_ip14p，原地左右轉，相關 0.944、殘差中位 0.066 rad/s 超過 0.05 的警告，手動填）；
+                                         # 前後兩段各算 [-3.15, -1.10]、[-3.09, -0.74]。iPhone 11 是 [-1.22, -2.99]。camera_link（x 前 y 左 z 上）相對 base_link；手機橫放、鏡頭朝前、略朝下 10° → [0, 10, 0]
                                          # 2026-11-20 iPhone 11 重新夾上、MPU 重新固定後 hw/calib_cam_imu.py（warmup1120_ip11，相關 0.99）；
                                          # 每次夾手機會差幾度（11-18 是 [0.5, -7.3]），每次上車重量。
                                          # 同一天下午誤用另一支 iPhone（iOS 26、套 iPhone 11 內參）量到 [-1.31, -2.52]、相關只有 0.896，不採用
                                          # 2026-11-18 hw/calib_cam_imu.py：terrain_1105_1 [0.31, -6.5]、_2 [0.67, -8.1]（相關 0.984）取平均 → 往上仰約 7°；
                                          # 只有繞 z 轉，yaw 量不到、沿用 0
-  time_offset_s: -0.0345                 # 相機與 IMU 時間差 td（t_imu = t_cam + td），hw/calib_cam_imu.py 量；OpenVINS 的初值，執行中再微調
+  time_offset_s: -0.035                  # 2026-12-14 iPhone 14 Plus warmup1214b_ip14p −35 ms（前後兩段 −48 / −35.5 ms）。相機與 IMU 時間差 td（t_imu = t_cam + td），hw/calib_cam_imu.py 量；OpenVINS 的初值，執行中再微調
                                          # 2026-11-18：terrain_1105_1 −40.5 ms、_2 −46 ms 取平均；2026-11-20 iPhone 11 warmup1120_ip11 −34.5 ms
 
 imu:                     # MPU6050（esp32_bridge 已用 axes 轉成車身軸向）
