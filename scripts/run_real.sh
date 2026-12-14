@@ -26,6 +26,7 @@
 #   EXPLORE（102，預設 0）：1 = Nav2 起來後先自動探索建圖圈沒看到的地方（nav/explore.py：只走已知空地、到視點原地慢轉一圈），
 #     補起來的格子鎖進地圖（MAP_SAVE 時也重存 map.npz）再開始導航；EXPLORE_SPIN_RATE（預設 0.25 rad/s 指令）EXPLORE_MAX_VIEWS（預設 4）EXPLORE_VIEW_CLEAR（視點離障礙 / 未知，預設 0.5 m）
 #     EXPLORE_BUDGET_S（預設 300）
+#   STOP_FRONT_M（122，預設不設 = 模擬的車頭外 3 cm）：碰撞監控前進停止區改成車頭外這麼多公尺（例如 0.15）
 #   MAP_SAVE=<目錄>（100）：建圖圈結束時存地圖包（keyframes.pkl + map.npz，099）
 #   MAP_LOAD=<目錄>（100）：不跑建圖圈，載入地圖包；VIO 起來後走一次恢復，遙控慢慢開到 relocalizer 錨定（等 BOOT_TIMEOUT_S，預設 0 = 不限）再開 Nav2。
 #     地圖大小、原點取自 map.npz（MAP_SIZE_M 不作用）；重播時 REPLAY_ENTER_AT 不作用
@@ -193,10 +194,13 @@ fi
 echo starting > "$RUN/phase"
 start app_phase.log python tools/app_phase.py --phase-file "$RUN/phase" --command-file "$RUN/app_command"
 start pose_logger.log python tools/pose_logger.py --topic /slam/odom --type odometry --out "$RUN/slam_base.tum" --stats "$RUN/pose_logger.json"
+# 123：卡住判斷（vio_guard StallCheck）用地板里程或編碼器的 /wheel/odom；兩個都沒有時不判斷（照舊當成 VIO 失效）
+STALL_ARGS=(); [[ "$FLOOR" == 1 || "$WHEEL" == 1 ]] && STALL_ARGS=(-p stall_topic:=/wheel/odom)
 if [[ "${GUARD:-1}" == 1 ]]; then
   start vio_guard.log python nav/vio_guard.py --ros-args -p use_sim_time:=false \
     -p openvins_match:="config_path:=$RUN/openvins/estimator_config.yaml" -p recovery_motion:="${RECOVERY_MOTION:-manual}" \
-    -p startup_gap_m:="${STARTUP_GAP_M:-99.0}" -p start_unanchored:="$([[ -n "$MAP_LOAD" ]] && echo true || echo false)"
+    -p startup_gap_m:="${STARTUP_GAP_M:-99.0}" -p start_unanchored:="$([[ -n "$MAP_LOAD" ]] && echo true || echo false)" \
+    "${STALL_ARGS[@]}"
 else
   # GUARD=0（072）：不經過 vio_guard，遙控 / Nav2 指令直接給馬達；VIO 失效時不會停車、不會自己原地掃描，要有人看著
   start vio_guard.log python nav/cmd_passthrough.py
@@ -274,6 +278,13 @@ sed -i "s|      footprint: \".*\"\(.*\)$|      footprint: \"$FOOT\"\1|" "$RUN/na
 sed -i "s|      max_angular_accel: 2.0$|      max_angular_accel: ${RPP_ANG_ACCEL:-20.0}|" "$RUN/nav2_params.yaml"
 grep -q "max_angular_accel: ${RPP_ANG_ACCEL:-20.0}$" "$RUN/nav2_params.yaml" || { echo "nav2_params 的 max_angular_accel 沒改到" >&2; exit 1; }
 sed -i "s|    cmd_vel_out_topic: cmd_vel$|    cmd_vel_out_topic: cmd_vel_safe|" "$RUN/nav2_params.yaml"
+# STOP_FRONT_M（122）：碰撞監控前進時的停止區改成車頭（footprint 最前端）外這麼多公尺，寬度不變；不設 = 原本的 0.24（模擬車頭外 3 cm）
+if [[ -n "${STOP_FRONT_M:-}" ]]; then
+  STOP_X="$(python -c "import json; f=json.load(open('$M'))['footprint']; print(round(max(p[0] for p in f) + float('$STOP_FRONT_M'), 3))")"
+  sed -i "s|        points: \"\[\[0.24, 0.17\], \[0.24, -0.17\], \[0.10, -0.17\], \[0.10, 0.17\]\]\" .*$|        points: \"[[$STOP_X, 0.17], [$STOP_X, -0.17], [0.10, -0.17], [0.10, 0.17]]\"   # 車頭外 STOP_FRONT_M=$STOP_FRONT_M m|" "$RUN/nav2_params.yaml"
+  grep -q "\[\[$STOP_X, 0.17\]" "$RUN/nav2_params.yaml" || { echo "nav2_params 的前進停止區沒改到" >&2; exit 1; }
+  echo "碰撞監控前進停止區：車頭外 $STOP_FRONT_M m（x ≤ $STOP_X）"
+fi
 if [[ "$EXCITE" == 1 ]]; then
   sed -i "s|    cmd_vel_in_topic: cmd_vel_nav|    cmd_vel_in_topic: cmd_vel_exc|" "$RUN/nav2_params.yaml"
   start excitation.log python nav/excitation.py --ros-args -p use_sim_time:=false

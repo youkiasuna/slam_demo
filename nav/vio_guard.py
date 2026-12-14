@@ -132,6 +132,28 @@ class SlowVioDetector:
         return mean_cmd >= self.min_cmd and mean_vio < self.ratio * mean_cmd
 
 
+class StallCheck:
+    """車子卡住和 VIO 尺度塌縮的分辨（123）：SlowVioDetector 判定「VIO 估的車速遠低於指令」時，看另一個速度來源
+    （地板視覺里程或輪速計的 /wheel/odom），最近 window_s 秒平均也 < still_mps 就是車子真的沒動、VIO 沒錯。
+    2026-12-14 實車 nav1214：馬達電力不足，指令 0.10 m/s 時車子停住（畫面光流 0.01 px/張、地板里程 0），
+    VIO 估 0 是對的，卻兩次被判成尺度塌縮、重啟 OpenVINS。另一個來源的資料太舊（stale_s）或太少時不判斷，照舊當成 VIO 失效。"""
+
+    def __init__(self, window_s: float = 1.5, still_mps: float = 0.02, stale_s: float = 0.5, min_samples: int = 5):
+        self.window_s, self.still_mps, self.stale_s, self.min_samples = window_s, still_mps, stale_s, min_samples
+        self.samples: deque[tuple[float, float]] = deque()
+
+    def add(self, t: float, speed: float) -> None:
+        self.samples.append((t, abs(speed)))
+        while self.samples and t - self.samples[0][0] > self.window_s:
+            self.samples.popleft()
+
+    def stalled(self, t: float) -> bool:
+        recent = [s for ts, s in self.samples if t - ts <= self.window_s]
+        if len(recent) < self.min_samples or t - self.samples[-1][0] > self.stale_s:
+            return False
+        return sum(recent) / len(recent) < self.still_mps
+
+
 def scan_command(elapsed: float, after_s: float, turn_s: float, pause_s: float, max_steps: int, rate: float) -> float:
     """恢復掃描在 VIO 重新輸出後 elapsed 秒時的角速度：先停 after_s 秒，之後「轉 turn_s 秒、停 pause_s 秒」重複 max_steps 次。"""
     if elapsed < after_s:
@@ -530,6 +552,11 @@ class VioGuard(Node):
         # 重新錨定後離最近致命格 < scan_clearance_m（原地轉會擦到）就先直線移開，最多這麼遠（backoff_plan，103）；0 關閉
         self.declare_parameter("anchor_backoff_m", 0.25)
         self.declare_parameter("anchor_backoff_clear_m", -1.0, ParameterDescriptor(dynamic_typing=True))   # 移開的門檻；< 0 用 scan_clearance_m
+        # 卡住判斷（StallCheck，123）：另一個速度來源的 topic（Odometry，twist.linear.x）；空字串 = 關閉（模擬預設）。
+        # 實車 run_real 在 FLOOR=1（地板里程）或有編碼器時給 /wheel/odom。判定卡住時停車 stall_hold_s 秒、不重啟 OpenVINS
+        self.declare_parameter("stall_topic", "")
+        self.declare_parameter("stall_hold_s", 2.0)
+        self.declare_parameter("stall_still_mps", 0.02)
         # 測試用：導航開始後幾秒強制觸發一次失效。允許整數或浮點數（命令列傳 40 會被當成整數）
         self.declare_parameter("test_fault_after_nav_s", -1.0, ParameterDescriptor(dynamic_typing=True))
         # 測試用（104）：導航開始後，local costmap 上車子中心離最近致命格 < 這個距離時強制觸發一次失效（測錨定後先移開）
@@ -573,6 +600,13 @@ class VioGuard(Node):
         self.backoff_pending = False   # 剛重新錨定、還沒檢查要不要先移開（103）
         self.backoffs = 0
         self.escapes = 0
+        self.stall = StallCheck(still_mps=g("stall_still_mps")) if g("stall_topic") else None
+        self.stall_hold = g("stall_hold_s")
+        self.stall_until = None   # 判定卡住後停車到這個時間（不轉發 Nav2 / 遙控的指令）
+        self.stalls = 0
+        if self.stall is not None:
+            self.create_subscription(Odometry, g("stall_topic"),
+                                     lambda m: self.stall.add(self.now(), m.twist.twist.linear.x), 50)
         self.goal_active = False
         self.create_subscription(GoalStatusArray, "/navigate_to_pose/_action/status", self.on_goal_status, 10)
         self.last_pose_xyyaw = None
@@ -712,6 +746,8 @@ class VioGuard(Node):
     def forward(self, msg: Twist) -> None:
         if self.state != "ok" or self.escape_until is not None:
             return   # 恢復期間的指令由 tick 發出（停車或掃描）；倒退脫困時也不轉發 Nav2 的指令
+        if self.stall_until is not None and self.now() < self.stall_until:
+            return   # 判定卡住、停車中（123）
         self.detector.add_cmd(self.now(), abs(msg.linear.x))
         self.slow_detector.add_cmd(self.now(), abs(msg.linear.x))
         self.dead_reckoning.on_command(msg.linear.x)
@@ -834,8 +870,21 @@ class VioGuard(Node):
         stale = self.last_vio is not None and t - self.last_vio > self.stale_s
         if stale or self.detector.faulty():
             self.trigger("VIO 輸出中斷" if stale else "VIO 速度與指令不符")
+        elif self.stall_until is not None and t < self.stall_until:
+            self.send(Twist())   # 卡住停車中（123）
         elif self.slow_detector.faulty():
-            self.trigger("VIO 估的車速遠低於指令（尺度塌縮）")
+            if self.stall is not None and self.stall.stalled(t):
+                # 另一個速度來源也說沒動：車子真的卡住（馬達推不動、輪子卡到），VIO 沒錯，不重啟 OpenVINS（123）
+                self.stalls += 1
+                self.stall_until = t + self.stall_hold
+                self.slow_detector.reset()
+                self.detector.reset()
+                self.send(Twist())
+                self.get_logger().warn(f"指令在走、VIO 和 {self.get_parameter('stall_topic').value} 都說車子沒動：判定卡住"
+                                       f"（第 {self.stalls} 次），停車 {self.stall_hold:.0f} 秒、不重啟 VIO；"
+                                       "一直發生時檢查馬達電源、輪子有沒有卡到")
+            else:
+                self.trigger("VIO 估的車速遠低於指令（尺度塌縮）")
         elif self.backoff_pending and self.last_pose_xyyaw is not None and self.local_costmap is not None:
             self.backoff_pending = False
             cm, (x, y, yaw) = self.local_costmap, self.last_pose_xyyaw
@@ -887,6 +936,7 @@ class VioGuard(Node):
             self.get_logger().warn("recovery_motion=manual：停車等 VIO 重新初始化，期間不接受遙控、請不要碰車")
         self.drift_latch.on = False
         self.escape_until = None
+        self.stall_until = None
         self.wedge.reset()
         self.recov_drift.reset()
         self.drifted = 0.0
@@ -963,7 +1013,8 @@ def main() -> int:
     except KeyboardInterrupt:
         pass
     finally:
-        node.get_logger().info(f"失效次數 {node.faults}，正常導航中啟用靜止提示 {node.drift_hints} 次，脫困（前進或倒退） {node.escapes} 次")
+        node.get_logger().info(f"失效次數 {node.faults}，正常導航中啟用靜止提示 {node.drift_hints} 次，脫困（前進或倒退） {node.escapes} 次、"
+                               f"判定卡住 {node.stalls} 次")
         node.destroy_node()
         rclpy.try_shutdown()
     return 0

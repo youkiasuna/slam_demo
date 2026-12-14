@@ -306,6 +306,30 @@ def test_slow_vio_detector():
     assert not d.faulty()
 
 
+def test_stall_check():
+    """卡住（另一個速度來源也說沒動）和尺度塌縮（另一個來源說在動）的分辨（123）。"""
+    from nav.vio_guard import StallCheck
+
+    def feed(speeds, rate=15.0):
+        s = StallCheck(window_s=1.5, still_mps=0.02, stale_s=0.5)
+        t = 0.0
+        for v in speeds:
+            s.add(t, v)
+            t += 1.0 / rate
+        return s, t - 1.0 / rate
+
+    s, t = feed([0.12] * 30 + [0.001, -0.002, 0.0] * 10)    # nav1214：0.1–0.2 m/s 後停住
+    assert s.stalled(t)
+    s, t = feed([0.12] * 60)                                 # 還在動：VIO 慢才是尺度塌縮
+    assert not s.stalled(t)
+    s, t = feed([0.0] * 60)
+    assert not s.stalled(t + 1.0)                            # 資料太舊不判斷
+    s, t = feed([0.0] * 3)
+    assert not s.stalled(t)                                  # 太少不判斷
+    s = StallCheck()
+    assert not s.stalled(0.0)                                # 沒有資料
+
+
 def test_still_drift_latch():
     from nav.vio_guard import StillDriftLatch
 
