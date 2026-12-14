@@ -176,3 +176,17 @@ def test_report_loop_includes_phone_side_stats():
         assert bridge.cam_stats == []
 
     asyncio.run(run())
+
+
+def test_lens_mismatch():
+    """內參檔的 lens 和網頁實際開的鏡頭不同時要警告；沒寫 lens 或舊網頁沒回報時不檢查（123）。"""
+    from phone.phone_bridge import lens_mismatch
+
+    cfg = {"lens": ["後置雙廣角相機", "Back Dual Wide Camera"]}
+    assert lens_mismatch(cfg, "後置雙廣角相機") is None
+    assert lens_mismatch(cfg, "Back Dual Wide Camera ") is None
+    assert "後置超廣角相機" in lens_mismatch(cfg, "後置超廣角相機")
+    assert lens_mismatch({"lens": "後置相機"}, "後置相機") is None
+    assert lens_mismatch({"lens": "後置相機"}, "後置雙廣角相機") is not None
+    assert lens_mismatch({}, "後置超廣角相機") is None
+    assert lens_mismatch(cfg, None) is None

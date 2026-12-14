@@ -1,6 +1,9 @@
 # iPhone 14 Plus 後鏡頭 640×480 的相機內參。**暫定值**（2026-12-14），之後要用平的棋盤格重新校正。
 # 棋盤格紙不平（波浪狀）、畫面下方幾乎沒覆蓋；從 40 張裡只留單張誤差 < 0.6 px 的算（事後挑選，rms 偏樂觀）。
 # 原始畫面與完整 40 張的結果在 outputs/calib/iphone14plus_bent/。
+# lens：校正時網頁開的鏡頭（phone.log 的 label；123 之前網頁不選鏡頭，facingMode environment 給的是雙廣角虛擬相機、zoom 1）。
+# phone_bridge 在網頁回報的鏡頭不在這個清單時報錯。只用「後置相機」（廣角那一顆）時的內參是否相同沒有驗證，重新校正時改成那一顆
+lens: [後置雙廣角相機, Back Dual Wide Camera]
 hfov_deg_guess: 66.0
 width: 640
 height: 480

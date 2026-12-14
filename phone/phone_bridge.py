@@ -104,6 +104,18 @@ def local_ips() -> list[str]:
     return [ip for ip in out if ":" not in ip] or ["127.0.0.1"]
 
 
+def lens_mismatch(cfg: dict, label: str | None) -> str | None:
+    """內參檔的 lens（校正時用的鏡頭名稱，可以是清單：中文 / 英文語系）和網頁實際開的鏡頭不同時回傳警告（123）。
+    內參檔沒寫 lens 或網頁沒回報（舊網頁）時不檢查。"""
+    want = cfg.get("lens")
+    if not want or label is None:
+        return None
+    want = [want] if isinstance(want, str) else list(want)
+    if label.strip() in want:
+        return None
+    return f"手機開的鏡頭是「{label}」，內參檔是用 {want} 校正的：內參對不上，網頁的「鏡頭」要選對，或換對應的內參檔"
+
+
 class PhoneBridge:
     def __init__(self, node, camera_cfg: dict, imu_topic: str = "/imu/data", expect_size: tuple[int, int] | None = None):
         self.node = node
@@ -232,6 +244,9 @@ class PhoneBridge:
                     self.on_imu(m["samples"])
                 elif kind == "hello":
                     self.node.get_logger().info(f"手機資訊：{json.dumps(m, ensure_ascii=False)}")
+                    warn = lens_mismatch(self.cfg, (m.get("lens") or {}).get("label"))
+                    if warn:
+                        self.node.get_logger().error(warn)
                 elif kind == "camera":   # 網頁回報的相機能力 / 設定 / 鏡頭列表 / 畫面時間來源（079，只記錄）
                     self.node.get_logger().info(f"手機相機：{json.dumps(m, ensure_ascii=False)}")
                 elif kind == "camera_stats":   # 網頁每秒的 JPEG 編碼時間、傳送緩衝、跳過張數（079），report_loop 每 5 s 印一次最差的
