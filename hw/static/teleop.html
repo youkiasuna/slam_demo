@@ -33,6 +33,23 @@
   .row { display: flex; gap: 8px; margin-top: 8px; } .row button { flex: 1; }
   button.blue { background: var(--accent); } button:disabled { opacity: 0.4; }
   .hidden { display: none; }
+  /* 橫向畫面（電腦、平板、手機轉橫）：左邊狀態和按鈕、中間地圖、右邊鏡頭和搖桿，不用一直往下捲 */
+  @media (orientation: landscape) and (min-width: 720px) {
+    body { padding: 8px; }
+    h1 { display: none; }
+    .wrap { max-width: 1500px; display: grid; gap: 8px; grid-template-columns: minmax(0, 3fr) minmax(200px, 1fr); align-items: start; }
+    .card { margin-bottom: 0; }
+    #navCard { grid-row: span 3; display: grid; column-gap: 12px; grid-template-columns: minmax(190px, 1fr) auto; align-content: start; }
+    #navCard > * { grid-column: 1; min-width: 0; }
+    #navCard > #map { grid-column: 2; grid-row: 1 / span 9; width: min(calc(100vh - 40px), 45vw); }
+    #navCard button { font-size: 1rem; padding: 10px 6px; }
+    #navCard .muted { font-size: 0.75rem; margin: 6px 0; }
+    .wrap > .grid { grid-column: 2; grid-template-columns: 1fr; gap: 8px; }
+    .wrap > .grid .muted { display: none; }
+    #cam { max-height: 34vh; }
+    #pad { max-width: min(220px, 36vh); }
+    #autoCard, .wrap > .card:last-of-type { grid-column: 2; }
+  }
 </style>
 </head>
 <body>

@@ -14,12 +14,29 @@
   .muted { color: #666; font-size: .9rem; } #error { color: #b91c1c; white-space: pre-wrap; font-size: .85rem; }
   .hidden { display: none; } a { display: block; margin-top: 8px; font-size: 1.1rem; }
   .wrap.wide { max-width: 960px; } iframe { width: 100%; height: 1900px; border: 0; }
+  h3 { margin-bottom: 0; }
+  @media (orientation: landscape) and (min-width: 720px) {
+    h1 { font-size: 1.2rem; margin: 0 0 8px; }
+    .wrap { max-width: 1000px; }
+    .wrap.wide { max-width: 1500px; padding: 4px; }
+    #startCard:not(.hidden) { display: grid; grid-template-columns: 1fr 1fr; column-gap: 20px; }
+    #startCard > .full { grid-column: 1 / -1; }
+    #preview { max-height: 45vh; object-fit: contain; }
+    /* 執行中：上面一條狀態列，下面整個畫面給遙控 */
+    .wide h1 { display: none; }
+    .wide #statusCard { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 6px 12px; margin-bottom: 4px; }
+    .wide #links { display: flex; gap: 16px; }
+    .wide #links p { display: none; }
+    .wide a, .wide button.stop { margin: 0; font-size: 1rem; }
+    .wide button.stop { width: auto; padding: 8px 16px; margin-left: auto; }
+    iframe { height: calc(100vh - 70px); min-height: 420px; }
+  }
 </style>
 </head>
 <body>
 <div class="wrap" id="wrap">
   <h1>車子啟動</h1>
-  <div class="card">
+  <div class="card" id="statusCard">
     <div id="state">連線中…</div>
     <div id="links" class="hidden">
       <a id="phoneLink" target="_blank">① 手機（車上那支）開這頁，按開始</a>
@@ -31,15 +48,19 @@
   </div>
   <iframe id="drive" class="hidden" title="遙控"></iframe>
   <div class="card" id="startCard">
-    <label>ESP32 的 IP（韌體開機時序列埠印出）<input id="esp" inputmode="decimal" placeholder="192.168.x.x"></label>
-    <h3>到新的地方</h3>
-    <input id="name">
-    <button id="newMap">建新地圖</button>
-    <h3>用建好的地圖</h3>
-    <select id="maps"></select>
-    <img id="preview" alt="地圖預覽">
-    <button id="loadMap">載入這張地圖</button>
-    <p class="muted">車子放好、靜止幾秒。自動行駛時鏡頭只看得到前面，人要在旁邊。</p>
+    <label class="full">ESP32 的 IP（韌體開機時序列埠印出）<input id="esp" inputmode="decimal" placeholder="192.168.x.x"></label>
+    <div>
+      <h3>到新的地方</h3>
+      <input id="name">
+      <button id="newMap">建新地圖</button>
+    </div>
+    <div>
+      <h3>用建好的地圖</h3>
+      <select id="maps"></select>
+      <img id="preview" alt="地圖預覽">
+      <button id="loadMap">載入這張地圖</button>
+    </div>
+    <p class="muted full">車子放好、靜止幾秒。自動行駛時鏡頭只看得到前面，人要在旁邊。</p>
   </div>
 </div>
 <script>
