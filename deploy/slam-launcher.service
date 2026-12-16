@@ -1,0 +1,15 @@
+# 開機（登入後）自動開啟動頁。安裝（路徑照專案位置改）：
+#   cp deploy/slam-launcher.service ~/.config/systemd/user/ && systemctl --user enable --now slam-launcher
+#   不登入桌面也要啟動：sudo loginctl enable-linger $USER
+# 啟動頁沒有登入機制，同一個網路上的人都能啟動車子。
+[Unit]
+Description=slam_demo launcher web page
+After=network-online.target
+
+[Service]
+WorkingDirectory=/media/ee303/1tb/slam_demo
+ExecStart=%h/.pixi/bin/pixi run python hw/launcher.py
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

@@ -50,6 +50,7 @@
     <tr><td>碰撞監控</td><td id="nMonitor">—</td></tr>
   </table>
   <button id="finishLap" class="go hidden">建圖圈完成</button>
+  <div class="row hidden" id="reviewRow"><button id="exploreBtn" class="blue">自動補掃</button><button id="confirmMap" class="go">完成地圖</button></div>
   <canvas id="map" width="600" height="600"></canvas>
   <p class="muted" id="mapNote">等待地圖…（點地圖選目標，再按「送出目標」；灰 = 沒看過、白 = 空地、黑 = 障礙；藍箭頭 = 車子、綠線 = 規劃路線）</p>
   <div class="row"><button id="sendGoal" class="blue" disabled>送出目標</button><button id="fitMap" class="go">全圖 / 跟隨車子</button><button id="costBtn" class="go">隱藏會撞的範圍</button></div>
@@ -288,6 +289,7 @@ function showNav(m) {
   $("nGuard").className = m.guard && m.guard !== "ok" ? "bad" : "";
   $("nPose").textContent = m.pose ? `${m.pose[0].toFixed(2)}, ${m.pose[1].toFixed(2)}，${(m.pose[2] * 180 / Math.PI).toFixed(0)}°` : "—（還沒有 map → base_link）";
   $("finishLap").classList.toggle("hidden", m.phase !== "mapping");
+  $("reviewRow").classList.toggle("hidden", m.phase !== "review");
   if (m.goal) {
     const rest = m.remaining_m != null ? `，路線剩 ${m.remaining_m.toFixed(1)} m` : "";
     $("nGoal").textContent = `(${m.goal[0].toFixed(2)}, ${m.goal[1].toFixed(2)})：${m.goal_status || "等待 Nav2"}${rest}`;
@@ -352,6 +354,10 @@ $("finishLap").onclick = () => {
   if (confirm("車子已回到出發點、朝出發時的方向停好了嗎？確定後開始迴環修正、建地圖")) send({ type: "app_cmd", cmd: "finish_lap" });
 };
 
+$("exploreBtn").onclick = () => {
+  if (confirm("車子會自己開。鏡頭只看得到前面，請清空周圍、人跟在旁邊。按停車或推搖桿就結束。開始嗎？")) send({ type: "app_cmd", cmd: "explore" });
+};
+$("confirmMap").onclick = () => { if (confirm("地圖沒問題，存檔並進入導航？")) send({ type: "app_cmd", cmd: "confirm_map" }); };
 connect();
 </script>
 </body>

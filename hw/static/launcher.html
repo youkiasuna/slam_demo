@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>車子啟動</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #f3f4f6; color: #111; }
+  .wrap { max-width: 480px; margin: 0 auto; padding: 12px; }
+  .card { background: #fff; border-radius: 10px; padding: 14px; margin-bottom: 10px; }
+  button, select, input { font-size: 1.1rem; padding: 12px; border-radius: 8px; border: 1px solid #ccc; width: 100%; box-sizing: border-box; margin-top: 8px; }
+  button { border: 0; background: #15803d; color: #fff; } button.stop { background: #b91c1c; } button:disabled { opacity: .4; }
+  img { width: 100%; image-rendering: pixelated; border-radius: 8px; margin-top: 8px; background: #888; }
+  .muted { color: #666; font-size: .9rem; } #error { color: #b91c1c; white-space: pre-wrap; font-size: .85rem; }
+  .hidden { display: none; } a { display: block; margin-top: 8px; font-size: 1.1rem; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>車子啟動</h1>
+  <div class="card">
+    <div id="state">連線中…</div>
+    <div id="links" class="hidden">
+      <a id="phoneLink" target="_blank">① 手機（車上那支）開這頁，按開始</a>
+      <a id="driveLink" target="_blank">② 開遙控網頁（開車、看地圖、點目標）</a>
+    </div>
+    <button id="stop" class="stop hidden">停止這一輪</button>
+    <div id="error"></div>
+  </div>
+  <div class="card" id="startCard">
+    <label>ESP32 的 IP（韌體開機時序列埠印出）<input id="esp" inputmode="decimal" placeholder="192.168.x.x"></label>
+    <h3>到新的地方</h3>
+    <input id="name">
+    <button id="newMap">建新地圖</button>
+    <h3>用建好的地圖</h3>
+    <select id="maps"></select>
+    <img id="preview" alt="地圖預覽">
+    <button id="loadMap">載入這張地圖</button>
+    <p class="muted">車子放好、靜止幾秒。自動行駛時鏡頭只看得到前面，人要在旁邊。</p>
+  </div>
+</div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let mapList = "";
+function showPreview() { $("preview").src = $("maps").value ? `/maps/${encodeURIComponent($("maps").value)}.png` : ""; }
+async function refresh() {
+  try {
+    const s = await (await fetch("/api/status")).json();
+    $("state").textContent = (s.running ? `${s.mode === "new" ? "建新地圖" : "用地圖"}「${s.name}」：` : "") + s.text + (s.replay ? "（重播測試，沒有接車子）" : "");
+    $("links").classList.toggle("hidden", !s.running);
+    $("stop").classList.toggle("hidden", !s.running);
+    $("startCard").classList.toggle("hidden", s.running);
+    $("error").textContent = s.error;
+    $("phoneLink").href = `https://${location.hostname}:8443`;
+    $("driveLink").href = `http://${location.hostname}:${s.drive_port}`;
+    if (!$("esp").value && document.activeElement !== $("esp")) $("esp").value = s.esp32_ip;
+    if (!$("name").value) $("name").value = s.default_name;
+    if (JSON.stringify(s.maps) !== mapList) {
+      mapList = JSON.stringify(s.maps);
+      $("maps").replaceChildren(...s.maps.map((n) => new Option(n, n)));
+      $("loadMap").disabled = !s.maps.length;
+      showPreview();
+    }
+  } catch (e) { $("state").textContent = "連不到啟動程式"; }
+}
+async function post(url, body) {
+  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  if (!r.ok) alert((await r.json()).error);
+  refresh();
+}
+$("maps").onchange = showPreview;
+$("newMap").onclick = () => post("/api/start", { mode: "new", name: $("name").value.trim(), esp32_ip: $("esp").value.trim() });
+$("loadMap").onclick = () => post("/api/start", { mode: "load", name: $("maps").value, esp32_ip: $("esp").value.trim() });
+$("stop").onclick = () => { if (confirm("停止這一輪？車子會停下，還沒按「完成地圖」的內容可能不完整。")) post("/api/stop", {}); };
+setInterval(refresh, 2000); refresh();
+</script>
+</body>
+</html>

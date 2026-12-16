@@ -132,6 +132,9 @@ class TeleopWeb:
 
     def cancel_nav(self, now: float) -> bool:
         """取消 Nav2 的所有目標（goal_id 全 0、時間 0 = 全部）；Nav2 沒開時什麼都不做。"""
+        # 自動補掃中只取消目標沒有用（探索會接著送下一個、原地轉也不是 Nav2 目標），要另外叫 run_real 結束探索
+        if self.dashboard is not None and self.dashboard.phase in ("exploring", "review"):   # review：剛按補掃、階段還沒更新
+            self.dashboard.command("stop_explore")
         if now - self.last_cancel < self.CANCEL_EVERY_S or not self.cancel_cli.service_is_ready():
             return False
         self.last_cancel = now
@@ -281,6 +284,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--topic", default="/cmd_vel_teleop")
     parser.add_argument("--port", type=int, default=8445)
+    parser.add_argument("--host", default="0.0.0.0", help="127.0.0.1 = 只接受這台電腦（重播測試用）")
     parser.add_argument("--max-v", type=float, default=0.25, help="m/s")
     parser.add_argument("--max-w", type=float, default=0.8, help="rad/s")
     parser.add_argument("--deadman-s", type=float, default=0.5)
@@ -312,7 +316,7 @@ def main() -> int:
     async def run() -> None:
         runner = web.AppRunner(app)
         await runner.setup()
-        await web.TCPSite(runner, "0.0.0.0", args.port).start()
+        await web.TCPSite(runner, args.host, args.port).start()
         tasks = [teleop.publish_loop(), teleop.auto_status_loop()] + ([teleop.preview_loop()] if args.preview_hz > 0 else []) \
             + ([teleop.dashboard_loop()] if dashboard is not None else [])
         await asyncio.gather(*tasks)

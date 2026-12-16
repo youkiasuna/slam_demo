@@ -20,11 +20,13 @@ PHASE_NAMES = {
     "starting": "啟動中",
     "mapping": "建圖圈：遙控繞一圈，回到出發點後按「建圖圈完成」",
     "loop_closing": "迴環修正、重建地圖中",
+    "nav_starting": "啟動導航中（約 1 分鐘）",
     "boot_localizing": "載入地圖包：遙控慢慢開，等開機定位",
-    "exploring": "自動探索建圖圈沒看到的地方（車子會自己開）",
+    "exploring": "自動補掃：車子會自己開（按停車或推搖桿結束補掃）",
+    "review": "確認地圖：看下面的地圖，需要就「自動補掃」，沒問題按「完成地圖」",
     "navigating": "導航：在地圖上點目標",
 }
-COMMANDS = {"finish_lap"}
+COMMANDS = {"finish_lap", "explore", "stop_explore", "confirm_map"}
 
 
 def grid_to_gray(data, width: int, height: int) -> np.ndarray:
@@ -261,4 +263,5 @@ class NavDashboard:
             return f"不認得的指令：{cmd}"
         self.cmd_pub.publish(self.String(data=cmd))
         self.node.get_logger().info(f"網頁流程指令：{cmd}")
-        return {"finish_lap": "已送出「建圖圈完成」"}[cmd]
+        return {"finish_lap": "已送出「建圖圈完成」", "explore": "開始自動補掃", "stop_explore": "停止補掃",
+                "confirm_map": "完成地圖，存檔中"}[cmd]

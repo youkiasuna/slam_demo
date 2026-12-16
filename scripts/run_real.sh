@@ -27,6 +27,7 @@
 #     補起來的格子鎖進地圖（MAP_SAVE 時也重存 map.npz）再開始導航；EXPLORE_SPIN_RATE（預設 0.25 rad/s 指令）EXPLORE_MAX_VIEWS（預設 4）EXPLORE_VIEW_CLEAR（視點離障礙 / 未知，預設 0.5 m）
 #     EXPLORE_BUDGET_S（預設 300）
 #   STOP_FRONT_M（122，預設不設 = 模擬的車頭外 3 cm）：碰撞監控前進停止區改成車頭外這麼多公尺（例如 0.15）
+#   APP_FLOW（預設 0；1 = 網頁流程：建圖圈完成後停在「確認地圖」，網頁按自動補掃 / 完成地圖；hw/launcher.py 用）
 #   MAP_SAVE=<目錄>（100）：建圖圈結束時存地圖包（keyframes.pkl + map.npz，099）
 #   MAP_LOAD=<目錄>（100）：不跑建圖圈，載入地圖包；VIO 起來後走一次恢復，遙控慢慢開到 relocalizer 錨定（等 BOOT_TIMEOUT_S，預設 0 = 不限）再開 Nav2。
 #     地圖大小、原點取自 map.npz（MAP_SIZE_M 不作用）；重播時 REPLAY_ENTER_AT 不作用
@@ -271,6 +272,7 @@ else
 fi
 
 # --- Nav2 -------------------------------------------------------------------
+echo nav_starting > "$RUN/phase"
 sed -e "s|__BT_XML__|$ROOT/nav/config/navigate_to_pose.xml|" -e "s|use_sim_time: true|use_sim_time: false|" \
     "$ROOT/nav/config/nav2_params.yaml" > "$RUN/nav2_params.yaml"
 FOOT="$(python -c "import json; print(json.load(open('$M'))['footprint'])")"
@@ -316,15 +318,50 @@ for try in $(seq 2 "${NAV2_TRIES:-3}") ok; do
   NAV2_PID="${PIDS[-1]}"
 done
 timeout 20 ros2 topic pub --once /vio_guard/nav_started std_msgs/msg/Empty "{}" > /dev/null 2>&1 || true
-if [[ "${EXPLORE:-0}" == 1 ]]; then
+app_commands() { local c; c=$(grep -cx "$1" "$RUN/app_command" 2>/dev/null || true); echo "${c:-0}"; }   # 網頁按過幾次這個流程指令
+explore_stopped() {   # 最後一次「自動補掃」之後有沒有按過停車（剛按下補掃、還沒開始就按停車也算）
+  awk '/^explore$/{s=0} /^stop_explore$/{s=1} END{exit !s}' "$RUN/app_command" 2>/dev/null
+}
+run_explore() {
   # 補死角（102）：只走已知空地（探索時 allow_unknown false，結束改回原值）、到視點原地慢轉一圈；VIO 恢復中會等
   echo exploring > "$RUN/phase"
   echo "探索建圖圈沒看到的地方（最多 ${EXPLORE_MAX_VIEWS:-4} 個視點、${EXPLORE_BUDGET_S:-300} s）：車子會自己開，要有人看著，急停直接切馬達電源"
-  timeout -k 10 $(( ${EXPLORE_BUDGET_S:-300} * 3 + 60 )) python nav/explore.py --wall-time --out "$RUN/explore.json" \
-    --spin-rate "${EXPLORE_SPIN_RATE:-0.25}" --view-clear "${EXPLORE_VIEW_CLEAR:-0.5}" --max-views "${EXPLORE_MAX_VIEWS:-4}" --budget-s "${EXPLORE_BUDGET_S:-300}" > "$RUN/explore.log" 2>&1
+  # 130+：背景執行，遙控網頁按停車 / 推搖桿送 stop_explore 時結束探索並取消目前的 Nav2 目標（只取消目標的話探索會接著送下一個）
+  setsid timeout -k 10 $(( ${EXPLORE_BUDGET_S:-300} * 3 + 60 )) python nav/explore.py --wall-time --out "$RUN/explore.json" \
+    --spin-rate "${EXPLORE_SPIN_RATE:-0.25}" --view-clear "${EXPLORE_VIEW_CLEAR:-0.5}" --max-views "${EXPLORE_MAX_VIEWS:-4}" --budget-s "${EXPLORE_BUDGET_S:-300}" >> "$RUN/explore.log" 2>&1 &
+  local pid=$!
+  PIDS+=("$pid")
+  while kill -0 "$pid" 2>/dev/null; do
+    if explore_stopped; then
+      echo "遙控要求停止探索"
+      kill -TERM -- "-$pid" 2>/dev/null || true
+      timeout 20 ros2 service call /navigate_to_pose/_action/cancel_goal action_msgs/srv/CancelGoal "{}" > /dev/null 2>&1 || true
+      break
+    fi
+    sleep 0.5
+  done
+  wait "$pid" 2>/dev/null || true
   tail -1 "$RUN/explore.log"
   srv_call /live_mapper/freeze std_srvs/srv/SetBool "{data: true}" | tail -1
   [[ "$RELOC" == 1 ]] && srv_call /relocalizer/localize std_srvs/srv/SetBool "{data: true}" | tail -1
+}
+if [[ "${APP_FLOW:-0}" == 1 && -z "$MAP_LOAD" ]]; then
+  # 網頁流程：建圖圈完成後先看地圖，可以按「自動補掃」任意次，按「完成地圖」才存檔進導航
+  seen_explore=$(app_commands explore)
+  echo review > "$RUN/phase"
+  echo "確認地圖：遙控網頁按「自動補掃」或「完成地圖」"
+  until (( $(app_commands confirm_map) > 0 )); do
+    if (( $(app_commands explore) > seen_explore )); then
+      run_explore
+      seen_explore=$(app_commands explore)
+      echo review > "$RUN/phase"
+    fi
+    sleep 1
+  done
+  srv_call /live_mapper/freeze std_srvs/srv/SetBool "{data: true}" | tail -1
+  [[ "$RELOC" == 1 ]] && srv_call /relocalizer/localize std_srvs/srv/SetBool "{data: true}" | tail -1
+elif [[ "${EXPLORE:-0}" == 1 ]]; then
+  run_explore
 fi
 echo navigating > "$RUN/phase"
 echo "導航：在遙控網頁的地圖上點目標（101），或在 RViz 用 2D Goal Pose（按住目標點、往車頭方向拖、放開）指定目標（要在建圖圈看過的可通行區，097 起不穿越未知區）；Ctrl+C 結束（急停：直接切馬達電源）"
