@@ -588,3 +588,24 @@ def test_app_phase_read_phase(tmp_path):
     assert read_phase(p) == "mapping"
     p.write_text("")
     assert read_phase(p) is None
+
+
+def test_stall_boost():
+    """127：有指令但沒動才加力；車動了歸零；推不動最多試 max_tries 次。"""
+    from esp32_bridge import StallBoost, boost_duty
+
+    b = StallBoost()
+    run = lambda t0, t1, v, v_meas, w_meas=0.0: [b.update(v, 0.0, v_meas, w_meas, t0 + i * 0.05)
+                                                 for i in range(int(round((t1 - t0) / 0.05)))]
+    assert max(run(0.0, 0.45, 0.1, 0.0)) == 0.0            # 起步的等待時間內不加
+    assert max(run(0.45, 1.5, 0.1, 0.0)) == 1.0            # 一直沒動 → 升到 1
+    assert b.update(0.1, 0.0, 0.15, 0.0, 1.55) == 0.0      # 動了 → 歸零
+    assert b.tries == 0
+    out = run(2.0, 12.0, 0.1, 0.0)                         # 一直推不動：3 次後停用
+    assert b.tries == 3 and max(out[-60:]) == 0.0
+    assert max(run(12.0, 14.0, 0.1, None)) == 0.0          # 前進但沒有速度資料 → 不加
+    assert max(run(14.0, 16.0, 0.0, 0.0)) == 0.0           # 沒有指令
+    b = StallBoost()                                       # 原地轉：只看陀螺儀
+    assert max(b.update(0.0, 0.6, None, 0.0, i * 0.05) for i in range(30)) == 1.0
+    assert b.update(0.0, 0.6, None, 0.5, 2.0) == 0.0
+    assert boost_duty(0.8, 1.0) == 1.0 and abs(boost_duty(-0.8, 0.5) + 0.9) < 1e-9 and boost_duty(0.0, 1.0) == 0.0

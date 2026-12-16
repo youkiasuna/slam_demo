@@ -140,6 +140,54 @@ def wheel_duties(v: float, w: float, track_width: float, max_wheel_speed: float,
     return out[0], out[1]
 
 
+class StallBoost:
+    """推不動時短暫加大 duty（127）。12-14 實車在指令 0.10 m/s（duty 約 0.83）時車速 0、VIO 因此被判失效。
+
+    有移動指令、但地板里程 / 編碼器和陀螺儀都顯示車沒動超過 wait_s，boost 在 ramp_s 內由 0 升到 1（1 = duty 全開）。
+    車一動就歸零。boost 最多持續 max_s；連續 max_tries 次推不動就停用，直到車真的動了（頂到障礙物時不一直硬推）。
+    前進指令但速度來源沒有資料（None）時不加力。門檻與時間是初值，沒有量測依據。
+    """
+
+    def __init__(self, wait_s: float = 0.5, ramp_s: float = 0.6, max_s: float = 1.5, max_tries: int = 3,
+                 min_v: float = 0.03, min_w: float = 0.2, moving_v: float = 0.02, moving_w: float = 0.1):
+        self.wait_s, self.ramp_s, self.max_s, self.max_tries = wait_s, ramp_s, max_s, max_tries
+        self.min_v, self.min_w, self.moving_v, self.moving_w = min_v, min_w, moving_v, moving_w
+        self.still_t: float | None = None   # 這次「有指令但沒動」從什麼時候開始
+        self.tries = 0                      # 連續沒推動的加力次數
+        self.boosting = False
+
+    def update(self, v: float, w: float, v_meas: float | None, w_meas: float | None, now: float) -> float:
+        commanded = abs(v) >= self.min_v or abs(w) >= self.min_w
+        moving = (v_meas is not None and abs(v_meas) >= self.moving_v) or \
+                 (w_meas is not None and abs(w_meas) >= self.moving_w)
+        unknown = w_meas is None or (abs(v) >= self.min_v and v_meas is None)
+        if moving:
+            self.tries = 0
+        if not commanded or moving or unknown:
+            if self.boosting and not moving:
+                self.tries += 1
+            self.still_t, self.boosting = None, False
+            return 0.0
+        if self.still_t is None:
+            self.still_t = now
+        t = now - self.still_t - self.wait_s
+        if t < 0 or self.tries >= self.max_tries:
+            return 0.0
+        if t > self.max_s:                  # 這次沒推動：重新等 wait_s 再試
+            self.tries += 1
+            self.still_t, self.boosting = now, False
+            return 0.0
+        self.boosting = True
+        return min(1.0, t / self.ramp_s)
+
+
+def boost_duty(duty: float, boost: float) -> float:
+    """把非零的 duty 往全開推 boost（0..1）的比例，保留方向。"""
+    if duty == 0.0:
+        return 0.0
+    return math.copysign(abs(duty) + (1.0 - abs(duty)) * boost, duty)
+
+
 class YawFeedback:
     """轉速回授（073）：前進 / 倒退時用陀螺儀 z 修正角速度指令，讓直走真的直（不加編碼器、不改馬達參數）。
 
@@ -271,6 +319,7 @@ def main() -> int:
             p("imu_axes", "x,y,z")        # MPU6050 晶片軸 → 車身軸（見檔頭），照實際安裝方向填
             p("imu_rpy_deg", [0.0, 0.0, 0.0])   # 換軸後晶片相對車身的安裝角度（見檔頭，072）；car.yaml 的 imu.rpy_in_base_deg
             p("yaw_feedback", True)       # 前進時用陀螺儀修正角速度，讓直走真的直（073，YawFeedback）
+            p("stall_boost", False)       # 推不動時短暫加大 duty（127，StallBoost）；要有 /wheel/odom（地板里程或編碼器）
             p("yaw_kp", 0.8)
             p("yaw_ki", 3.0)
             p("wheel_radius", 0.0325)     # 後輪半徑（m），沒量過的初值，實測後填入
@@ -289,6 +338,10 @@ def main() -> int:
             self.yaw = YawFeedback(g("yaw_kp"), g("yaw_ki")) if g("yaw_feedback") else None
             self.yaw_log = {"n": 0, "corr": 0.0}
             self.cmd_timeout = g("cmd_timeout_s")
+            self.boost = StallBoost() if g("stall_boost") else None
+            self.boosting = False
+            self.odom_v: tuple[float, float] | None = None   # (收到時間, 前進速度)
+            self.gyro_z: deque[tuple[float, float]] = deque(maxlen=60)   # 約 0.3 s（200 Hz）
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self.sock.bind(("0.0.0.0", g("local_port")))
             self.sock.settimeout(0.2)
@@ -303,6 +356,9 @@ def main() -> int:
             self.wheel_pub = self.create_publisher(Odometry, "/wheel/odom", 20)
             self.ticks_pub = self.create_publisher(JointState, "/wheel/ticks", 20)   # 原始累計脈衝，給 hw/calib_wheels.py（062）
             self.create_subscription(Twist, "/cmd_vel", self.on_cmd, 10)
+            if self.boost is not None:
+                self.create_subscription(Odometry, "/wheel/odom", self.on_odom, 20)
+                self.get_logger().info("推不動時短暫加大 duty：開（需要 /wheel/odom）")
             self.create_timer(1.0 / g("cmd_rate_hz"), self.send_cmd)
             self.create_timer(1.0 / g("sync_rate_hz"), self.send_sync)
             self.create_timer(5.0, self.report)
@@ -316,8 +372,27 @@ def main() -> int:
             self.cmd = (msg.linear.x, msg.angular.z)
             self.cmd_time = time.monotonic()
 
+        def on_odom(self, msg: Odometry) -> None:
+            self.odom_v = (time.monotonic(), msg.twist.twist.linear.x)
+
+        def stall_boost(self, v: float, w: float) -> float:
+            now = time.monotonic()
+            v_meas = self.odom_v[1] if self.odom_v and now - self.odom_v[0] < 0.5 else None
+            recent = [g for t, g in list(self.gyro_z) if now - t < 0.3]
+            bias = self.yaw.bias if self.yaw is not None else 0.0
+            w_meas = sum(recent) / len(recent) - bias if len(recent) >= 5 else None
+            k = self.boost.update(v, w, v_meas, w_meas, now)
+            if (k > 0) != self.boosting:
+                self.boosting = k > 0
+                if self.boosting:
+                    self.get_logger().warn(f"推不動（指令 v={v:.2f} w={w:.2f}）：加大 duty")
+                else:
+                    self.get_logger().info(f"停止加力（連續沒推動 {self.boost.tries} 次）")
+            return k
+
         def send_cmd(self) -> None:
             v, w = self.cmd if time.monotonic() - self.cmd_time < self.cmd_timeout else (0.0, 0.0)
+            v_cmd, w_cmd = v, w
             if self.yaw is not None:
                 w_out = self.yaw.command(v, w, time.monotonic())
                 if w_out != w:
@@ -325,6 +400,9 @@ def main() -> int:
                     self.yaw_log["corr"] += w_out - w
                 w = w_out
             left, right = wheel_duties(v, w, *self.kin)
+            if self.boost is not None:
+                k = self.stall_boost(v_cmd, w_cmd)
+                left, right = boost_duty(left, k), boost_duty(right, k)
             self.sock.sendto(CMD.pack(b"C", self.next_seq(), left, right), self.esp)
 
         def send_sync(self) -> None:
@@ -386,6 +464,8 @@ def main() -> int:
                 msg.header.frame_id = self.frame
                 msg.linear_acceleration.x, msg.linear_acceleration.y, msg.linear_acceleration.z = apply(self.imu_m, a)
                 msg.angular_velocity.x, msg.angular_velocity.y, msg.angular_velocity.z = apply(self.imu_m, w)
+                if self.boost is not None:
+                    self.gyro_z.append((time.monotonic(), msg.angular_velocity.z))
                 if self.yaw is not None:
                     self.yaw.add_gyro(time.monotonic(), msg.angular_velocity.z)
                 msg.orientation_covariance[0] = -1.0   # 不提供姿態

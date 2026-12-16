@@ -95,6 +95,12 @@ elif [[ "${FAKE_ESP32:-0}" == 1 ]]; then
   start fake_esp32.log python hw/fake_esp32.py "${FAKE_ARGS[@]}"
   ESP32_IP=127.0.0.1
 fi
+# 127：STALL_BOOST=1 = 推不動時橋接短暫加大 duty（hw/esp32_bridge.py StallBoost），預設關；要有 /wheel/odom
+BOOST_ARGS=()
+if [[ "${STALL_BOOST:-0}" == 1 ]]; then
+  [[ "$FLOOR" == 1 || "$WHEEL" == 1 ]] || { echo "STALL_BOOST=1 需要 FLOOR=1 或編碼器（要有 /wheel/odom）" >&2; exit 1; }
+  BOOST_ARGS=(-p stall_boost:=true)
+fi
 if [[ -z "${REPLAY_BAG:-}" ]]; then
 : "${ESP32_IP:?需要 ESP32_IP（韌體開機時序列埠會印出），或 FAKE_ESP32=1，或 REPLAY_BAG}"
 start esp32.log python hw/esp32_bridge.py --ros-args -p esp32_ip:="$ESP32_IP" \
@@ -102,7 +108,7 @@ start esp32.log python hw/esp32_bridge.py --ros-args -p esp32_ip:="$ESP32_IP" \
   -p imu_rpy_deg:="[$(jget "m['imu']['rpy_in_base_deg']" | tr ' ' ',')]" \
   -p max_wheel_speed:="$(jget "m['esp32'].get('max_wheel_speed', 0.5)")" -p min_duty:="$(jget "m['esp32'].get('min_duty', 0.25)")" \
   -p wheel_radius:="$(jget "m['wheel_radius']")" -p counts_per_rev:="$(jget "m['encoder'].get('counts_per_rev', 1320)")" \
-  -p wheel_window_s:="$(jget "m['encoder'].get('window_s', 0.1)")"
+  -p wheel_window_s:="$(jget "m['encoder'].get('window_s', 0.1)")" "${BOOST_ARGS[@]}"
 start phone.log python phone/phone_bridge.py --port "${PHONE_PORT:-8443}" --imu-topic /phone/imu \
   --expect-size "$(jget "m['camera']['width']")x$(jget "m['camera']['height']")" \
   --camera-config "$ROOT/$(python -c "import yaml;print(yaml.safe_load(open('${CAR:-$ROOT/hw/car.yaml}'))['camera']['calibration'])")"
