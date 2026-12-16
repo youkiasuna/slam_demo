@@ -349,15 +349,20 @@ $("costBtn").onclick = () => {
   showCost = !showCost; $("costBtn").textContent = showCost ? "隱藏會撞的範圍" : "顯示會撞的範圍"; draw();
 };
 let laps = 0, lapsTarget = 1;
-$("finishLap").onclick = () => {
-  if (laps < lapsTarget && !confirm(`目前繞了 ${laps} 圈，建議 ${lapsTarget} 圈（地圖比較準）。還是要現在結束嗎？`)) return;
-  if (confirm("車子已回到出發點、朝出發時的方向停好了嗎？確定後開始迴環修正、建地圖")) send({ type: "app_cmd", cmd: "finish_lap" });
-};
-
-$("exploreBtn").onclick = () => {
-  if (confirm("車子會自己開。鏡頭只看得到前面，請清空周圍、人跟在旁邊。按停車或推搖桿就結束。開始嗎？")) send({ type: "app_cmd", cmd: "explore" });
-};
-$("confirmMap").onclick = () => { if (confirm("地圖沒問題，存檔並進入導航？")) send({ type: "app_cmd", cmd: "confirm_map" }); };
+// 嵌在啟動頁的 iframe（不同來源）裡 confirm() 會被瀏覽器擋掉、直接回 false，按鈕像壞掉（137）：改成按兩次確認
+function twoTap(id, warn, action) {
+  const b = $(id), label = b.textContent;
+  let timer = null;
+  const reset = () => { clearTimeout(timer); timer = null; b.textContent = label; };
+  b.onclick = () => {
+    if (!timer) { b.textContent = `${typeof warn === "function" ? warn() : warn}（再按一次確定）`; timer = setTimeout(reset, 6000); return; }
+    reset(); action();
+  };
+}
+twoTap("finishLap", () => laps < lapsTarget ? `目前 ${laps} 圈，建議 ${lapsTarget} 圈。停回出發點了嗎？` : "停回出發點、朝出發方向了嗎？",
+       () => send({ type: "app_cmd", cmd: "finish_lap" }));
+twoTap("exploreBtn", "車子會自己開，清空周圍、人跟著；停車鍵可結束", () => send({ type: "app_cmd", cmd: "explore" }));
+twoTap("confirmMap", "存檔並進入導航？", () => send({ type: "app_cmd", cmd: "confirm_map" }));
 connect();
 </script>
 </body>

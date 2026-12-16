@@ -82,7 +82,7 @@ async function post(url, body) {
 $("maps").onchange = showPreview;
 $("newMap").onclick = () => post("/api/start", { mode: "new", name: $("name").value.trim(), esp32_ip: $("esp").value.trim() });
 $("loadMap").onclick = () => post("/api/start", { mode: "load", name: $("maps").value, esp32_ip: $("esp").value.trim() });
-$("stop").onclick = () => { if (confirm("停止這一輪？車子會停下，還沒按「完成地圖」的內容可能不完整。")) post("/api/stop", {}); };
+$("stop").onclick = () => { if (confirm("停止這一輪？車子會停下，還沒按「完成地圖」的內容可能不完整。")) post("/api/stop", {}); };   // 這頁是最上層，confirm 不會被擋
 setInterval(refresh, 2000); refresh();
 </script>
 </body>
