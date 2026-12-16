@@ -22,9 +22,9 @@
 <body>
 <h1>手機感測器串流（相機 + IMU）</h1>
 <div class="card">
-  <label>鏡頭 <select id="lens"><option value="wide" selected>廣角（後置相機，固定這一顆）</option>
+  <label>鏡頭 <select id="lens"><option value="wide">廣角（後置相機，固定這一顆）</option>
     <option value="ultrawide">超廣角（後置超廣角相機，要另外校正）</option>
-    <option value="auto">系統預設（可能是雙廣角虛擬相機，會自己切鏡頭）</option></select></label>
+    <option value="auto" selected>系統預設（可能是雙廣角虛擬相機，會自己切鏡頭）</option></select></label>
   <label>影像頻率 <select id="fps"><option>10</option><option>15</option><option selected>20</option></select> Hz</label>
   <label>IMU 要求頻率 <select id="imuHz"><option>60</option><option>100</option><option selected>200</option></select> Hz</label>
   <label>解析度 <select id="res"><option value="640x480" selected>640×480</option></select></label>
@@ -51,7 +51,7 @@
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-addEventListener("DOMContentLoaded", () => { const l = localStorage.getItem("lens"); if (l && $("lens").querySelector(`option[value="${l}"]`)) $("lens").value = l; });
+addEventListener("DOMContentLoaded", () => { const l = localStorage.getItem("lens2"); if (l && $("lens").querySelector(`option[value="${l}"]`)) $("lens").value = l; });
 let ws = null, stream = null, running = false;
 let imuBuf = [], frameCount = 0, imuCount = 0, lastStatT = performance.now(), minRtt = Infinity;
 let sensors = [];
@@ -192,7 +192,7 @@ async function start() {
                              frameRate: { ideal: Math.max(fps, 30) } };
   stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
   const lens = $("lens").value;
-  localStorage.setItem("lens", lens);
+  localStorage.setItem("lens2", lens);
   const picked = await pickLens(stream, lens, videoConstraints);
   stream = picked.stream;
   const lensLabel = stream.getVideoTracks()[0].label;
