@@ -95,6 +95,15 @@ def replay_records(mapper: OccupancyMapper, records, intrinsics, robot_radius: f
         mapper.params = params
 
 
+def clear_driven_path(mapper: OccupancyMapper, records, radius: float, correction=None) -> None:
+    """全部深度整合完之後，再把車子走過的地方清成 free（更新紀錄 130）。replay_records 逐張清的圓盤會被之後的深度畫回障礙
+    （12-16 explore1216：迴環修正後走過的位置仍有 1.6% 在障礙格）。半徑只取車身半寬左右：位姿有誤差時清太大會清掉真的牆。"""
+    for _depth, _t_map_cam, xy, dist, stamp in records:
+        c = np.eye(4) if correction is None else correction(dist, stamp)
+        q = c @ np.array([xy[0], xy[1], 0.0, 1.0])
+        mapper.mark_free_disk((q[0], q[1]), radius)
+
+
 @dataclasses.dataclass
 class Snapshot:
     stamp: float        # 已整合的最後一張深度的時間戳
@@ -194,6 +203,8 @@ class LiveMapper(Node):
         self.mapper = OccupancyMapper(self.spec, MapperParams(pixel_stride=g("pixel_stride"), max_range=g("max_range")))
         self.camera_frame, self.base_frame, self.map_frame = g("camera_frame"), g("base_frame"), g("map_frame")
         self.robot_radius = g("robot_radius")
+        # 迴環修正重建後依走過的路清一次（clear_driven_path）；0.10 = 車身半寬 0.08 + 2 cm，沒有量測依據；0 = 不清
+        self.path_clear_radius = self.declare_parameter("path_clear_radius", 0.10).value
         self.intrinsics = None
         self.tf_buffer = Buffer(cache_time=Duration(seconds=10.0))
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -686,6 +697,7 @@ class LiveMapper(Node):
             correction = lambda dist, _stamp: partial_loop_correction(d["center"], d["shift_xy"], d["yaw"],
                                                                       min(dist / total, 1.0))
         replay_records(rebuilt, self.record, self.intrinsics, self.robot_radius, correction)
+        clear_driven_path(rebuilt, self.record, self.path_clear_radius, correction)
         self.mapper.logodds, self.mapper.frames = rebuilt.logodds, rebuilt.frames
         self.history.clear()   # 修正前的快照不能再用來回滾
         self.lap_ref = None
