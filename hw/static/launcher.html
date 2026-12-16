@@ -45,7 +45,7 @@
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-let mapList = "";
+let mapList = "", since = 0;
 function showPreview() { $("preview").src = $("maps").value ? `/maps/${encodeURIComponent($("maps").value)}.png` : ""; }
 async function refresh() {
   try {
@@ -57,8 +57,9 @@ async function refresh() {
     $("error").textContent = s.error;
     $("phoneLink").href = `https://${location.hostname}:8443`;
     $("driveLink").href = `http://${location.hostname}:${s.drive_port}`;
-    // 遙控畫面嵌在這頁：流程階段出現（遙控網頁已經開好）才載入，只設一次，免得每 2 秒重新整理
-    const show = s.running && !!s.phase;
+    // 遙控畫面嵌在這頁：啟動幾秒後（遙控網頁已經開好）才載入，只設一次，免得每 2 秒重新整理
+    if (!s.running) since = 0; else if (!since) since = Date.now();
+    const show = s.running && (!!s.phase || Date.now() - since > 6000);   // 遙控網頁開起來要幾秒
     $("drive").classList.toggle("hidden", !show);
     $("wrap").classList.toggle("wide", show);
     if (show && !$("drive").src) $("drive").src = $("driveLink").href;
