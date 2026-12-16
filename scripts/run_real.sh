@@ -27,6 +27,7 @@
 #     補起來的格子鎖進地圖（MAP_SAVE 時也重存 map.npz）再開始導航；EXPLORE_SPIN_RATE（預設 0.25 rad/s 指令）EXPLORE_MAX_VIEWS（預設 4）EXPLORE_VIEW_CLEAR（視點離障礙 / 未知，預設 0.5 m）
 #     EXPLORE_BUDGET_S（預設 300）
 #   STOP_FRONT_M（122，預設不設 = 模擬的車頭外 3 cm）：碰撞監控前進停止區改成車頭外這麼多公尺（例如 0.15）
+#   LOOP_MAX_FRAC（138，預設不設 = relocalizer 的 0.06）迴環修正上限佔建圖圈長度的比例
 #   APP_FLOW（預設 0；1 = 網頁流程：建圖圈完成後停在「確認地圖」，網頁按自動補掃 / 完成地圖；hw/launcher.py 用）
 #   MAP_SAVE=<目錄>（100）：建圖圈結束時存地圖包（keyframes.pkl + map.npz，099）
 #   MAP_LOAD=<目錄>（100）：不跑建圖圈，載入地圖包；VIO 起來後走一次恢復，遙控慢慢開到 relocalizer 錨定（等 BOOT_TIMEOUT_S，預設 0 = 不限）再開 Nav2。
@@ -195,6 +196,7 @@ if [[ "$RELOC" == 1 ]]; then
     "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python nav/relocalizer.py --ros-args -p use_sim_time:=false -p recovery_motion:="${RECOVERY_MOTION:-manual}" \
     -p depth_topic:=/camera/depth_est -p scan_anchor:="$SCAN_MATCH" -p keyframe_dump:="$RUN/lap_keyframes.pkl" \
     -p loop_posegraph:="$([[ "$LOOP_PG" == 1 ]] && echo true || echo false)" \
+    ${LOOP_MAX_FRAC:+-p loop_max_frac:="$LOOP_MAX_FRAC"} \
     ${MAP_SAVE:+-p map_save:="$MAP_SAVE/keyframes.pkl"} ${MAP_LOAD:+-p map_load:="$MAP_LOAD/keyframes.pkl"}
 fi
 # 流程階段（101）：寫進 $RUN/phase、tools/app_phase.py 發布 /app/phase 給遙控網頁；網頁按鈕的 /app/command 寫進 $RUN/app_command
@@ -365,8 +367,8 @@ elif [[ "${EXPLORE:-0}" == 1 ]]; then
 fi
 echo navigating > "$RUN/phase"
 echo "導航：在遙控網頁的地圖上點目標（101），或在 RViz 用 2D Goal Pose（按住目標點、往車頭方向拖、放開）指定目標（要在建圖圈看過的可通行區，097 起不穿越未知區）；Ctrl+C 結束（急停：直接切馬達電源）"
-python nav/goal_marker.py --out "$RUN/goals_log.json" --wall-time &
-GOAL_PID=$!
+setsid python nav/goal_marker.py --out "$RUN/goals_log.json" --wall-time &   # 輸出照舊印在終端機
+GOAL_PID=$!; PIDS+=("$GOAL_PID")   # 139：納入 cleanup，收到 TERM 時一起結束
 trap 'kill -INT "$GOAL_PID" 2>/dev/null' INT
 wait "$GOAL_PID"; wait "$GOAL_PID" 2>/dev/null || true
 trap - INT
