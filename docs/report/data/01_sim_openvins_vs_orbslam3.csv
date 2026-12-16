@@ -1,0 +1,11 @@
+run,method,ate_m,availability_pct
+seed123_chassis_imu200_smooth_20261023_172913,openvins,0.3391,99.9844
+seed123_chassis_imu200_smooth_20261023_172913,orbslam3_rt,0.2197,96.2673
+seed42_chassis_imu200_smooth_strong_20261023_170143,openvins,0.2075,99.9924
+seed42_chassis_imu200_smooth_strong_20261023_170143,orbslam3_rt,0.3226,34.6709
+seed42_chassis_imu200_stopturn_20261023_174911,openvins,0.2363,99.9820
+seed42_chassis_imu200_stopturn_20261023_174911,orbslam3_rt,0.3677,35.0530
+seed42_phone_imu200_smooth_20261023_173414,openvins,0.2777,99.9801
+seed42_phone_imu200_smooth_20261023_173414,orbslam3_rt,0.2516,34.5657
+seed42_phone_imu60_smooth_20261023_173915,openvins,0.1453,99.9882
+seed42_phone_imu60_smooth_20261023_173915,orbslam3_rt,0.1952,82.7946

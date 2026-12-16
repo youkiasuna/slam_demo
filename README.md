@@ -31,7 +31,7 @@
 
 - Gazebo 真值（`/sim/truth_odom`、深度相機）只給評估程式與資料收集用的駕駛，不進入 SLAM 或導航。
 - 實車沒有輪速編碼器，所以模擬也不提供輪式里程計給 SLAM / 導航。
-- 輸出（場景、錄影、評估結果）一律寫到 `outputs/`，不進 git。
+- 輸出（場景、錄影、評估結果）一律寫到 `outputs/`，不進 git。報告用的圖、數字和影片另外放在 [docs/report/](docs/report/README.md)。
 - 這台機器在模擬階段的瓶頸是 CPU：Gazebo、即時 SLAM、錄影一次只跑一個，否則會掉幀或讓 SLAM 退化。
 
 ## 階段
