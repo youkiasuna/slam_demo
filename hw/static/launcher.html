@@ -13,20 +13,23 @@
   img { width: 100%; image-rendering: pixelated; border-radius: 8px; margin-top: 8px; background: #888; }
   .muted { color: #666; font-size: .9rem; } #error { color: #b91c1c; white-space: pre-wrap; font-size: .85rem; }
   .hidden { display: none; } a { display: block; margin-top: 8px; font-size: 1.1rem; }
+  .wrap.wide { max-width: 960px; } iframe { width: 100%; height: 1900px; border: 0; }
 </style>
 </head>
 <body>
-<div class="wrap">
+<div class="wrap" id="wrap">
   <h1>車子啟動</h1>
   <div class="card">
     <div id="state">連線中…</div>
     <div id="links" class="hidden">
       <a id="phoneLink" target="_blank">① 手機（車上那支）開這頁，按開始</a>
-      <a id="driveLink" target="_blank">② 開遙控網頁（開車、看地圖、點目標）</a>
+      <p class="muted">② 手機連上後，下面會出現遙控畫面（開車、看地圖、點目標）。同一時間只能一個裝置開車。</p>
+      <a id="driveLink" target="_blank">遙控畫面沒出現或要單獨開，按這裡</a>
     </div>
     <button id="stop" class="stop hidden">停止這一輪</button>
     <div id="error"></div>
   </div>
+  <iframe id="drive" class="hidden" title="遙控"></iframe>
   <div class="card" id="startCard">
     <label>ESP32 的 IP（韌體開機時序列埠印出）<input id="esp" inputmode="decimal" placeholder="192.168.x.x"></label>
     <h3>到新的地方</h3>
@@ -54,6 +57,12 @@ async function refresh() {
     $("error").textContent = s.error;
     $("phoneLink").href = `https://${location.hostname}:8443`;
     $("driveLink").href = `http://${location.hostname}:${s.drive_port}`;
+    // 遙控畫面嵌在這頁：流程階段出現（遙控網頁已經開好）才載入，只設一次，免得每 2 秒重新整理
+    const show = s.running && !!s.phase;
+    $("drive").classList.toggle("hidden", !show);
+    $("wrap").classList.toggle("wide", show);
+    if (show && !$("drive").src) $("drive").src = $("driveLink").href;
+    if (!s.running) $("drive").removeAttribute("src");
     if (!$("esp").value && document.activeElement !== $("esp")) $("esp").value = s.esp32_ip;
     if (!$("name").value) $("name").value = s.default_name;
     if (JSON.stringify(s.maps) !== mapList) {
