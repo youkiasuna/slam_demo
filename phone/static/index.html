@@ -52,7 +52,7 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 addEventListener("DOMContentLoaded", () => { const l = localStorage.getItem("lens2"); if (l && $("lens").querySelector(`option[value="${l}"]`)) $("lens").value = l; });
-let ws = null, stream = null, running = false;
+let ws = null, stream = null, running = false, standby = false, connect = null;
 let imuBuf = [], frameCount = 0, imuCount = 0, lastStatT = performance.now(), minRtt = Infinity;
 let sensors = [];
 let lastGyro = [0, 0, 0];
@@ -201,10 +201,14 @@ async function start() {
   const video = $("video");
   video.srcObject = stream; await video.play();
   const imuSource = await startImu(hz, motionPerm);
+  keepAwake();
+  standby = true;
+  connect = () => {
   ws = new WebSocket(`wss://${location.host}/ws`);
   ws.binaryType = "arraybuffer";
   ws.onopen = () => {
     $("sConn").textContent = "已連線";
+    imuBuf = []; minRtt = Infinity; frameCount = 0; imuCount = 0; lastStatT = performance.now();
     running = true;
     const track = stream.getVideoTracks()[0].getSettings();
     // 相機只校正過選的解析度；手機給了別的大小（例如 1280×720、轉成直的）時電腦會整張丟掉，先提醒（072）
@@ -220,7 +224,7 @@ async function start() {
   };
   ws.onmessage = (e) => {
     const m = JSON.parse(e.data);
-    if (m.type === "busy") { alert(`已經有另一台手機（${m.active}）連著，同時只收一台：先在那台按停止`); return; }
+    if (m.type === "busy") { standby = false; alert(`已經有另一台手機（${m.active}）連著，同時只收一台：先在那台按停止`); return; }
     if (m.type === "pong") {
       const t1 = performance.now(), rtt = t1 - m.t0;
       minRtt = Math.min(minRtt, rtt);
@@ -228,11 +232,27 @@ async function start() {
       send({ type: "sync", t0: m.t0, t1, ts: m.ts });
     }
   };
-  ws.onclose = () => { $("sConn").textContent = "已斷線"; stop(); };
+  // 待命（136）：電腦端停掉或換一輪時不用再按開始，相機和感測器留著，每 2 秒重連一次。
+  // 2 秒也讓上一次連線的影像 / 統計 / 對時迴圈先看到 running = false 自己結束
+  ws.onclose = () => {
+    running = false;
+    clearInterval(imuTimer); imuTimer = null;
+    if (!standby) { $("sConn").textContent = "已斷線"; stop(); return; }
+    $("sConn").textContent = "待命：等電腦端啟動（不要鎖螢幕、不要切走）";
+    setTimeout(() => { if (standby) connect(); }, 2000);
+  };
+  };
+  connect();
 }
 
+async function keepAwake() {
+  try { if ("wakeLock" in navigator) await navigator.wakeLock.request("screen"); } catch (e) { console.warn(e); }
+}
+// 切回前景時重新要一次（切走後系統會放掉）
+document.addEventListener("visibilitychange", () => { if (standby && document.visibilityState === "visible") keepAwake(); });
+
 function stop() {
-  running = false;
+  running = false; standby = false;
   sensors.forEach((s) => s.stop()); sensors = [];
   if (motionHandler) { window.removeEventListener("devicemotion", motionHandler); motionHandler = null; }
   clearInterval(imuTimer); imuTimer = null;
@@ -242,7 +262,7 @@ function stop() {
 }
 
 $("btn").onclick = async () => {
-  if (running) { stop(); return; }
+  if (running || standby) { stop(); return; }
   try { $("btn").textContent = "停止"; $("btn").classList.add("stop"); await start(); }
   catch (e) { alert("無法開始：" + e.message); stop(); }
 };
