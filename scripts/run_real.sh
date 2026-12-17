@@ -286,7 +286,9 @@ fi
 echo nav_starting > "$RUN/phase"
 sed -e "s|__BT_XML__|$ROOT/nav/config/navigate_to_pose.xml|" -e "s|use_sim_time: true|use_sim_time: false|" \
     "$ROOT/nav/config/nav2_params.yaml" > "$RUN/nav2_params.yaml"
-FOOT="$(python -c "import json; print(json.load(open('$M'))['footprint'])")"
+# 150：手機左右端各離車子中線 8 cm（使用者量的），和 footprint 寬度相同、沒有餘裕，實車勾到障礙物。
+# 規劃用的 footprint 左右各多留 FOOT_SIDE_MARGIN_M（0.03 沒有量測依據）；car.json 和 TF 不變
+FOOT="$(python -c "import json; m=float('${FOOT_SIDE_MARGIN_M:-0.03}'); print([[x, round(y + (m if y > 0 else -m), 3)] for x, y in json.load(open('$M'))['footprint']])")"
 sed -i "s|      footprint: \".*\"\(.*\)$|      footprint: \"$FOOT\"\1|" "$RUN/nav2_params.yaml"
 # 097：預設和模擬一樣不穿越 unknown、不要求終點朝向。12-08 full093 第 1 個目標路線改穿建圖圈沒看過的區域、繞進死角（095）；
 # 第 5 次 VIO 失效前就是到達後轉向終點朝向的原地轉（096）。ALLOW_UNKNOWN=1、GOAL_YAW_TOL=0.15 是 060–096 的實車設定
