@@ -78,6 +78,8 @@ class GoalMarker(Node):
         self.goal_handle = None
         self.current = None      # 目前的目標紀錄（dict）
         self.resend = None       # VIO 恢復期間失敗、恢復後要重送的目標
+        self.drops = 0           # 使用者取消過幾次（159）：之前排定的重送作廢
+        self.create_subscription(String, "/app/command", self.on_command, 10)
         self.results = []
         self.guard_state = "ok"
         self.gz_procs = []
@@ -99,6 +101,14 @@ class GoalMarker(Node):
             self.resend = None
             self.get_logger().info("VIO 已恢復，重送目標")
             self.send(x, y, yaw)
+
+    def on_command(self, msg: String) -> None:
+        """網頁按停車、推搖桿或按自動認位置：記著要重送的目標丟掉，車子不會之後自己開走。"""
+        if msg.data == "drop_goal":
+            self.drops += 1
+            if self.resend is not None:
+                self.resend = None
+                self.get_logger().info("已取消記著的目標")
 
     def on_costmap(self, msg: OccupancyGrid) -> None:
         grid = np.asarray(msg.data, np.int8).reshape(msg.info.height, msg.info.width)
@@ -180,10 +190,11 @@ class GoalMarker(Node):
             # VIO 正常時的中止常是暫時的（costmap 還沒更新、TF 太舊，同 run_goals.py）：2 秒後重送一次
             self.get_logger().warn("目標中止，2 秒後重送一次")
             timer = None
+            drops = self.drops
 
             def again():
                 timer.cancel()
-                if self.goal_handle is None and self.resend is None:
+                if self.goal_handle is None and self.resend is None and self.drops == drops:
                     self.send(*target, retry=True)
             timer = self.create_timer(2.0, again)
         text = "被新目標取代" if record["status"] == "replaced" else record["status"]

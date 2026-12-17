@@ -27,7 +27,7 @@ PHASE_NAMES = {
     "navigating": "導航：在地圖上點目標",
     "navigating_loaded": "導航：在地圖上點目標；地圖有缺可按「自動補掃」",
 }
-COMMANDS = {"finish_lap", "explore", "stop_explore", "confirm_map"}
+COMMANDS = {"finish_lap", "explore", "stop_explore", "confirm_map", "drop_goal"}
 
 
 def grid_to_gray(data, width: int, height: int) -> np.ndarray:
@@ -265,4 +265,4 @@ class NavDashboard:
         self.cmd_pub.publish(self.String(data=cmd))
         self.node.get_logger().info(f"網頁流程指令：{cmd}")
         return {"finish_lap": "已送出「建圖圈完成」", "explore": "開始自動補掃", "stop_explore": "停止補掃",
-                "confirm_map": "完成地圖，存檔中"}[cmd]
+                "confirm_map": "完成地圖，存檔中", "drop_goal": ""}[cmd]

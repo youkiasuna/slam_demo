@@ -89,7 +89,7 @@
   </div>
 <div class="card hidden" id="locateCard">
   <button id="locate" class="go">自動認位置</button>
-  <p class="muted">車子一下一下原地轉，轉到認得出位置就停（最多 150 秒）。先清空車子四周；推搖桿、按停車、切分頁或關掉網頁會立刻停。</p>
+  <p class="muted">車子一下一下原地轉，轉到認得出位置就停（最多 150 秒）。原本的導航目標會取消，定位後要重新送。先清空車子四周；推搖桿、按停車、切分頁或關掉網頁會立刻停。</p>
 </div>
 <div class="card hidden" id="autoCard">
   <button id="auto" class="go">開始自動駕駛</button>
@@ -332,8 +332,10 @@ function showNav(m) {
   $("nGuard").className = m.guard && m.guard !== "ok" ? "bad" : "";
   $("nPose").textContent = m.pose ? `${m.pose[0].toFixed(2)}, ${m.pose[1].toFixed(2)}，${(m.pose[2] * 180 / Math.PI).toFixed(0)}°` : "—（還沒有 map → base_link）";
   $("finishLap").classList.toggle("hidden", m.phase !== "mapping");
-  $("locateCard").classList.toggle("hidden", m.phase !== "boot_localizing");
-  if (m.phase !== "boot_localizing" && locating) showLocate(false);
+  const canLocate = m.phase === "boot_localizing" ||
+    (m.guard === "recovering" && ["navigating", "navigating_loaded", "exploring", "review"].includes(m.phase));
+  $("locateCard").classList.toggle("hidden", !canLocate);
+  if (!canLocate && locating) showLocate(false);
   $("reviewRow").classList.toggle("hidden", m.phase !== "review" && m.phase !== "navigating_loaded");
   $("confirmMap").classList.toggle("hidden", m.phase === "navigating_loaded");
   if (m.goal) {

@@ -16,3 +16,15 @@ def test_turns_then_pauses_and_times_out():
     assert loc.turn(10.0 + Locator.LIMIT_S) is None
     loc.stop()
     assert not loc.on
+
+
+def test_allowed_during_boot_or_recovery_only():
+    from types import SimpleNamespace
+
+    from teleop_web import TeleopWeb
+
+    def allowed(phase, guard):
+        return TeleopWeb.locate_allowed(SimpleNamespace(dashboard=SimpleNamespace(phase=phase, guard=guard)))
+
+    assert allowed("boot_localizing", "recovering") and allowed("navigating_loaded", "recovering")
+    assert not allowed("navigating_loaded", "ok") and not allowed("mapping", "recovering")

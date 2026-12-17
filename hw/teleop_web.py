@@ -157,8 +157,10 @@ class TeleopWeb:
         self.auto_pub.publish(self.Bool(data=on))
 
     def locate_allowed(self) -> bool:
-        """只有載入地圖、還沒定位到（開機定位階段）能自動原地轉。"""
-        return self.dashboard is not None and self.dashboard.phase == "boot_localizing"
+        """載入地圖開機定位中，或已經有地圖、VIO 失效重新定位中（159）能自動原地轉。"""
+        d = self.dashboard
+        return d is not None and (d.phase == "boot_localizing" or (
+            d.guard == "recovering" and d.phase in ("navigating", "navigating_loaded", "exploring", "review")))
 
     async def locate_off(self, ws, text: str) -> None:
         self.locator.stop()
@@ -201,6 +203,8 @@ class TeleopWeb:
 
     def cancel_nav(self, now: float) -> bool:
         """取消 Nav2 的所有目標（goal_id 全 0、時間 0 = 全部）；Nav2 沒開時什麼都不做。"""
+        if self.dashboard is not None:
+            self.dashboard.command("drop_goal")     # VIO 恢復中記著、要重送的目標（goal_marker）
         # 自動補掃中只取消目標沒有用（探索會接著送下一個、原地轉也不是 Nav2 目標），要另外叫 run_real 結束探索
         if self.dashboard is not None and self.dashboard.phase in ("exploring", "review", "navigating_loaded"):   # 後兩個：剛按補掃、階段還沒更新
             self.dashboard.command("stop_explore")
@@ -262,10 +266,11 @@ class TeleopWeb:
                         await ws.send_str(json.dumps({"type": "info", "text": "已取消導航目標"}))
                 elif m.get("type") == "locate":
                     if m.get("on") and self.locate_allowed():
+                        self.cancel_nav(now)    # 中斷的目標不要在定位回來後自己繼續開
                         self.locator.start(now)
                         await ws.send_str(json.dumps({"type": "locate_state", "on": True}))
                     else:
-                        await self.locate_off(ws, "只有開機定位中能自動認位置" if m.get("on") else "自動認位置已停止")
+                        await self.locate_off(ws, "只有定位中能自動認位置" if m.get("on") else "自動認位置已停止")
                 elif m.get("type") == "auto":
                     if m.get("on") and not self.auto_allowed():
                         await self.auto_off(ws, "只有建圖階段能用自動駕駛")

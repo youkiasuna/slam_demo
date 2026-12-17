@@ -1052,7 +1052,8 @@ class Relocalizer(Node):
 
     def solve_views(self, views: list, t_odom_cam: np.ndarray, stamp, now: float, predicted: float | None) -> str:
         """用累積的視角解多視角錨點，通過檢查就發布。回傳這次的結果（記錄用）。"""
-        if getattr(self, "boot_localizing", False) and views:   # 151：只用說法一致的視角（開機定位的視角保留久、混到認錯的）
+        # 151：只用說法一致的視角（開機定位的視角保留久、混到認錯的）；159：實車 VIO 失效後的重新定位也一樣
+        if (getattr(self, "boot_localizing", False) or getattr(self, "manual", False)) and views:
             views = consistent_views(views, t_odom_cam)
         total = sum(v[5] for v in views)
         heads = np.array([math.atan2(v[1][1, 2], v[1][0, 2]) for v in views])   # 光軸在 odom 的水平方向
