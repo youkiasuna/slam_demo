@@ -205,20 +205,46 @@ def state_guard():
     save(fig, "state_guard.png")
 
 
+def state_explore():
+    """行駛中的判斷（drive/explore_plan.py、drive/wall_follow.py，164–167）。"""
+    fig, ax = canvas("狀態圖：自動建圖的行駛邏輯")
+    k = dict(w=3.9, h=1.45, ts=21, bs=14)
+    box(ax, 7.6, 4.5, "沿左牆", "和左邊保持約 0.35 m", MAP, **k)
+    box(ax, 2.3, 6.8, "原地右轉", "轉到前方空出來", SAFE, **k)
+    box(ax, 2.3, 2.2, "原地左轉看左邊", "轉 85°", BRIDGE, **k)
+    box(ax, 13.4, 6.8, "去灰色區域", "在地圖上規劃路徑", SLAM, **k)
+    box(ax, 13.4, 4.5, "轉一圈掃描", "到定點後看四周", SLAM, **k)
+    box(ax, 7.6, 1.2, "回出發點", "規劃路徑開回去", CAR, **k)
+    box(ax, 13.4, 1.2, "掃描完成", "停車", CAR, **k)
+
+    arrow(ax, [(6.3, 5.22), (6.3, 6.45), (4.25, 6.45)], "前方太近或太窄", (5.3, 5.85), color=RED)
+    arrow(ax, [(4.25, 7.15), (7.3, 7.15), (7.3, 5.22)], "前方空了", (5.8, 7.4))
+    arrow(ax, [(5.65, 4.2), (3.1, 4.2), (3.1, 2.93)], "左邊沒看過，或是沒走過的空地\n（寬度 ≥ 0.7 m、周圍 0.35 m 淨空）", (3.1, 3.7))
+    arrow(ax, [(4.25, 2.2), (6.3, 2.2), (6.3, 3.78)], "轉完", (5.3, 2.4))
+    arrow(ax, [(8.9, 5.22), (8.9, 6.8), (11.45, 6.8)], "繞回原處，或走 2 m\n地圖幾乎沒增加", (10.0, 6.1))
+    arrow(ax, [(13.4, 6.08), (13.4, 5.23)], "到了", (13.4, 5.65))
+    arrow(ax, [(11.45, 4.5), (9.55, 4.5)], "轉完", (10.5, 4.75))
+    arrow(ax, [(15.35, 6.8), (15.7, 6.8), (15.7, 3.2), (9.2, 3.2), (9.2, 3.78)], "40 秒到不了", (12.4, 3.2), dashed=True)
+    arrow(ax, [(7.6, 3.78), (7.6, 1.93)], "沒有灰色區域\n可去了", (7.6, 2.85))
+    arrow(ax, [(9.55, 1.2), (11.45, 1.2)], "到了", (10.5, 1.45))
+    ax.text(8, 7.9, "距離與門檻是初值，沒有量測依據；找灰色區域、避開窄處尚未完整實車驗證。", ha="center", fontsize=14, color="#555555")
+    save(fig, "state_explore.png")
+
+
 def state_autopilot():
-    fig, ax = canvas("狀態圖：看畫面自動駕駛的開關")
+    fig, ax = canvas("狀態圖：自動駕駛的開關")
     k = dict(w=3.6, h=1.6, ts=22, bs=15)
     box(ax, 2.6, 5.4, "待命（idle）", "不送指令", BRIDGE, **k)
-    box(ax, 8.4, 5.4, "行駛中（running）", "送出模型的指令", MAP, **k)
+    box(ax, 8.4, 5.4, "行駛中（running）", "照行駛邏輯送指令", MAP, **k)
     box(ax, 13.6, 5.4, "畫面中斷（stale）", "送 0，停著等", SAFE, **k)
-    box(ax, 8.4, 1.8, "時間到（done）", "停車", CAR, **k)
+    box(ax, 8.4, 1.8, "完成（done）", "停車", CAR, **k)
     arrow(ax, [(4.4, 5.9), (6.6, 5.9)], "按開始", (5.5, 6.2))
-    arrow(ax, [(6.6, 4.9), (4.4, 4.9)], "按停車 / 0.5 秒\n沒收到訊號", (5.5, 4.2))
+    arrow(ax, [(6.6, 4.9), (4.4, 4.9)], "按停車、推搖桿、\nVIO 失效、斷線", (5.5, 4.2))
     arrow(ax, [(10.2, 5.9), (11.8, 5.9)])
     ax.text(11.0, 6.5, "超過 0.5 秒\n沒有新畫面", ha="center", fontsize=14)
     arrow(ax, [(11.8, 4.9), (10.2, 4.9)])
     ax.text(11.0, 4.3, "畫面回來", ha="center", fontsize=14)
-    arrow(ax, [(8.4, 4.6), (8.4, 2.6)], "一次開滿 30 秒", (8.4, 3.6))
+    arrow(ax, [(8.4, 4.6), (8.4, 2.6)], "掃描完成\n（只沿牆版本：繞完一圈）", (8.4, 3.6))
     arrow(ax, [(6.6, 1.8), (2.6, 1.8), (2.6, 4.6)], "關掉開關\n（要再開才能重新開始）", (4.3, 1.8))
     ax.text(13.6, 3.3, "畫面中斷時關掉開關\n也會回到待命", ha="center", fontsize=14, color="#555555")
     save(fig, "state_autopilot.png")
@@ -226,6 +252,6 @@ def state_autopilot():
 
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
-    for f in (arch_depth, arch_policy, train_depth, train_policy, state_flow, state_guard, state_autopilot):
+    for f in (arch_depth, arch_policy, train_depth, train_policy, state_flow, state_guard, state_autopilot, state_explore):
         f()
     print(OUT)
