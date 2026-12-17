@@ -302,3 +302,14 @@ def test_frontier_prefers_unseen_sides_over_far_ahead():
     grid[:35, :] = 100                          # 右邊是牆
     d = best_direction(grid, (0.0, 0.0), 0.05, (2.5, 2.5), 0.0)
     assert d is not None and d > math.radians(40)
+
+
+def test_run_gate_without_time_limit():
+    from drive.autopilot import RunGate
+    g = RunGate(enable_timeout=0.5, max_run_s=0.0, stale_s=0.5)
+    for t in (0.0, 100.0, 1000.0):
+        g.on_enable(True, t)
+        g.on_frame(t)
+        assert g.update(t) == ("running", False) and g.remaining(t) is None
+    g.done = True               # 繞完一圈
+    assert g.update(1000.1) == ("done", True)

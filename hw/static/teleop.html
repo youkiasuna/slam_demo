@@ -188,7 +188,7 @@ function showAutoStatus(m) {
   $("autoCard").classList.remove("hidden");   // 有自動駕駛程式回報才顯示（沒開時按了沒反應，websim 12-09）
   const s = m.status;
   if (m.age > 2) { $("aState").textContent = "自動駕駛程式沒有回應"; $("aState").className = "bad"; return; }
-  $("aState").textContent = STATE_NAMES[s.state] || s.state;
+  $("aState").textContent = s.lap ? "繞完一圈，已停車" : STATE_NAMES[s.state] || s.state;
   $("aState").className = s.state === "running" ? "" : (s.state === "idle" ? "" : "bad");
   if (s.p_smooth) {
     $("aCls").textContent = `${CLS_NAMES[s.cls]}（${s.p_smooth.map((x) => x.toFixed(2)).join(" / ")}）` +

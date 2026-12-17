@@ -310,6 +310,14 @@ class TeleopWeb:
                         await self.active[0].send_str(json.dumps({"type": "auto_state", "on": False}))
                     except ConnectionResetError:
                         pass
+            # 165：不限時之後，VIO 失效要關掉自動駕駛，不能等定位回來又自己開
+            if self.auto and self.dashboard is not None and self.dashboard.guard == "recovering":
+                self.set_auto(False)
+                if self.active is not None:
+                    try:
+                        await self.auto_off(self.active[0], "VIO 失效：自動駕駛已關閉")
+                    except ConnectionResetError:
+                        pass
             if self.locator.on:
                 now = time.monotonic()
                 ws = self.active[0] if self.active is not None else None
@@ -337,7 +345,9 @@ class TeleopWeb:
                 await ws.send_str(json.dumps({"type": "auto_status", "status": st, "on": self.auto,
                                               "age": round(time.monotonic() - self.auto_status_t, 1)}))
                 if self.auto and st.get("state") == "done" and self.auto_status_t > self.auto_on_t + 0.1:
-                    await self.auto_off(ws, "自動駕駛時間到，已停車")
+                    lap = {"start": "繞一圈回到出發點，已停車。車頭轉回出發方向後按「建圖圈完成」",
+                           "contact": "回到開始貼牆的地方（繞了一圈），已停車。手動開回出發點後按「建圖圈完成」"}
+                    await self.auto_off(ws, lap.get(st.get("lap"), "自動駕駛時間到，已停車"))
             except ConnectionResetError:
                 pass
 

@@ -48,6 +48,34 @@ class WallConfig:
     max_w: float = 0.35
 
 
+class LapDetector:
+    """沿牆繞回來了沒（165）。兩個基準點：出發點（地圖原點）、第一次貼上牆的地方。
+    基準點之後走超過 min_m、又回到 near_m 內就算一圈。出發點在房間中間時沿牆不會經過，靠第二個基準點停。"""
+
+    def __init__(self, min_m: float = 6.0, near_m: float = 0.5, jump_m: float = 0.3):
+        self.min_m, self.near_m, self.jump_m = min_m, near_m, jump_m     # 沒有量測依據
+        self.reset()
+
+    def reset(self) -> None:
+        self.travelled, self.last = 0.0, None
+        self.contact = None         # (x, y, 當時已走距離)
+
+    def update(self, xy, on_wall: bool) -> str | None:
+        """自動駕駛行駛中呼叫。回傳 "start"（回到出發點）、"contact"（回到開始貼牆處）或 None。"""
+        if self.last is not None:
+            step = math.dist(xy, self.last)
+            if step < self.jump_m:          # 停下手動開走、位姿修正的跳動不算路程
+                self.travelled += step
+        self.last = xy
+        if on_wall and self.contact is None:
+            self.contact = (xy[0], xy[1], self.travelled)
+        if self.travelled >= self.min_m and math.hypot(*xy) <= self.near_m:
+            return "start"
+        if self.contact and self.travelled - self.contact[2] >= self.min_m and math.dist(xy, self.contact[:2]) <= self.near_m:
+            return "contact"
+        return None
+
+
 class WallFollower:
     def __init__(self, cfg: WallConfig | None = None):
         self.cfg = cfg or WallConfig()

@@ -290,7 +290,7 @@ class RunGate:
       idle    沒有啟用（遙控網頁沒開、沒按開始、超過 enable_timeout 沒收到）：不發布，讓遙控網頁控制
       running 可以開：發布模型的指令
       stale   啟用中但畫面超過 stale_s 沒更新：發布 0
-      done    這次跑滿 max_run_s：停車，要先關掉再開才會重新開始
+      done    這次跑滿 max_run_s（<= 0 = 不限時，165）或被設成完成：停車，要先關掉再開才會重新開始
     「剛停」= 從 running / stale 變成 idle / done，這時要送一次 0。"""
 
     def __init__(self, enable_timeout: float = 0.5, max_run_s: float = 30.0, stale_s: float = 0.5):
@@ -308,7 +308,9 @@ class RunGate:
         self.frame_t = now
 
     def remaining(self, now: float) -> float | None:
-        return None if self.t_start is None else max(self.max_run_s - (now - self.t_start), 0.0)
+        if self.t_start is None or self.max_run_s <= 0:
+            return None
+        return max(self.max_run_s - (now - self.t_start), 0.0)
 
     def update(self, now: float) -> tuple[str, bool]:
         if not (self.req and now - self.req_t <= self.enable_timeout):
@@ -319,7 +321,7 @@ class RunGate:
         else:
             if self.t_start is None:
                 self.t_start = now
-            if now - self.t_start > self.max_run_s:
+            if self.max_run_s > 0 and now - self.t_start > self.max_run_s:
                 self.done, state = True, "done"
             elif self.frame_t is None or now - self.frame_t > self.stale_s:
                 state = "stale"

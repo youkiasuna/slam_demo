@@ -39,7 +39,7 @@ from std_msgs.msg import Bool, String
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from drive.frontier import best_direction, wrap
-from drive.wall_follow import WallConfig, WallFollower, map_distances
+from drive.wall_follow import LapDetector, WallConfig, WallFollower, map_distances
 from drive.autopilot import PilotConfig, RunGate, SpinPulser, coast, load_pilot  # noqa: E402
 
 
@@ -102,6 +102,9 @@ class AutoDrive(Node):
         self.follow_wall = g("follow_wall") == "left" and self.pilot.depth is not None
         if self.follow_wall:
             self.pilot.wall = WallFollower(WallConfig(target_m=float(g("wall_dist_m"))))
+        elif self.gate.max_run_s <= 0:
+            self.gate.max_run_s = 30.0   # 不限時只給沿牆模式（165）
+        self.lap, self.lap_done = LapDetector(), None
         if g("explore_unknown") or self.follow_wall:
             latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
             self.create_subscription(OccupancyGrid, "/map", self.on_map, latched)
@@ -111,7 +114,7 @@ class AutoDrive(Node):
         self.last_state = "idle"
         self.last_status = -1e9
         self.get_logger().info(f"就緒：等待 /auto_drive/enable（直走 {cfg.v_fwd} m/s、轉彎 {cfg.turn_w} rad/s、"
-                               f"前方 {cfg.approach_m} m 內才照模型轉（0 = 一直照模型）、{cfg.stop_m} m 內不往前、一次最多 {g('max_run_s')} s）")
+                               f"前方 {cfg.approach_m} m 內才照模型轉（0 = 一直照模型）、{cfg.stop_m} m 內不往前、一次最多 {self.gate.max_run_s} s（0 = 不限時））")
 
     def on_image(self, msg: Image) -> None:
         with self.lock:
@@ -155,6 +158,12 @@ class AutoDrive(Node):
         grid = np.asarray(m.data, np.int8).reshape(m.info.height, m.info.width)
         self.pilot.wall_obs = map_distances(grid, (m.info.origin.position.x, m.info.origin.position.y), m.info.resolution,
                                             (tf.translation.x, tf.translation.y), yaw)
+        if self.gate.state == "running" and not self.gate.done:
+            lap = self.lap.update((tf.translation.x, tf.translation.y), self.pilot.wall.found)
+            if lap is not None:     # 165：繞回來了，停車（和時間到一樣，要關掉再開）
+                self.gate.done, self.lap_done = True, lap
+                self.get_logger().info(f"繞完一圈（{lap}），走了 {self.lap.travelled:.1f} m，停車")
+                self.lap.reset()
 
     def publish_cmd(self, v: float, w: float) -> None:
         m = Twist()
@@ -174,6 +183,8 @@ class AutoDrive(Node):
             self.cmd = (self.decision.v, self.decision.w)
         now = time.monotonic()
         state, stopped = self.gate.update(now)
+        if state == "idle":
+            self.lap_done = None
         if state == "running":
             v, w = self.cmd
             if self.frame_stamp is not None and self.decision is not None and self.decision.clearance is not None:
@@ -192,6 +203,7 @@ class AutoDrive(Node):
                   "sent": state == "running", **(self.decision.as_dict() if self.decision else {})}
             if self.pilot.wall is not None:
                 st["wall"] = self.pilot.wall.state
+                st["lap"] = self.lap_done
                 st["wall_left_m"] = None if self.pilot.wall_obs[0] is None else round(self.pilot.wall_obs[0], 2)
             if self.pilot.goal_heading is not None:
                 st["goal_deg"] = round(math.degrees(self.pilot.goal_heading))

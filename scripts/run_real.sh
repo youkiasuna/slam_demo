@@ -17,7 +17,7 @@
 #   GUARD（預設 1；0 = 不用 nav/vio_guard.py，指令直接轉給馬達，見 nav/cmd_passthrough.py，072）
 #   AUTO（預設 0；1 = 同時開自動駕駛 drive/auto_drive.py，從遙控網頁按「開始自動駕駛」，073）。完整模式（143）只在建圖圈能按，
 #     指令走 /cmd_vel_teleop（經過 vio_guard），用它代替搖桿一邊開一邊建圖
-#     AUTO_V（直走速度，預設 0.15 m/s）AUTO_MAX_S（一次最多幾秒，預設 30）AUTO_POLICY（模型，預設 outputs/policy/bc_v2/best.pt）
+#     AUTO_V（直走速度，預設 0.15 m/s）AUTO_MAX_S（一次最多幾秒；沿牆預設 0 = 不限時、繞一圈自動停，其他預設 30）AUTO_POLICY（模型，預設 outputs/policy/bc_v2/best.pt）
 #   REPLAY_BAG（098）：不接硬體，重播實車錄影 <run>/bag 取代 ESP32 與手機；REPLAY_UNTIL 重播到 bag 開始後幾秒、REPLAY_ENTER_AT 播到幾秒時當作按 Enter、REPLAY_CMD_FROM 錄影的遙控 topic
 #   ALLOW_UNKNOWN（097，預設 0：規劃不穿越建圖圈沒看過的區域）GOAL_YAW_TOL（097，預設不設 = 不要求終點朝向；之前 0.15）
 #   RPP_ANG_ACCEL（096，預設 20）：RPP 原地轉的角加速度上限。實車轉得比指令快，2.0 時指令會被量到的角速度一路拉高
@@ -129,7 +129,7 @@ if [[ "$AUTO" == 1 ]]; then
   start auto_drive.log env ROS_DOMAIN_ID="$ROS_DOMAIN_ID" OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE \
     "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python drive/auto_drive.py --ros-args \
     -p cmd_topic:="$([[ "$RECORD_ONLY" == 1 ]] && echo /cmd_vel || echo /cmd_vel_teleop)" \
-    -p car:="${CAR:-$ROOT/hw/car.yaml}" -p v_fwd:="${AUTO_V:-0.15}" -p max_run_s:="${AUTO_MAX_S:-30.0}" \
+    -p car:="${CAR:-$ROOT/hw/car.yaml}" -p v_fwd:="${AUTO_V:-0.15}" -p max_run_s:="$(printf %.1f "${AUTO_MAX_S:-$([[ "${AUTO_WALL:-left}" == left ]] && echo 0 || echo 30)}")" \
     -p follow_wall:="${AUTO_WALL:-left}" -p wall_dist_m:="$(printf %.2f "${AUTO_WALL_M:-0.35}")" \
     -p policy_ckpt:="${AUTO_POLICY:-outputs/policy/bc_v2/best.pt}"
   for _ in $(seq 1 60); do grep -q "就緒" "$RUN/auto_drive.log" 2>/dev/null && break; sleep 1; done

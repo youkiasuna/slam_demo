@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from drive.wall_follow import WallFollower, map_distances  # noqa: E402
+from drive.wall_follow import LapDetector, WallFollower, map_distances  # noqa: E402
 
 
 def test_map_distances_in_car_frame():
@@ -28,3 +28,34 @@ def test_keeps_wall_on_left():
     assert f.command(1.0, 2.0, 0.55, None)[1] > 0                      # 太遠：往左偏
     assert f.command(1.0, 2.0, None, None)[1] > 0                      # 牆沒了：往左繞
     assert f.command(1.0, 0.3, None, None)[1] == 0                     # 左前方有東西：不往左
+
+
+def _drive(lap, pts, on_wall=True):
+    """沿折線每 0.1 m 餵一次，回傳第一次的結果和位置。"""
+    for a, b in zip(pts, pts[1:]):
+        n = max(int(math.dist(a, b) / 0.1), 1)
+        for i in range(n):
+            xy = (a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n)
+            r = lap.update(xy, on_wall)
+            if r:
+                return r, xy
+    return None, None
+
+
+def test_lap_back_to_start():
+    r, xy = _drive(LapDetector(), [(0, 0), (3, 0), (3, 2), (0, 2), (0, 0)], on_wall=False)
+    assert r == "start" and math.hypot(*xy) <= 0.5
+
+
+def test_lap_back_to_wall_contact_when_start_is_in_the_middle():
+    lap = LapDetector()
+    assert _drive(lap, [(0, 0), (2, 0)], on_wall=False) == (None, None)
+    r, xy = _drive(lap, [(2, 0), (2, 2), (-2, 2), (-2, -2), (2, -2), (2, 0)])
+    assert r == "contact" and math.dist(xy, (2, 0)) <= 0.5
+
+
+def test_manual_move_is_not_distance():
+    lap = LapDetector()
+    lap.update((0, 0), False)
+    lap.update((10, 0), False)
+    assert lap.travelled == 0
