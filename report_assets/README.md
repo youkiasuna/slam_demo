@@ -106,6 +106,18 @@
 - 是網頁啟動的預設組合（地板視覺里程開）。只畫主要連線：relocalizer、live_depth_node 的部分輸入寫在方框裡，沒有另外拉線。
 - 看畫面自動駕駛只在建圖圈能用（和只錄影模式）。
 
+## 8_models：模型與狀態圖
+
+| 檔名 | 內容 |
+| --- | --- |
+| arch_depth.png、arch_policy.png | 深度蒸餾、看畫面自動駕駛的架構圖 |
+| train_depth.png、train_policy.png | 兩個模型的訓練結果（`outputs/distill/student_real`、`outputs/policy/bc_v2`、紀錄 016、083） |
+| state_flow.png | 操作流程的狀態圖（`run_real.sh`） |
+| state_guard.png | 安全監控 `vio_guard` 的狀態圖 |
+| state_autopilot.png | 自動駕駛開關的狀態圖（`drive/autopilot.py`） |
+
+用 [tools/make_model_diagrams.py](../tools/make_model_diagrams.py) 畫（151）。
+
 ## 缺的圖
 
 | 缺什麼 | 怎麼產生 |
