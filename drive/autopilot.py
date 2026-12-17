@@ -201,11 +201,16 @@ class AutoPilot:
 
     def reset(self) -> None:
         self.smoother.reset()
+        if self.wall is not None:
+            self.wall.reset()
         self.block_side = None
         self.turn_side = None
         self.stuck.reset()
         self.escape_until = -1e9
         self.last_forward = False
+
+    wall = None          # 164：WallFollower（沿左牆走）；有它時模型判斷、接近距離、往未知偏都不用
+    wall_obs = (None, None)   # (地圖上左邊距離, 地圖上前方距離)
 
     goal_heading: float | None = None   # 146：想去的方向相對車頭（rad，正 = 左）；None = 不偏，照舊直走
 
@@ -265,7 +270,9 @@ class AutoPilot:
             t2 = time.perf_counter()
             ab = self.floor.update(floor_fit(d, self.geo))
             cl = clearance(apply_floor_fit(d, *ab), self.geo, 1.0)
-            if self.cfg.approach_m > 0:
+            if self.wall is not None:
+                v, w = self.wall.command(cl.center, cl.left, *self.wall_obs)
+            elif self.cfg.approach_m > 0:
                 v, w, held = self.approach(v, w, cls, cl)
             v, w, blocked = self.guard(v, w, cl)
             ms["depth"] = 1000 * (t2 - t1)

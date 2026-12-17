@@ -130,6 +130,7 @@ if [[ "$AUTO" == 1 ]]; then
     "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python drive/auto_drive.py --ros-args \
     -p cmd_topic:="$([[ "$RECORD_ONLY" == 1 ]] && echo /cmd_vel || echo /cmd_vel_teleop)" \
     -p car:="${CAR:-$ROOT/hw/car.yaml}" -p v_fwd:="${AUTO_V:-0.15}" -p max_run_s:="${AUTO_MAX_S:-30.0}" \
+    -p follow_wall:="${AUTO_WALL:-left}" -p wall_dist_m:="$(printf %.2f "${AUTO_WALL_M:-0.35}")" \
     -p policy_ckpt:="${AUTO_POLICY:-outputs/policy/bc_v2/best.pt}"
   for _ in $(seq 1 60); do grep -q "就緒" "$RUN/auto_drive.log" 2>/dev/null && break; sleep 1; done
   if grep -q "就緒" "$RUN/auto_drive.log"; then

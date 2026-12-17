@@ -39,6 +39,7 @@ from std_msgs.msg import Bool, String
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from drive.frontier import best_direction, wrap
+from drive.wall_follow import WallConfig, WallFollower, map_distances
 from drive.autopilot import PilotConfig, RunGate, SpinPulser, coast, load_pilot  # noqa: E402
 
 
@@ -96,12 +97,17 @@ class AutoDrive(Node):
         self.create_subscription(Bool, "/auto_drive/enable", self.on_enable, 10)
         self.create_timer(1.0 / float(g("rate_hz")), self.tick)
         self.grid, self.pose, self.goal_dir = None, None, None
-        if g("explore_unknown"):
+        p("follow_wall", "none")   # 164："left" = 沿左牆走（run_real 實車預設）；"none" = 原本模型 + 往未知偏
+        p("wall_dist_m", 0.35)
+        self.follow_wall = g("follow_wall") == "left" and self.pilot.depth is not None
+        if self.follow_wall:
+            self.pilot.wall = WallFollower(WallConfig(target_m=float(g("wall_dist_m"))))
+        if g("explore_unknown") or self.follow_wall:
             latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
             self.create_subscription(OccupancyGrid, "/map", self.on_map, latched)
             self.tf_buffer = Buffer()
             self.tf_listener = TransformListener(self.tf_buffer, self)
-            self.create_timer(0.5, self.update_goal)
+            self.create_timer(0.1 if self.follow_wall else 0.5, self.update_wall if self.follow_wall else self.update_goal)
         self.last_state = "idle"
         self.last_status = -1e9
         self.get_logger().info(f"就緒：等待 /auto_drive/enable（直走 {cfg.v_fwd} m/s、轉彎 {cfg.turn_w} rad/s、"
@@ -134,6 +140,21 @@ class AutoDrive(Node):
                                        (tf.translation.x, tf.translation.y), yaw, self.goal_dir)
         if self.goal_dir is not None:
             self.pilot.goal_heading = wrap(self.goal_dir - yaw)
+
+    def update_wall(self) -> None:
+        """沿左牆：地圖上左邊 / 前方多遠（沒有地圖或位姿時給 None，只靠深度）。"""
+        self.pilot.wall_obs = (None, None)
+        if self.grid is None:
+            return
+        try:
+            tf = self.tf_buffer.lookup_transform("map", "base_link", Time()).transform
+        except TransformException:
+            return
+        q, m = tf.rotation, self.grid
+        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        grid = np.asarray(m.data, np.int8).reshape(m.info.height, m.info.width)
+        self.pilot.wall_obs = map_distances(grid, (m.info.origin.position.x, m.info.origin.position.y), m.info.resolution,
+                                            (tf.translation.x, tf.translation.y), yaw)
 
     def publish_cmd(self, v: float, w: float) -> None:
         m = Twist()
@@ -169,6 +190,9 @@ class AutoDrive(Node):
             self.last_status = now
             st = {"state": state, "remaining_s": None if self.gate.remaining(now) is None else round(self.gate.remaining(now), 1),
                   "sent": state == "running", **(self.decision.as_dict() if self.decision else {})}
+            if self.pilot.wall is not None:
+                st["wall"] = self.pilot.wall.state
+                st["wall_left_m"] = None if self.pilot.wall_obs[0] is None else round(self.pilot.wall_obs[0], 2)
             if self.pilot.goal_heading is not None:
                 st["goal_deg"] = round(math.degrees(self.pilot.goal_heading))
             self.status_pub.publish(String(data=json.dumps(st, ensure_ascii=False)))
