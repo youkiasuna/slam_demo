@@ -322,8 +322,11 @@ class LiveMapper(Node):
         # 地圖包（099）：map_save = 凍結時把 log-odds 存到這個 .npz；map_load = 開機讀入、直接凍結（不跑建圖圈、不記錄）
         self.map_save = self.declare_parameter("map_save", "").value
         self.map_load = self.declare_parameter("map_load", "").value
+        scan_save = self.declare_parameter("scan_save", "").value   # 140：載入地圖後補掃，凍結時另存到這裡（不覆蓋 map_load）
+        self.scan_save = ""
         if self.map_load:
             self.load_map_package(self.map_load)
+        self.scan_save = scan_save   # 載入時的那次凍結不存
 
     def on_info(self, msg: CameraInfo) -> None:
         if self.intrinsics is None:
@@ -640,6 +643,9 @@ class LiveMapper(Node):
         self.mapper.frames = int(z["frames"])
         self.record, self.recording = [], False
         self.anchored = False   # 開機定位（vio_guard start_unanchored）錨定前位姿是假的，不整合
+        # 140：載入的地圖當第一份快照。沒有它時，還沒整合任何深度就 VIO 失效會回滾成空白（張數歸零，
+        # 這時另存的補掃地圖 frames=0，下次載入不會發布 /map）
+        self.history.maybe_snapshot(self.mapper, -math.inf, 0)
         self.get_logger().info(f"載入地圖包 {path}（{self.mapper.frames} 張深度建成），直接凍結")
         self.on_freeze(SetBool.Request(data=True), SetBool.Response())
 
@@ -650,8 +656,9 @@ class LiveMapper(Node):
 
     def on_freeze(self, request, response):
         response.success = True
-        if request.data and self.map_save and not self.map_load:
-            self.save_map_package(self.map_save)
+        target = self.scan_save if self.map_load else self.map_save
+        if request.data and target:
+            self.save_map_package(target)
         if request.data and self.scan_mode:
             # 掃描比對的參考：只用建圖圈的 occupied 格（導航中補畫的格子不算，見檔頭）
             p = self.mapper.params

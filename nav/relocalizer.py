@@ -731,6 +731,7 @@ class Relocalizer(Node):
         self.boot_unanchored = True
         self.boot_localizing = True     # 載入後還沒錨定過（第一次恢復之後也算，直到發布第一個錨點）
         self.get_logger().info(f"載入地圖包 {path}：關鍵幀 {len(self.keyframes)} 個，定位模式，等開機恢復觸發全域重新定位")
+        self.publish_lap_path()   # 140：載入地圖後的自動補掃靠這條路線限制範圍
 
     def publish_lap_path(self) -> None:
         path = PathMsg()

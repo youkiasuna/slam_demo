@@ -1311,3 +1311,17 @@ def test_lap_region_mask_keeps_inside_and_near_path():
     assert cell(4.8, 1.0)          # 圈外 0.8 m
     assert not cell(5.5, 1.0)      # 圈外 1.5 m
     assert not cell(2.0, 3.6)
+
+
+def test_loaded_map_survives_rollback():
+    """140：載入地圖包時留的快照（時間 -inf）讓 VIO 失效回滾不會把載入的地圖清掉。"""
+    from nav.live_mapper import GridSpec, MapHistory, MapperParams, OccupancyMapper
+
+    mapper = OccupancyMapper(GridSpec(0.05, (-1.0, -1.0), (40, 40)), MapperParams())
+    mapper.logodds[:], mapper.frames = -1.0, 2824
+    history = MapHistory(10.0)
+    history.maybe_snapshot(mapper, -math.inf, 0)
+    history.maybe_snapshot(mapper, 100.0, 0)
+    mapper.logodds[:], mapper.frames = 5.0, 3000
+    history.rollback(mapper, [], 50.0, (100.0, 100.0, 80.0, 60.0), 0.1)
+    assert mapper.frames == 2824 and (mapper.logodds == -1.0).all()

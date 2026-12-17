@@ -27,7 +27,8 @@ sys.path.insert(0, str(ROOT))
 MAPS = ROOT / "outputs" / "maps"
 PHASES = {None: "啟動中：等手機連上", "starting": "啟動中：等手機連上", "mapping": "建圖：到遙控網頁開車", "loop_closing": "迴環修正中", "nav_starting": "啟動導航中",
           "review": "確認地圖：到遙控網頁", "exploring": "自動補掃中", "boot_localizing": "認位置：到遙控網頁慢慢開、轉彎",
-          "navigating": "可以導航：到遙控網頁點目標"}
+          "navigating": "可以導航：到遙控網頁點目標",
+          "navigating_loaded": "可以導航：到遙控網頁點目標，或按自動補掃"}
 NAME_RE = re.compile(r"[A-Za-z0-9_\-]{1,40}")
 
 
@@ -72,7 +73,10 @@ def start_env(mode: str, name: str, esp32_ip: str, maps: dict[str, Path], root: 
     elif mode == "load":
         if name not in maps:
             raise ValueError("沒有這張地圖")
-        env.update(MAP_LOAD=str(maps[name]), RUN_NAME=f"nav_{name}")
+        stamp = datetime.datetime.now().strftime("%m%d_%H%M%S")
+        base = re.sub(r"_scan_\d{4}_\d{6}$", "", name)
+        env.update(MAP_LOAD=str(maps[name]), RUN_NAME=f"nav_{name}",
+                   MAP_SCAN_SAVE=str(root / "outputs" / "maps" / f"{base}_scan_{stamp}"))   # 補掃過才會產生
     else:
         raise ValueError("mode 要是 new 或 load")
     return env

@@ -133,7 +133,7 @@ class TeleopWeb:
     def cancel_nav(self, now: float) -> bool:
         """取消 Nav2 的所有目標（goal_id 全 0、時間 0 = 全部）；Nav2 沒開時什麼都不做。"""
         # 自動補掃中只取消目標沒有用（探索會接著送下一個、原地轉也不是 Nav2 目標），要另外叫 run_real 結束探索
-        if self.dashboard is not None and self.dashboard.phase in ("exploring", "review"):   # review：剛按補掃、階段還沒更新
+        if self.dashboard is not None and self.dashboard.phase in ("exploring", "review", "navigating_loaded"):   # 後兩個：剛按補掃、階段還沒更新
             self.dashboard.command("stop_explore")
         if now - self.last_cancel < self.CANCEL_EVERY_S or not self.cancel_cli.service_is_ready():
             return False

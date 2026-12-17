@@ -306,7 +306,8 @@ function showNav(m) {
   $("nGuard").className = m.guard && m.guard !== "ok" ? "bad" : "";
   $("nPose").textContent = m.pose ? `${m.pose[0].toFixed(2)}, ${m.pose[1].toFixed(2)}，${(m.pose[2] * 180 / Math.PI).toFixed(0)}°` : "—（還沒有 map → base_link）";
   $("finishLap").classList.toggle("hidden", m.phase !== "mapping");
-  $("reviewRow").classList.toggle("hidden", m.phase !== "review");
+  $("reviewRow").classList.toggle("hidden", m.phase !== "review" && m.phase !== "navigating_loaded");
+  $("confirmMap").classList.toggle("hidden", m.phase === "navigating_loaded");
   if (m.goal) {
     const rest = m.remaining_m != null ? `，路線剩 ${m.remaining_m.toFixed(1)} m` : "";
     $("nGoal").textContent = `(${m.goal[0].toFixed(2)}, ${m.goal[1].toFixed(2)})：${m.goal_status || "等待 Nav2"}${rest}`;

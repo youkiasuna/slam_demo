@@ -32,6 +32,10 @@ def test_start_env_validates_input(tmp_path):
     maps = find_maps(tmp_path)
     env = start_env("load", "room", "192.168.1.5", maps, tmp_path)
     assert env["MAP_LOAD"] == str(a) and env["APP_FLOW"] == "1" and "MAP_SAVE" not in env
+    assert env["MAP_SCAN_SAVE"].startswith(str(tmp_path / "outputs/maps/room_scan_"))   # 補掃結果另存，不覆蓋
+    again = Path(env["MAP_SCAN_SAVE"]).name                                             # 再載入補掃過的圖，名稱不會越接越長
+    env2 = start_env("load", again, "192.168.1.5", {again: a}, tmp_path)
+    assert Path(env2["MAP_SCAN_SAVE"]).name.count("_scan_") == 1
     assert start_env("new", "lab2", "192.168.1.5", maps, tmp_path)["MAP_SAVE"].endswith("outputs/maps/lab2")
     for mode, name, ip in (("new", "../x", "192.168.1.5"), ("new", "room", "192.168.1.5"), ("load", "nope", "192.168.1.5"),
                            ("new", "lab2", "a.b; rm"), ("other", "lab2", "192.168.1.5")):

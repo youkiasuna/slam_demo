@@ -25,6 +25,7 @@ PHASE_NAMES = {
     "exploring": "自動補掃：車子會自己開（按停車或推搖桿結束補掃）",
     "review": "確認地圖：看下面的地圖，需要就「自動補掃」，沒問題按「完成地圖」",
     "navigating": "導航：在地圖上點目標",
+    "navigating_loaded": "導航：在地圖上點目標；地圖有缺可按「自動補掃」",
 }
 COMMANDS = {"finish_lap", "explore", "stop_explore", "confirm_map"}
 
@@ -61,7 +62,7 @@ def goal_yaw(robot_xy: tuple[float, float] | None, goal_xy: tuple[float, float])
 
 
 GOAL_STATUS = {1: "已接受", 2: "前往中", 3: "取消中", 4: "已到達", 5: "已取消", 6: "失敗（Nav2 中止）"}
-GOAL_PHASES = (None, "navigating")   # 這些流程階段才收目標（None：沒有流程狀態，例如模擬）
+GOAL_PHASES = (None, "navigating", "navigating_loaded")   # 這些流程階段才收目標（None：沒有流程狀態，例如模擬）
 
 
 def goal_allowed(phase: str | None) -> bool:

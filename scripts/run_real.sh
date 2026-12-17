@@ -27,6 +27,7 @@
 #     補起來的格子鎖進地圖（MAP_SAVE 時也重存 map.npz）再開始導航；EXPLORE_SPIN_RATE（預設 0.25 rad/s 指令）EXPLORE_MAX_VIEWS（預設 4）EXPLORE_VIEW_CLEAR（視點離障礙 / 未知，預設 0.5 m）
 #     EXPLORE_BUDGET_S（預設 300）
 #   STOP_FRONT_M（122，預設不設 = 模擬的車頭外 3 cm）：碰撞監控前進停止區改成車頭外這麼多公尺（例如 0.15）
+#   MAP_SCAN_SAVE=<目錄>（140）：MAP_LOAD 時自動補掃的結果另存成這個地圖包
 #   LOOP_MAX_FRAC（138，預設不設 = relocalizer 的 0.06）迴環修正上限佔建圖圈長度的比例
 #   APP_FLOW（預設 0；1 = 網頁流程：建圖圈完成後停在「確認地圖」，網頁按自動補掃 / 完成地圖；hw/launcher.py 用）
 #   MAP_SAVE=<目錄>（100）：建圖圈結束時存地圖包（keyframes.pkl + map.npz，099）
@@ -190,7 +191,8 @@ start mapper.log python nav/live_mapper.py --ros-args -p use_sim_time:=false -p 
   -p freeze_mode:=known -p scan_match:="$SCAN_MATCH" -p map_write:="$MAP_WRITE" -p scan_nav_layer:="$NAV_LAYER" \
   -p depth_dump:="$RUN/nav_depth.npz" -p lap_dump:="$RUN/lap_records.npz" -p max_range:="${MAP_MAX_RANGE:-1.5}" \
   -p origin_xy:="$MAP_ORIGIN" -p size_xy:="[$MAP_CELLS, $MAP_CELLS]" \
-  ${MAP_SAVE:+-p map_save:="$MAP_SAVE/map.npz"} ${MAP_LOAD:+-p map_load:="$MAP_LOAD/map.npz"}
+  ${MAP_SAVE:+-p map_save:="$MAP_SAVE/map.npz"} ${MAP_LOAD:+-p map_load:="$MAP_LOAD/map.npz"} \
+  ${MAP_SCAN_SAVE:+-p scan_save:="$MAP_SCAN_SAVE/map.npz"}
 if [[ "$RELOC" == 1 ]]; then
   start reloc.log env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE \
     "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python nav/relocalizer.py --ros-args -p use_sim_time:=false -p recovery_motion:="${RECOVERY_MOTION:-manual}" \
@@ -327,6 +329,8 @@ explore_stopped() {   # 最後一次「自動補掃」之後有沒有按過停�
 run_explore() {
   # 補死角（102）：只走已知空地（探索時 allow_unknown false，結束改回原值）、到視點原地慢轉一圈；VIO 恢復中會等
   echo exploring > "$RUN/phase"
+  # 140：載入地圖後補掃的結果另存一份地圖包（map.npz 由 live_mapper 凍結時寫，關鍵幀沿用原本的）
+  if [[ -n "$MAP_LOAD" && -n "${MAP_SCAN_SAVE:-}" ]]; then mkdir -p "$MAP_SCAN_SAVE"; cp "$MAP_LOAD/keyframes.pkl" "$MAP_SCAN_SAVE/keyframes.pkl"; fi
   echo "探索建圖圈沒看到的地方（最多 ${EXPLORE_MAX_VIEWS:-4} 個視點、${EXPLORE_BUDGET_S:-300} s）：車子會自己開，要有人看著，急停直接切馬達電源"
   # 130+：背景執行，遙控網頁按停車 / 推搖桿送 stop_explore 時結束探索並取消目前的 Nav2 目標（只取消目標的話探索會接著送下一個）
   setsid timeout -k 10 $(( ${EXPLORE_BUDGET_S:-300} * 3 + 60 )) python nav/explore.py --wall-time --out "$RUN/explore.json" \
@@ -370,6 +374,19 @@ echo "導航：在遙控網頁的地圖上點目標（101），或在 RViz 用 2
 setsid python nav/goal_marker.py --out "$RUN/goals_log.json" --wall-time &   # 輸出照舊印在終端機
 GOAL_PID=$!; PIDS+=("$GOAL_PID")   # 139：納入 cleanup，收到 TERM 時一起結束
 trap 'kill -INT "$GOAL_PID" 2>/dev/null' INT
+if [[ "${APP_FLOW:-0}" == 1 && -n "$MAP_LOAD" ]]; then
+  # 140：載入的地圖也能在網頁按「自動補掃」；平常照樣點目標導航
+  seen_explore=$(app_commands explore)
+  echo navigating_loaded > "$RUN/phase"
+  while kill -0 "$GOAL_PID" 2>/dev/null; do
+    if (( $(app_commands explore) > seen_explore )); then
+      run_explore
+      seen_explore=$(app_commands explore)
+      echo navigating_loaded > "$RUN/phase"
+    fi
+    sleep 1
+  done
+fi
 wait "$GOAL_PID"; wait "$GOAL_PID" 2>/dev/null || true
 trap - INT
 echo "結束，輸出在 $RUN"
