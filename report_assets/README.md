@@ -59,6 +59,8 @@
 | --- | --- | --- | --- |
 | real_nav_1216.png | 實車 4 個目標：地圖上的估計軌跡、目標、中止位置 | 12-16 `nav1216`、`nav1216d`（128），[tools/plot_real_nav.py](../tools/plot_real_nav.py)（153） | 實車結果 |
 
+real_failures.png（155，[tools/plot_failure_cases.py](../tools/plot_failure_cases.py)）是四種實車失敗：導航中止、相機斷線後位置發散、無線停頓、開機定位慢或沒通過。建議放在限制與問題分析。
+
 軌跡是系統自己估的位置，沒有真值；回出發點那次實量差 15 cm、車頭偏約 90°（128）。
 
 ## 4_sim_screens：模擬畫面
