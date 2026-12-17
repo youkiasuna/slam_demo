@@ -542,6 +542,9 @@ class Relocalizer(Node):
         p("keyframe_warmup_s", 10.0)
         p("anchor_votes", 3)
         p("anchor_window_s", 30.0)     # 全域重新定位只看最近這麼多秒的錨點
+        # 147：載入地圖開機、還沒錨定過時保留久一點（VIO 沒重啟，視角仍在同一個座標系）。12-17 實車 30 s 內湊不到兩個認得出、
+        # 差 45° 的方向，試了 7 分鐘。120 s 沒有量測依據：同一段錄影重播，30 s 第 135 s、120 s 第 128 s 錨定（各一次）
+        p("boot_window_s", 120.0)
         p("view_max_shift_m", 0.15)     # 視角之間 VIO 的 base 位置最多差這麼多（車子沒有平移，見 drifted_views）
         p("chain_min_sessions", 3)      # 連續重啟時，跨幾段 VIO 的單張錨點一致就接受（見 sessions_agree）
         p("chain_max_spread_m", 0.15)
@@ -623,7 +626,7 @@ class Relocalizer(Node):
         self.cfg = {k: g(k) for k in ("keyframe_dist_m", "keyframe_angle_deg", "localize_period_s",
                                       "min_inliers", "max_correction_m", "max_correction_deg", "smoothing",
                                       "consistency_m", "consistency_deg", "budget_base_m", "narrow_budget_base_m", "narrow_window_m", "large_corr_m", "large_corr_min_inliers", "budget_per_m", "fresh_budget_per_m", "fresh_window_m",
-                                      "keyframe_warmup_s", "global_period_s", "mv_relax_s", "anchor_votes", "anchor_window_s", "view_max_shift_m", "chain_min_sessions", "chain_max_spread_m", "chain_view_min_inliers", "chain_fallback_s", "fallback_views", "view_min_inliers", "mv_min_inliers",
+                                      "keyframe_warmup_s", "global_period_s", "mv_relax_s", "anchor_votes", "anchor_window_s", "boot_window_s", "view_max_shift_m", "chain_min_sessions", "chain_max_spread_m", "chain_view_min_inliers", "chain_fallback_s", "fallback_views", "view_min_inliers", "mv_min_inliers",
                                       "scan_anchor", "scan_min_points", "scan_confirm_ratio", "scan_confirm_m", "scan_confirm_deg",
                                       "scan_reject_ratio", "scan_max_sigma_m", "scan_doubt_m", "scan_recover_shift_m", "scan_recover_deg",
                                       "scan_recover_min_drop", "scan_recover_n", "scan_recover_frames", "keyframe_dump", "map_save", "map_load", "scan_recover_min_points", "scan_recover_ratio",
@@ -926,7 +929,7 @@ class Relocalizer(Node):
                 res = self.solve_views(self.views, t_odom_cam, stamp, t_now, self.heading.predict(cam_heading(t_odom_cam)))
                 if res == "發布錨點":
                     return "發布錨點（接續前用全部視角）"
-        enough_views = sum(v[5] for v in self.views if t_now - v[0] <= self.cfg["anchor_window_s"]) >= self.cfg["mv_min_inliers"]
+        enough_views = sum(v[5] for v in self.views if t_now - v[0] <= self.view_window_s()) >= self.cfg["mv_min_inliers"]
         if not self.keyframes or (stuck and not enough_views and self.fallback_pose is not None):
             # 建圖圈開頭（關鍵幀暖機中，或只有起點關鍵幀、離起點已遠）就失效：沒有東西可以比對，只能用失效前的位姿接續，否則會一直重啟
             # （b1_cam2：純相機第 15 秒失效，之後 120 s 一次重啟了 13 次）。誤差約為最後 rollback_s 秒內走的距離。
@@ -1001,7 +1004,7 @@ class Relocalizer(Node):
             return "單張錨點不合理"
         anchor4 = se3(rot_z(yaw_of(anchor[:3, :3])), (anchor[0, 3], anchor[1, 3], 0.0))
         now = stamp.sec + stamp.nanosec * 1e-9
-        self.views = [v for v in self.views if now - v[0] <= self.cfg["anchor_window_s"]]
+        self.views = [v for v in self.views if now - v[0] <= self.view_window_s()]
         base_xy = (t_odom_cam @ np.linalg.inv(self.t_base_cam) if self.t_base_cam is not None else t_odom_cam)[:2, 3]
         drop = [] if self.manual else drifted_views([v[6] for v in self.views], base_xy, self.cfg["view_max_shift_m"])
         if drop:
@@ -1188,6 +1191,10 @@ class Relocalizer(Node):
         med = np.median(xy, axis=0)
         close = np.linalg.norm(xy - med, axis=1) <= 0.15
         return med if close.sum() >= 3 else None
+
+    def view_window_s(self) -> float:
+        """全域重新定位的視角保留幾秒：載入地圖後第一次錨定前用 boot_window_s。"""
+        return self.cfg["boot_window_s" if getattr(self, "boot_localizing", False) else "anchor_window_s"]
 
     def publish_anchor(self, xy, yaw: float, stamp, narrow: bool = False, nav_kf: bool = False) -> None:
         """nav_kf：導航中、方向差足夠的多視角錨點，錨定後馬上補存導航關鍵幀。原本要等「小而一致的修正被接受」，

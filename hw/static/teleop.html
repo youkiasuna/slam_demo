@@ -84,6 +84,10 @@
     <button id="stop">停車</button>
   </div>
 </div>
+<div class="card hidden" id="locateCard">
+  <button id="locate" class="go">自動認位置</button>
+  <p class="muted">車子一下一下原地轉，轉到認得出位置就停（最多 150 秒）。先清空車子四周；推搖桿、按停車、切分頁或關掉網頁會立刻停。</p>
+</div>
 <div class="card hidden" id="autoCard">
   <button id="auto" class="go">開始自動駕駛</button>
   <p class="muted">車子照模型的判斷開（一次有時間上限，預設 30 秒；前方太近時不會往前）。推搖桿、按鍵盤、按停車、切到別的分頁或關掉網頁都會立刻停止自動駕駛。</p>
@@ -140,6 +144,8 @@ function connect() {
       alert(`另一台裝置（${m.active}）正在開車，同時只給一台開`);
     } else if (m.type === "info") {
       $("sInfo").textContent = m.text;
+    } else if (m.type === "locate_state") {
+      showLocate(m.on);
     } else if (m.type === "auto_state") {
       showAuto(m.on);
     } else if (m.type === "auto_status") {
@@ -154,6 +160,12 @@ function connect() {
   };
 }
 
+let locating = false;
+function showLocate(on) {
+  locating = on;
+  $("locate").textContent = on ? "停止認位置" : "自動認位置";
+  $("locate").className = on ? "" : "go";
+}
 function showAuto(on) {
   autoOn = on;
   $("auto").textContent = on ? "停止自動駕駛" : "開始自動駕駛";
@@ -307,6 +319,8 @@ function showNav(m) {
   $("nGuard").className = m.guard && m.guard !== "ok" ? "bad" : "";
   $("nPose").textContent = m.pose ? `${m.pose[0].toFixed(2)}, ${m.pose[1].toFixed(2)}，${(m.pose[2] * 180 / Math.PI).toFixed(0)}°` : "—（還沒有 map → base_link）";
   $("finishLap").classList.toggle("hidden", m.phase !== "mapping");
+  $("locateCard").classList.toggle("hidden", m.phase !== "boot_localizing");
+  if (m.phase !== "boot_localizing" && locating) showLocate(false);
   $("reviewRow").classList.toggle("hidden", m.phase !== "review" && m.phase !== "navigating_loaded");
   $("confirmMap").classList.toggle("hidden", m.phase === "navigating_loaded");
   if (m.goal) {
@@ -380,6 +394,14 @@ function twoTap(id, warn, action) {
 }
 twoTap("finishLap", () => laps < lapsTarget ? `目前 ${laps} 圈，建議 ${lapsTarget} 圈。停回出發點了嗎？` : "停回出發點、朝出發方向了嗎？",
        () => send({ type: "app_cmd", cmd: "finish_lap" }));
+const askLocate = () => {
+  const b = $("locate");
+  if (locating) { send({ type: "locate", on: false }); return; }
+  if (b.dataset.armed) { delete b.dataset.armed; b.textContent = "自動認位置"; send({ type: "locate", on: true }); return; }
+  b.dataset.armed = "1"; b.textContent = "車子會原地轉，四周清空了嗎（再按一次確定）";
+  setTimeout(() => { if (b.dataset.armed) { delete b.dataset.armed; b.textContent = "自動認位置"; } }, 6000);
+};
+$("locate").onclick = askLocate;
 twoTap("exploreBtn", "車子會自己開，清空周圍、人跟著；停車鍵可結束", () => send({ type: "app_cmd", cmd: "explore" }));
 twoTap("confirmMap", "存檔並進入導航？", () => send({ type: "app_cmd", cmd: "confirm_map" }));
 connect();

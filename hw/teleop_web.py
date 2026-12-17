@@ -58,6 +58,31 @@ class DriveState:
         return self.v, self.w
 
 
+class Locator:
+    """開機定位的自動原地轉（147）：轉一小段、停著讓 relocalizer 認畫面，重複；超過 LIMIT_S 自己停。
+    秒數和角速度沒有量測依據（角速度在 vio_guard manual 恢復的 0.5 rad/s 上限內）。"""
+    W, TURN_S, PAUSE_S, LIMIT_S = 0.4, 1.5, 4.0, 150.0
+
+    def __init__(self):
+        self.t0 = None
+
+    def start(self, now: float) -> None:
+        self.t0 = now
+
+    def stop(self) -> None:
+        self.t0 = None
+
+    @property
+    def on(self) -> bool:
+        return self.t0 is not None
+
+    def turn(self, now: float) -> float | None:
+        """現在要送的角速度（停著看的時候是 0）；沒開或時間到回傳 None。"""
+        if self.t0 is None or now - self.t0 >= self.LIMIT_S:
+            return None
+        return self.W if (now - self.t0) % (self.TURN_S + self.PAUSE_S) < self.TURN_S else 0.0
+
+
 class TeleopWeb:
     QUIET_AFTER_S = 1.0     # 指令歸零後再送這麼久的 0（確保停車），之後不發布，不跟 Nav2 搶（072）
     CANCEL_EVERY_S = 1.0    # 取消導航最多每秒一次
@@ -84,6 +109,7 @@ class TeleopWeb:
         self.frame_seq = 0
         if preview_hz > 0:
             node.create_subscription(Image, "/camera/image_raw", self.on_image, 2)
+        self.locator = Locator()            # 開機定位的自動原地轉
         self.auto = False                   # 網頁有沒有按開始自動駕駛
         self.auto_pub = node.create_publisher(Bool, "/auto_drive/enable", 10)
         self.auto_status = None             # 最新的 /auto_drive/status（JSON 字串，rclpy 執行緒寫入）
@@ -109,6 +135,21 @@ class TeleopWeb:
             self.node.get_logger().info(f"自動駕駛：{'開始' if on else '關閉'}")
         self.auto = on
         self.auto_pub.publish(self.Bool(data=on))
+
+    def locate_allowed(self) -> bool:
+        """只有載入地圖、還沒定位到（開機定位階段）能自動原地轉。"""
+        return self.dashboard is not None and self.dashboard.phase == "boot_localizing"
+
+    async def locate_off(self, ws, text: str) -> None:
+        self.locator.stop()
+        self.state.stop()
+        self.publish(time.monotonic(), force=True)
+        if ws is not None:
+            try:
+                await ws.send_str(json.dumps({"type": "locate_state", "on": False}))
+                await ws.send_str(json.dumps({"type": "info", "text": text}))
+            except ConnectionResetError:
+                pass
 
     def auto_allowed(self) -> bool:
         """有流程狀態時只有建圖圈能自動駕駛（143）：導航 / 補掃 / 存檔中它會和 Nav2 搶車。沒有流程狀態（只錄影）照舊。"""
@@ -171,7 +212,12 @@ class TeleopWeb:
                 m = json.loads(msg.data)
                 now = time.monotonic()
                 if m.get("type") == "cmd":
-                    self.state.set(m.get("v", 0.0), m.get("w", 0.0), now)
+                    v, w = m.get("v", 0.0), m.get("w", 0.0)
+                    if self.locator.on:
+                        if not (v or w):        # 放開搖桿時的 0 不打斷自動原地轉
+                            continue
+                        await self.locate_off(ws, "手動接手：自動認位置已停止")
+                    self.state.set(v, w, now)
                     if self.state.v or self.state.w:
                         if self.auto:
                             await self.auto_off(ws, "手動接手：自動駕駛已關閉")
@@ -182,6 +228,8 @@ class TeleopWeb:
                     else:
                         self.manual_driving = False
                 elif m.get("type") == "stop":
+                    if self.locator.on:
+                        await self.locate_off(ws, "已停車：自動認位置已停止")
                     self.state.stop()
                     self.manual_driving = False
                     self.last_active = now          # 再送 QUIET_AFTER_S 秒的 0
@@ -189,6 +237,12 @@ class TeleopWeb:
                         await self.auto_off(ws, "已停車：自動駕駛已關閉")
                     if self.cancel_nav(now):
                         await ws.send_str(json.dumps({"type": "info", "text": "已取消導航目標"}))
+                elif m.get("type") == "locate":
+                    if m.get("on") and self.locate_allowed():
+                        self.locator.start(now)
+                        await ws.send_str(json.dumps({"type": "locate_state", "on": True}))
+                    else:
+                        await self.locate_off(ws, "只有開機定位中能自動認位置" if m.get("on") else "自動認位置已停止")
                 elif m.get("type") == "auto":
                     if m.get("on") and not self.auto_allowed():
                         await self.auto_off(ws, "只有建圖階段能用自動駕駛")
@@ -205,6 +259,7 @@ class TeleopWeb:
         finally:
             if self.active and self.active[0] is ws:
                 self.active = None
+                self.locator.stop()
                 self.state.stop()
                 self.set_auto(False)
                 self.publish(time.monotonic(), force=True)
@@ -227,6 +282,16 @@ class TeleopWeb:
                         await self.active[0].send_str(json.dumps({"type": "auto_state", "on": False}))
                     except ConnectionResetError:
                         pass
+            if self.locator.on:
+                now = time.monotonic()
+                ws = self.active[0] if self.active is not None else None
+                w = self.locator.turn(now)
+                if not self.locate_allowed():   # 定位到了，階段改變
+                    await self.locate_off(ws, "定位完成，停車")
+                elif w is None:
+                    await self.locate_off(ws, f"轉了 {Locator.LIMIT_S:.0f} 秒還沒認出位置：手動開到別的地方再按一次")
+                else:
+                    self.state.set(0.0, w, now)
             self.publish(time.monotonic())
             if self.active is not None:     # 有網頁連著才送（斷線就不送，自動駕駛 0.5 s 後自己停）
                 self.auto_pub.publish(self.Bool(data=self.auto))
