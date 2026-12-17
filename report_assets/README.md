@@ -86,6 +86,8 @@ real_failures.png（155，[tools/plot_failure_cases.py](../tools/plot_failure_ca
 | 09 | 換手機、重新定位 |
 | 10 | 限制與問題分析 |
 
+`11_real_coverage.png`（168，[tools/coverage_curve.py](../tools/coverage_curve.py)）：實車兩輪建圖看過的面積對時間、路徑長。各 1 次、起點與停止條件不同、距離與面積是系統估計，**不能當作兩種做法的優劣結論**。建議章節：實車建圖。
+
 ## 6_more：補拍的圖
 
 | 檔名 | 內容 | 來自 | 建議章節 |
