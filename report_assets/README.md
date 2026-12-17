@@ -106,6 +106,7 @@
 | --- | --- | --- |
 | system_dataflow.png | 實車系統資料流：手機、ESP32、各 ROS 2 節點、控制指令 | 系統架構 |
 | system_slide.png | 簡報用簡化版（16:9）：感測 → 定位 → 建圖 → 導航 → 控制，加安全監控 | 簡報 |
+| system_overview_real.png | 放實際畫面的總覽：手機畫面、DA3 深度、地圖與路線、IMU、馬達指令（12-16 同一時刻，154） | 系統架構（放第一張） |
 | system_workflow.png | 網頁啟動的操作流程：建新地圖或載入舊地圖 → 導航 | 系統架構、系統展示 |
 
 - 用 [tools/make_system_diagrams.py](../tools/make_system_diagrams.py) 畫，內容依 `run_real.sh`、`launcher.py`、`nav.launch.py`（148）。
