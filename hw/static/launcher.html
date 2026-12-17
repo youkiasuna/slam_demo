@@ -60,6 +60,11 @@
       <img id="preview" alt="地圖預覽">
       <button id="loadMap">載入這張地圖</button>
     </div>
+    <div class="full">
+      <h3>看畫面自動避障（不用地圖）</h3>
+      <button id="autoMode">開始這個模式</button>
+      <p class="muted">用之前訓練的模型看鏡頭畫面開，前方太近時不往前。一次最多 30 秒。矮的、側邊的、反光的東西可能看不到。</p>
+    </div>
     <p class="muted full">車子放好、靜止幾秒。自動行駛時鏡頭只看得到前面，人要在旁邊。</p>
   </div>
 </div>
@@ -71,7 +76,7 @@ function showPreview() { $("preview").src = $("maps").value ? `/maps/${encodeURI
 async function refresh() {
   try {
     const s = await (await fetch("/api/status")).json();
-    $("state").textContent = (s.running ? `${s.mode === "new" ? "建新地圖" : "用地圖"}「${s.name}」：` : "") + s.text + (s.replay ? "（重播測試，沒有接車子）" : "");
+    $("state").textContent = (s.running ? `${s.mode === "auto" ? "看畫面自動避障" : `${s.mode === "new" ? "建新地圖" : "用地圖"}「${s.name}」`}：` : "") + s.text + (s.replay ? "（重播測試，沒有接車子）" : "");
     $("links").classList.toggle("hidden", !s.running);
     $("stop").classList.toggle("hidden", !s.running);
     $("startCard").classList.toggle("hidden", s.running);
@@ -103,6 +108,7 @@ async function post(url, body) {
 $("maps").onchange = showPreview;
 $("newMap").onclick = () => post("/api/start", { mode: "new", name: $("name").value.trim(), esp32_ip: $("esp").value.trim() });
 $("loadMap").onclick = () => post("/api/start", { mode: "load", name: $("maps").value, esp32_ip: $("esp").value.trim() });
+$("autoMode").onclick = () => post("/api/start", { mode: "auto", name: "", esp32_ip: $("esp").value.trim() });
 $("stop").onclick = () => { if (confirm("停止這一輪？車子會停下，還沒按「完成地圖」的內容可能不完整。")) post("/api/stop", {}); };   // 這頁是最上層，confirm 不會被擋
 setInterval(refresh, 2000); refresh();
 </script>

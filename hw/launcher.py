@@ -64,7 +64,9 @@ def start_env(mode: str, name: str, esp32_ip: str, maps: dict[str, Path], root: 
         env.update(REPLAY_BAG=replay, REPLAY_CMD_FROM="/cmd_vel_teleop", REAL_DOMAIN_ID="71")
     else:
         env["ESP32_IP"] = str(ipaddress.IPv4Address(esp32_ip))
-    if mode == "new":
+    if mode == "auto":   # 141：看畫面自動駕駛（drive/auto_drive.py），不建地圖、沒有 VIO / Nav2，順便錄影
+        env.update(RECORD_ONLY="1", AUTO="1", RUN_NAME="auto")
+    elif mode == "new":
         if not NAME_RE.fullmatch(name):
             raise ValueError("地圖名稱只能用英文、數字、底線、減號，最多 40 字")
         if (root / "outputs" / "maps" / name / "map.npz").exists():
@@ -78,7 +80,7 @@ def start_env(mode: str, name: str, esp32_ip: str, maps: dict[str, Path], root: 
         env.update(MAP_LOAD=str(maps[name]), RUN_NAME=f"nav_{name}",
                    MAP_SCAN_SAVE=str(root / "outputs" / "maps" / f"{base}_scan_{stamp}"))   # 補掃過才會產生
     else:
-        raise ValueError("mode 要是 new 或 load")
+        raise ValueError("mode 要是 new、load 或 auto")
     return env
 
 
@@ -106,7 +108,9 @@ class Runner:
                                                     stderr=subprocess.STDOUT, start_new_session=True)
         self.procs = [spawn(["bash", "scripts/run_real.sh"], self.log, env),
                       spawn([sys.executable, "hw/teleop_web.py", "--port", str(self.drive_port),
-                             "--host", "127.0.0.1" if self.replay else "0.0.0.0"], logs / f"launcher_teleop_{stamp}.log",
+                             "--host", "127.0.0.1" if self.replay else "0.0.0.0",
+                             # 只錄影模式沒有 vio_guard 轉送，搖桿要直接發 /cmd_vel
+                             *(["--topic", "/cmd_vel"] if mode == "auto" else [])], logs / f"launcher_teleop_{stamp}.log",
                             {**env, "ROS_DOMAIN_ID": extra["REAL_DOMAIN_ID"]})]
         self.mode, self.name = mode, name
         if not self.replay:
@@ -140,8 +144,12 @@ class Runner:
             esp = json.loads((ROOT / "outputs" / "launcher.json").read_text())["esp32_ip"]
         except Exception:
             esp = ""
+        text = PHASES.get(phase, phase)
+        if self.mode == "auto":
+            ready = self.log is not None and self.log.exists() and "錄影中" in self.log.read_text(errors="replace")
+            text = "到下面遙控畫面按「開始自動駕駛」" if ready else "啟動中：手機開「① 手機」連結按開始"
         return {"running": running, "mode": self.mode, "name": self.name, "phase": phase if running else None,
-                "text": PHASES.get(phase, phase) if running else ("已結束" if self.procs else "尚未啟動"), "error": error,
+                "text": text if running else ("已結束" if self.procs else "尚未啟動"), "error": error,
                 "maps": list(find_maps(ROOT)), "esp32_ip": esp, "replay": bool(self.replay), "drive_port": self.drive_port,
                 "default_name": datetime.datetime.now().strftime("map_%m%d_%H%M")}
 
