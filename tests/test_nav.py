@@ -1325,3 +1325,22 @@ def test_loaded_map_survives_rollback():
     mapper.logodds[:], mapper.frames = 5.0, 3000
     history.rollback(mapper, [], 50.0, (100.0, 100.0, 80.0, 60.0), 0.1)
     assert mapper.frames == 2824 and (mapper.logodds == -1.0).all()
+
+
+def test_input_hold_waits_for_stalled_sensors():
+    """145：感測器資料停住時停車等待，回來後再給緩衝時間；停太久就不再等。"""
+    from nav.vio_guard import InputHold
+
+    h = InputHold(stale_s=1.0, grace_s=3.0, max_s=30.0)
+    assert not h.update(0.0)                      # 還沒收過資料：不判斷
+    h.add("imu", 0.0); h.add("cam", 0.0)
+    assert not h.update(0.9)
+    h.add("imu", 2.0)
+    assert h.update(2.0)                          # 只有相機停住也算
+    h.add("imu", 4.0); h.add("cam", 4.0)
+    assert h.update(4.0)
+    h.add("imu", 6.5); h.add("cam", 6.5)
+    assert h.update(6.9)                          # 回來後 3 s 內繼續等
+    h.add("imu", 7.0); h.add("cam", 7.0)
+    assert not h.update(7.1)
+    assert h.update(9.0) and not h.update(40.0)   # 停超過 30 s：交回原本的判定

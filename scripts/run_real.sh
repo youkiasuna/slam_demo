@@ -215,6 +215,7 @@ STALL_ARGS=(); [[ "$FLOOR" == 1 || "$WHEEL" == 1 ]] && STALL_ARGS=(-p stall_topi
 if [[ "${GUARD:-1}" == 1 ]]; then
   start vio_guard.log python nav/vio_guard.py --ros-args -p use_sim_time:=false \
     -p openvins_match:="config_path:=$RUN/openvins/estimator_config.yaml" -p recovery_motion:="${RECOVERY_MOTION:-manual}" \
+    -p input_topics:="/imu/data,/camera/camera_info" \
     -p startup_gap_m:="${STARTUP_GAP_M:-99.0}" -p start_unanchored:="$([[ -n "$MAP_LOAD" ]] && echo true || echo false)" \
     "${STALL_ARGS[@]}"
 else

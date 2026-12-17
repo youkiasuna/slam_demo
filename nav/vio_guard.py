@@ -52,7 +52,8 @@ from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
 from action_msgs.msg import GoalStatus, GoalStatusArray
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from sensor_msgs.msg import CameraInfo, Imu
 from std_msgs.msg import Bool, Empty, String
 
 
@@ -152,6 +153,35 @@ class StallCheck:
         if len(recent) < self.min_samples or t - self.samples[-1][0] > self.stale_s:
             return False
         return sum(recent) / len(recent) < self.still_mps
+
+
+class InputHold:
+    """感測器資料停住（無線網路停頓）和 VIO 發散的分辨（145）。任一輸入超過 stale_s 沒收到就停車等待、不重啟 OpenVINS；
+    資料回來後再給 grace_s 秒讓 VIO 恢復輸出。停超過 max_s 秒就不再等（回到原本的「輸出中斷」判定）。沒收過的輸入不算。
+    2026-12-17 實車：ESP32 與手機資料同時晚到 3.2–3.3 s，VIO 沒有輸出而被重啟，之後要重新認位置（144）。
+    grace_s、max_s 是起始值，沒有量測依據。"""
+
+    def __init__(self, stale_s: float = 1.0, grace_s: float = 3.0, max_s: float = 30.0):
+        self.stale_s, self.grace_s, self.max_s = stale_s, grace_s, max_s
+        self.last: dict[str, float] = {}
+        self.start: float | None = None
+        self.resumed: float | None = None
+
+    def add(self, name: str, t: float) -> None:
+        self.last[name] = t
+
+    def update(self, t: float) -> bool:
+        """現在要不要停車等資料。"""
+        if any(t - last > self.stale_s for last in self.last.values()):
+            if self.start is None:
+                self.start = t
+            self.resumed = None
+        elif self.start is not None:
+            if self.resumed is None:
+                self.resumed = t
+            if t - self.resumed >= self.grace_s:
+                self.start = self.resumed = None
+        return self.start is not None and t - self.start < self.max_s
 
 
 def scan_command(elapsed: float, after_s: float, turn_s: float, pause_s: float, max_steps: int, rate: float) -> float:
@@ -504,6 +534,8 @@ class VioGuard(Node):
         self.declare_parameter("window_s", 1.5)
         self.declare_parameter("margin_mps", 0.15)
         self.declare_parameter("stale_s", 1.0)
+        # 145：感測器輸入的 topic（逗號分隔，實車由 run_real.sh 給；空字串 = 不判斷，模擬照舊）
+        self.declare_parameter("input_topics", "")
         self.declare_parameter("openvins_match", "")   # pkill -f 用的字串（例如這次的 estimator_config 路徑）
         self.declare_parameter("startup_grace_s", 20.0)
         self.declare_parameter("mismatch_grace_s", 3.0)   # 「VIO 比指令快」在 VIO 第一筆後這麼久就開始偵測（detection_active）
@@ -651,6 +683,12 @@ class VioGuard(Node):
         self.create_subscription(Twist, "/cmd_vel_safe", self.on_cmd, 10)
         self.create_subscription(Twist, g("teleop_topic"), self.on_teleop, 10)
         self.create_subscription(Odometry, "/slam/odom", self.on_odom, 20)
+        self.input_hold, self.holding = InputHold(self.stale_s), False
+        types = {"/imu/data": Imu, "/camera/camera_info": CameraInfo}
+        for topic in filter(None, g("input_topics").split(",")):
+            # raw=True：只要到達時間，不反序列化（IMU 200 Hz）
+            self.create_subscription(types[topic], topic, lambda _m, n=topic: self.input_hold.add(n, self.now()),
+                                     qos_profile_sensor_data, raw=True)
         self.create_subscription(Bool, "/slam/anchored", self.on_anchored, 10)
         self.create_subscription(Empty, "/vio_guard/nav_started", lambda _m: setattr(self, "nav_started", self.now()), 10)
         # 重新錨定後清掉 costmap：恢復期間累積的障礙物位置是錯的
@@ -744,7 +782,7 @@ class VioGuard(Node):
         self.forward(msg)
 
     def forward(self, msg: Twist) -> None:
-        if self.state != "ok" or self.escape_until is not None:
+        if self.state != "ok" or self.escape_until is not None or self.holding:
             return   # 恢復期間的指令由 tick 發出（停車或掃描）；倒退脫困時也不轉發 Nav2 的指令
         if self.stall_until is not None and self.now() < self.stall_until:
             return   # 判定卡住、停車中（123）
@@ -823,6 +861,17 @@ class VioGuard(Node):
             self.send(cmd)
             return
         if self.state != "ok":
+            self.holding = False
+            return
+        holding = self.input_hold.update(t)
+        if holding != self.holding:
+            self.holding = holding
+            self.detector.reset()
+            self.slow_detector.reset()
+            self.wedge.reset()
+            self.get_logger().warn("感測器資料停住（多半是無線網路）：停車等待，不重啟 VIO" if holding else "停車等資料結束：恢復正常判斷")
+        if holding:
+            self.send(Twist())
             return
         # 建圖圈的強制失效不受起步寬限期（startup_grace_s）限制：要能重現出發後 1 m 內就失效、回滾後只剩起點關鍵幀的情況
         # （088；≥ 寬限期的設定和之前一樣）
