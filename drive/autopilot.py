@@ -198,6 +198,8 @@ class AutoPilot:
             self.last_forward = False
             self.escape_until = -1e9
             self.turn_side = self.block_side = None
+            if self.wall is not None:
+                self.wall.reset()
 
     def reset(self) -> None:
         self.smoother.reset()
@@ -270,7 +272,7 @@ class AutoPilot:
             t2 = time.perf_counter()
             ab = self.floor.update(floor_fit(d, self.geo))
             cl = clearance(apply_floor_fit(d, *ab), self.geo, 1.0)
-            if self.wall is not None:
+            if self.wall is not None and self.active:
                 v, w = self.wall.command(cl.center, cl.left, *self.wall_obs)
             elif self.cfg.approach_m > 0:
                 v, w, held = self.approach(v, w, cls, cl)

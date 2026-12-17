@@ -59,3 +59,41 @@ def test_manual_move_is_not_distance():
     lap.update((0, 0), False)
     lap.update((10, 0), False)
     assert lap.travelled == 0
+
+
+def _room():
+    g = np.full((80, 80), -1, np.int8)      # 4 x 4 m，原點在 (-2, -2)
+    g[20:60, 20:60] = 0
+    return g
+
+
+def test_left_view_and_look_left():
+    from drive.explore_plan import Explorer, left_view
+    g = _room()
+    assert left_view(g, (-2, -2), 0.05, (0.0, 0.7), 0.0, 0.9) == "unknown"      # 左邊（+y）出了看過的範圍
+    assert left_view(g, (-2, -2), 0.05, (0.0, -0.7), 0.0, 0.9) == "open"
+    g[50:52, 20:60] = 100
+    assert left_view(g, (-2, -2), 0.05, (0.0, 0.0), 0.0, 0.9) == "wall"
+    e = Explorer()
+    e.observe(_room(), (-2, -2), 0.05, (0.0, 0.7), 0.0, 0.0)
+    v, w = e.command(2.0, 2.0, None, None)
+    assert v == 0 and w > 0                                                     # 原地左轉去看
+    e.observe(_room(), (-2, -2), 0.05, (0.0, 0.7), math.pi / 2, 3.0)
+    assert e.command(2.0, 2.0, None, None)[0] > 0                               # 轉完往前
+
+
+def test_plan_to_unknown_then_home_and_finish():
+    from drive.explore_plan import Explorer, plan_path
+    g = np.full((80, 80), 100, np.int8)
+    g[20:60, 20:60] = 0
+    g[30:50, 60:70] = -1                                                        # 右邊一塊沒看過
+    path, target = plan_path(g, (-2, -2), 0.05, (-0.5, 0.0), clear_m=0.3)
+    assert target[0] > 0.5 and math.dist(path[0], (-0.5, 0.0)) < 0.06
+    assert plan_path(g, (-2, -2), 0.05, (-0.5, 0.0), skip=[(1.0, y / 10) for y in range(-6, 7, 3)], clear_m=0.3) is None
+    g[g == -1] = 100                                                            # 全部看過了
+    e = Explorer()
+    e.observe(g, (-2, -2), 0.05, (0.0, 0.0), 0.0, 0.0)
+    e.travelled = 5.0
+    assert e._go_explore() and e.mode == "home"
+    e.command(2.0, 2.0, None, None)
+    assert e.finished and e.command(2.0, 2.0, None, None) == (0.0, 0.0)

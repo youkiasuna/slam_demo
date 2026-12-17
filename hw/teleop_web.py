@@ -345,7 +345,8 @@ class TeleopWeb:
                 await ws.send_str(json.dumps({"type": "auto_status", "status": st, "on": self.auto,
                                               "age": round(time.monotonic() - self.auto_status_t, 1)}))
                 if self.auto and st.get("state") == "done" and self.auto_status_t > self.auto_on_t + 0.1:
-                    lap = {"start": "繞一圈回到出發點，已停車。車頭轉回出發方向後按「建圖圈完成」",
+                    lap = {"explored": "灰色區域掃完了，已停車。確認車子回到出發點、車頭方向相同後按「建圖圈完成」",
+                           "start": "繞一圈回到出發點，已停車。車頭轉回出發方向後按「建圖圈完成」",
                            "contact": "回到開始貼牆的地方（繞了一圈），已停車。手動開回出發點後按「建圖圈完成」"}
                     await self.auto_off(ws, lap.get(st.get("lap"), "自動駕駛時間到，已停車"))
             except ConnectionResetError:

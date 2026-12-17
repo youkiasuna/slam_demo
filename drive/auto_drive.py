@@ -39,6 +39,7 @@ from std_msgs.msg import Bool, String
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from drive.frontier import best_direction, wrap
+from drive.explore_plan import Explorer
 from drive.wall_follow import LapDetector, WallConfig, WallFollower, map_distances
 from drive.autopilot import PilotConfig, RunGate, SpinPulser, coast, load_pilot  # noqa: E402
 
@@ -99,9 +100,11 @@ class AutoDrive(Node):
         self.grid, self.pose, self.goal_dir = None, None, None
         p("follow_wall", "none")   # 164："left" = 沿左牆走（run_real 實車預設）；"none" = 原本模型 + 往未知偏
         p("wall_dist_m", 0.35)
+        p("explore", False)        # 166：沿牆時左邊沒看過就原地左轉看、掃不到新的就開去灰色區域、掃完回出發點
         self.follow_wall = g("follow_wall") == "left" and self.pilot.depth is not None
         if self.follow_wall:
-            self.pilot.wall = WallFollower(WallConfig(target_m=float(g("wall_dist_m"))))
+            wall_cfg = WallConfig(target_m=float(g("wall_dist_m")))
+            self.pilot.wall = Explorer(wall_cfg) if g("explore") else WallFollower(wall_cfg)
         elif self.gate.max_run_s <= 0:
             self.gate.max_run_s = 30.0   # 不限時只給沿牆模式（165）
         self.lap, self.lap_done = LapDetector(), None
@@ -158,7 +161,16 @@ class AutoDrive(Node):
         grid = np.asarray(m.data, np.int8).reshape(m.info.height, m.info.width)
         self.pilot.wall_obs = map_distances(grid, (m.info.origin.position.x, m.info.origin.position.y), m.info.resolution,
                                             (tf.translation.x, tf.translation.y), yaw)
-        if self.gate.state == "running" and not self.gate.done:
+        wall = self.pilot.wall
+        if isinstance(wall, Explorer):      # 166：自己決定什麼時候掃完
+            wall.observe(grid, (m.info.origin.position.x, m.info.origin.position.y), m.info.resolution,
+                         (tf.translation.x, tf.translation.y), yaw, time.monotonic())
+            if wall.finished and self.gate.state == "running" and not self.gate.done:
+                self.gate.done, self.lap_done = True, "explored"
+                self.get_logger().info(f"掃描完成，走了 {wall.travelled:.1f} m，停車")
+                wall.restart()
+                wall.reset()
+        elif self.gate.state == "running" and not self.gate.done:
             lap = self.lap.update((tf.translation.x, tf.translation.y), self.pilot.wall.found)
             if lap is not None:     # 165：繞回來了，停車（和時間到一樣，要關掉再開）
                 self.gate.done, self.lap_done = True, lap
