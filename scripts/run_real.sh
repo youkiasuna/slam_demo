@@ -303,6 +303,19 @@ OBST_MIN_H="${OBST_MIN_H:-0.01}"
 MONITOR_MIN_H="$(python -c "import json; print(round($OBST_MIN_H - json.load(open('$M'))['base_height'], 3))")"
 sed -i "s|          min_obstacle_height: 0.08$|          min_obstacle_height: $OBST_MIN_H|; s|      min_height: 0.08$|      min_height: $MONITOR_MIN_H|" "$RUN/nav2_params.yaml"
 grep -q "      min_height: $MONITOR_MIN_H$" "$RUN/nav2_params.yaml" || { echo "nav2_params 的障礙物高度沒改到" >&2; exit 1; }
+# 163：高度門檻也濾掉了地板點，東西移走後後面只剩地板，障礙層的舊標記清不掉。加一個只用來清除、不濾地板的來源
+python - "$RUN/nav2_params.yaml" <<'PY'
+import re, sys
+s = open(sys.argv[1]).read()
+block = re.compile(r"(        observation_sources: depth_points\n        depth_points:\n          topic: (\S+)[^\n]*\n(?:          [^\n]*\n)+)")
+def add(m):
+    return (m[1].replace("observation_sources: depth_points", "observation_sources: depth_points depth_clear")
+            + f"        depth_clear:\n          topic: {m[2]}\n          data_type: \"PointCloud2\"\n          marking: false\n          clearing: true\n"
+              "          min_obstacle_height: -0.3\n          max_obstacle_height: 1.0\n          raytrace_max_range: 3.0\n")
+s, n = block.subn(add, s)
+assert n == 2, f"障礙層清除來源只改到 {n} 處"
+open(sys.argv[1], "w").write(s)
+PY
 sed -i "s|      max_angular_accel: 2.0$|      max_angular_accel: ${RPP_ANG_ACCEL:-20.0}|" "$RUN/nav2_params.yaml"
 grep -q "max_angular_accel: ${RPP_ANG_ACCEL:-20.0}$" "$RUN/nav2_params.yaml" || { echo "nav2_params 的 max_angular_accel 沒改到" >&2; exit 1; }
 sed -i "s|    cmd_vel_out_topic: cmd_vel$|    cmd_vel_out_topic: cmd_vel_safe|" "$RUN/nav2_params.yaml"

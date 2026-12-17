@@ -328,15 +328,16 @@ class LiveMapper(Node):
         # 12-17 實車補掃 2 分鐘只寫了 22 張，灰色區域不會變
         self.fill_unknown = self.declare_parameter("fill_unknown", True).value
         self.anchored_once = False   # 開機定位（False → True）過了才補寫
-        # 160：地圖鎖住之後邊開邊更新（東西移走就清掉、新出現就加上）。只用位姿剛確認過、車子有移動時的畫面另外累積；
-        # 射線高度 0.12 m（相機高度）以下、1 m 內才算看穿。看到約 3 次（2.5）加障礙、淨看穿約 6 次（-2.4）清掉。這些值沒有量測依據
-        self.seen_occupied = self.declare_parameter("seen_occupied_logodds", 2.5).value
-        self.seen_free = self.declare_parameter("seen_free_logodds", -2.4).value
-        self.seen_window_s = self.declare_parameter("seen_window_s", 30.0).value
+        # 160 / 163：地圖鎖住之後邊開邊更新，以鏡頭現在看到的為準（163，使用者要求）：不等位姿確認（seen_window_s 0）、
+        # 1 m 內、射線高度 0.12 m 以下看到約 2 次加障礙、看穿約 3 次清掉，累積值夾在 ±2（反向幾次就翻回來）。位姿偏掉時會畫歪 / 清掉真的牆，
+        # 原地圖檔不覆蓋、即時避障不靠這張圖。這些值沒有量測依據
+        self.seen_occupied = self.declare_parameter("seen_occupied_logodds", 1.6).value
+        self.seen_free = self.declare_parameter("seen_free_logodds", -1.2).value
+        self.seen_window_s = self.declare_parameter("seen_window_s", 0.0).value   # > 0：只用位姿這麼久內確認過的畫面
         self.live_update = self.declare_parameter("live_update", bool(self.map_load)).value
-        self.seen = (OccupancyMapper(self.spec, dataclasses.replace(self.mapper.params, clear_max_z=0.12, max_range=1.0))
+        self.seen = (OccupancyMapper(self.spec, dataclasses.replace(self.mapper.params, clear_max_z=0.12, max_range=1.0, clamp=(-2.0, 2.0)))
                      if self.live_update else None)
-        self.seen_pose = None
+        self.seen_pose, self.seen_t = None, -math.inf
         self.seen_added = self.seen_removed = 0
         if self.map_load:
             self.load_map_package(self.map_load)
@@ -453,14 +454,14 @@ class LiveMapper(Node):
 
     def update_from_seen(self, depth: np.ndarray, t_map_cam: np.ndarray, stamp_s: float) -> None:
         if (self.seen is None or not self.anchored or (self.map_load and not self.anchored_once)
-                or self.mapper.locked is None or stamp_s - self.verified_t > self.seen_window_s):
+                or self.mapper.locked is None or (self.seen_window_s > 0 and stamp_s - self.verified_t > self.seen_window_s)):
             return
-        if self.seen_pose is not None:   # 停著重複看同一個畫面不算多次
+        if self.seen_pose is not None and stamp_s - self.seen_t < 1.0:   # 停著時同一個畫面最多每秒算一次
             d = float(np.linalg.norm(t_map_cam[:2, 3] - self.seen_pose[:2, 3]))
             turn = abs(math.remainder(yaw_of(t_map_cam[:3, :3]) - yaw_of(self.seen_pose[:3, :3]), 2 * math.pi))
             if d < 0.05 and turn < math.radians(10):
                 return
-        self.seen_pose = t_map_cam
+        self.seen_pose, self.seen_t = t_map_cam, stamp_s
         self.seen.integrate(depth, self.intrinsics, t_map_cam)
         added, removed = self.mapper.apply_seen(self.seen.logodds, self.seen_occupied, self.seen_free)
         if added or removed:
@@ -635,6 +636,8 @@ class LiveMapper(Node):
         self.latest_depth = None
         self.scan_targets = []   # 重啟前的 map → odom 和之後的無關
         self.verified_t = -math.inf
+        if self.seen is not None:
+            self.seen.logodds[:] = 0.0   # 失效前幾秒的位姿已經在發散
         self.lap_ref = None      # 回滾後快照變了
         self.nav_snaps, self.last_write, self.last_reg = [], None, (-math.inf, None)
         if self.intrinsics is None or self.mapper.frames == 0 or self.frozen:
