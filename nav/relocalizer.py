@@ -459,6 +459,21 @@ def correction_into_obstacle(grid: np.ndarray, origin_xy, resolution: float, pre
     return d_post < radius and d_post < occupied_dist(grid, origin_xy, resolution, pre_xy, 2 * radius) - 0.02
 
 
+def consistent_views(views: list, t_odom_cam: np.ndarray, max_m: float = 0.4, max_deg: float = 15.0) -> list:
+    """挑出單張錨點彼此一致、內點總數最多的一組視角（151）。比的是各錨點算出的「相機現在在地圖的哪裡、朝哪裡」。
+    views 的 [4] 是單張錨點（map ← odom）、[5] 是內點數。12-17 實車認錯地方的畫面和對的混在一起解，1517 點只剩 63 點吻合。
+    0.4 m / 15°：定位成功那次（182347）同一方向的單張錨點差 0.1 m 以內。"""
+    poses = [v[4] @ t_odom_cam for v in views]
+    heads = [math.atan2(p[1, 2], p[0, 2]) for p in poses]
+    best: list = []
+    for i, p in enumerate(poses):
+        group = [v for v, q, h in zip(views, poses, heads)
+                 if np.linalg.norm(q[:2, 3] - p[:2, 3]) <= max_m and angle_diff_deg(h, heads[i]) <= max_deg]
+        if sum(v[5] for v in group) > sum(v[5] for v in best):
+            best = group
+    return best
+
+
 def mv_uncertain(sig_m: float, sig_deg: float, narrow: bool, cfg: dict) -> bool:
     """多視角解的不確定度太大。方向差不足（narrow，靠朝向先驗放寬）時位置的要求更嚴：b22_s57 兩個視角、方向差 0°、
     標準差 0.054 m 的錨點錯 0.83 m；放寬後接受的其他錨點標準差 0.003–0.008 m、誤差 0.06–0.16 m（更新紀錄 025）。"""
@@ -1037,6 +1052,8 @@ class Relocalizer(Node):
 
     def solve_views(self, views: list, t_odom_cam: np.ndarray, stamp, now: float, predicted: float | None) -> str:
         """用累積的視角解多視角錨點，通過檢查就發布。回傳這次的結果（記錄用）。"""
+        if getattr(self, "boot_localizing", False) and views:   # 151：只用說法一致的視角（開機定位的視角保留久、混到認錯的）
+            views = consistent_views(views, t_odom_cam)
         total = sum(v[5] for v in views)
         heads = np.array([math.atan2(v[1][1, 2], v[1][0, 2]) for v in views])   # 光軸在 odom 的水平方向
         spread = max((abs(math.degrees(math.atan2(math.sin(a - b), math.cos(a - b)))) for a in heads for b in heads), default=0.0)
