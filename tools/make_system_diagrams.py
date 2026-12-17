@@ -130,8 +130,34 @@ def workflow():
     fig.savefig(OUT / "system_workflow.png", dpi=170)
 
 
+def slide():
+    """簡報用（16:9）：只留五個步驟和一條安全監控。"""
+    fig, ax = canvas(16, 9)
+    ax.text(8, 8.1, "系統流程", ha="center", fontsize=34, weight="bold")
+    steps = [("感測", "手機相機\nIMU", CAR), ("定位", "OpenVINS\n算出車子位置", SLAM),
+             ("建圖", "DA3 估深度\n畫出障礙地圖", MAP), ("導航", "Nav2\n規劃路線", MAP),
+             ("控制", "ESP32\n驅動馬達", CAR)]
+    for i, (title, body, color) in enumerate(steps):
+        x = 1.6 + i * 3.2
+        ax.add_patch(FancyBboxPatch((x - 1.2, 3.9), 2.4, 2.6, boxstyle="round,pad=0,rounding_size=0.2",
+                                    fc=color, ec="#444444", lw=1.5, zorder=3))
+        ax.text(x, 5.8, title, ha="center", va="center", fontsize=30, weight="bold", zorder=4)
+        ax.text(x, 4.7, body, ha="center", va="center", fontsize=17, linespacing=1.5, zorder=4)
+        if i:
+            ax.annotate("", xy=(x - 1.23, 5.2), xytext=(x - 1.97, 5.2),
+                        arrowprops=dict(arrowstyle="-|>", lw=3, color="#333333", mutation_scale=24, shrinkA=0, shrinkB=0))
+    ax.add_patch(FancyBboxPatch((3.6, 1.0), 8.8, 1.5, boxstyle="round,pad=0,rounding_size=0.2",
+                                fc=SAFE, ec="#444444", lw=1.5, zorder=3))
+    ax.text(8, 1.75, "安全監控：定位異常就停車", ha="center", va="center", fontsize=24, weight="bold", zorder=4)
+    # 監控定位（虛線往下）、擋在控制指令前（往右上）
+    arrow(ax, [(4.8, 3.9), (4.8, 2.5)], color="#c62828", dashed=True)
+    arrow(ax, [(12.4, 1.75), (14.4, 1.75), (14.4, 3.9)], color="#c62828")
+    fig.savefig(OUT / "system_slide.png", dpi=120)
+
+
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     dataflow()
     workflow()
+    slide()
     print(OUT)
