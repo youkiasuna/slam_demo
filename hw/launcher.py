@@ -71,7 +71,8 @@ def start_env(mode: str, name: str, esp32_ip: str, maps: dict[str, Path], root: 
             raise ValueError("地圖名稱只能用英文、數字、底線、減號，最多 40 字")
         if (root / "outputs" / "maps" / name / "map.npz").exists():
             raise ValueError(f"地圖 {name} 已經有了，換一個名稱")
-        env.update(MAP_SAVE=str(root / "outputs" / "maps" / name), RUN_NAME=f"new_{name}")
+        env.update(MAP_SAVE=str(root / "outputs" / "maps" / name), RUN_NAME=f"new_{name}",
+                   AUTO="1")   # 143：建圖圈可以用看畫面自動駕駛代替搖桿（待命，按了才開）
     elif mode == "load":
         if name not in maps:
             raise ValueError("沒有這張地圖")

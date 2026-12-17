@@ -37,6 +37,7 @@ def test_start_env_validates_input(tmp_path):
     env2 = start_env("load", again, "192.168.1.5", {again: a}, tmp_path)
     assert Path(env2["MAP_SCAN_SAVE"]).name.count("_scan_") == 1
     assert start_env("new", "lab2", "192.168.1.5", maps, tmp_path)["MAP_SAVE"].endswith("outputs/maps/lab2")
+    assert start_env("new", "lab3", "192.168.1.5", maps, tmp_path)["AUTO"] == "1"
     auto = start_env("auto", "", "192.168.1.5", maps, tmp_path)
     assert auto["RECORD_ONLY"] == auto["AUTO"] == "1" and "MAP_SAVE" not in auto and "MAP_LOAD" not in auto
     for mode, name, ip in (("new", "../x", "192.168.1.5"), ("new", "room", "192.168.1.5"), ("load", "nope", "192.168.1.5"),

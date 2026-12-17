@@ -99,6 +99,7 @@ class TeleopWeb:
 
     def set_auto(self, on: bool) -> None:
         """開 / 關自動駕駛，馬上發布一次。開的時候遙控這邊停止發布 /cmd_vel（不送放開後那 1 秒的 0），不跟自動駕駛搶。"""
+        on = on and self.auto_allowed()
         if on:
             self.state.stop()
             self.last_active = -1e9
@@ -108,6 +109,10 @@ class TeleopWeb:
             self.node.get_logger().info(f"自動駕駛：{'開始' if on else '關閉'}")
         self.auto = on
         self.auto_pub.publish(self.Bool(data=on))
+
+    def auto_allowed(self) -> bool:
+        """有流程狀態時只有建圖圈能自動駕駛（143）：導航 / 補掃 / 存檔中它會和 Nav2 搶車。沒有流程狀態（只錄影）照舊。"""
+        return self.dashboard is None or self.dashboard.phase in (None, "mapping")
 
     def on_image(self, msg) -> None:
         self.frame, self.frame_seq = msg, self.frame_seq + 1
@@ -185,7 +190,9 @@ class TeleopWeb:
                     if self.cancel_nav(now):
                         await ws.send_str(json.dumps({"type": "info", "text": "已取消導航目標"}))
                 elif m.get("type") == "auto":
-                    if m.get("on"):
+                    if m.get("on") and not self.auto_allowed():
+                        await self.auto_off(ws, "只有建圖階段能用自動駕駛")
+                    elif m.get("on"):
                         self.set_auto(True)
                         await ws.send_str(json.dumps({"type": "auto_state", "on": True}))
                     else:
@@ -211,6 +218,15 @@ class TeleopWeb:
 
     async def publish_loop(self, rate_hz: float = 20.0) -> None:
         while True:
+            if self.auto and not self.auto_allowed():   # 按了「建圖圈完成」等階段改變
+                self.set_auto(False)
+                self.state.stop()
+                self.publish(time.monotonic(), force=True)
+                if self.active is not None:
+                    try:
+                        await self.active[0].send_str(json.dumps({"type": "auto_state", "on": False}))
+                    except ConnectionResetError:
+                        pass
             self.publish(time.monotonic())
             if self.active is not None:     # 有網頁連著才送（斷線就不送，自動駕駛 0.5 s 後自己停）
                 self.auto_pub.publish(self.Bool(data=self.auto))

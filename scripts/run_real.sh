@@ -15,7 +15,8 @@
 #   RECOVERY_MOTION（090，預設 manual）：VIO 失效時 vio_guard 停車等重新初始化、VIO 回來後才轉發遙控（限速），不自動原地掃描；
 #     scan = 模擬的自動原地掃描（12-08 實車上轉圈時 OpenVINS 初始化不了）
 #   GUARD（預設 1；0 = 不用 nav/vio_guard.py，指令直接轉給馬達，見 nav/cmd_passthrough.py，072）
-#   AUTO（只錄影模式用，預設 0；1 = 同時開自動駕駛 drive/auto_drive.py，從遙控網頁按「開始自動駕駛」，073）
+#   AUTO（預設 0；1 = 同時開自動駕駛 drive/auto_drive.py，從遙控網頁按「開始自動駕駛」，073）。完整模式（143）只在建圖圈能按，
+#     指令走 /cmd_vel_teleop（經過 vio_guard），用它代替搖桿一邊開一邊建圖
 #     AUTO_V（直走速度，預設 0.15 m/s）AUTO_MAX_S（一次最多幾秒，預設 30）AUTO_POLICY（模型，預設 outputs/policy/bc_v2/best.pt）
 #   REPLAY_BAG（098）：不接硬體，重播實車錄影 <run>/bag 取代 ESP32 與手機；REPLAY_UNTIL 重播到 bag 開始後幾秒、REPLAY_ENTER_AT 播到幾秒時當作按 Enter、REPLAY_CMD_FROM 錄影的遙控 topic
 #   ALLOW_UNKNOWN（097，預設 0：規劃不穿越建圖圈沒看過的區域）GOAL_YAW_TOL（097，預設不設 = 不要求終點朝向；之前 0.15）
@@ -47,7 +48,6 @@ mkdir -p "$RUN"
 echo "輸出目錄：$RUN"
 RECORD_ONLY="${RECORD_ONLY:-0}"
 AUTO="${AUTO:-0}"
-[[ "$AUTO" == 1 && "$RECORD_ONLY" != 1 ]] && { echo "AUTO=1 目前只支援 RECORD_ONLY=1" >&2; exit 1; }
 PIXI="$(command -v pixi || echo "$HOME/.pixi/bin/pixi")"
 MAP_SAVE="${MAP_SAVE:-}"; MAP_LOAD="${MAP_LOAD:-}"
 [[ -n "$MAP_SAVE" && -n "$MAP_LOAD" ]] && { echo "MAP_SAVE 和 MAP_LOAD 不能同時設" >&2; exit 1; }
@@ -128,11 +128,16 @@ if [[ "$AUTO" == 1 ]]; then
   BAG_TOPICS+=(/auto_drive/status /auto_drive/enable)
   start auto_drive.log env ROS_DOMAIN_ID="$ROS_DOMAIN_ID" OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE \
     "$PIXI" run --manifest-path "$ROOT/pixi.toml" -e depth python drive/auto_drive.py --ros-args \
+    -p cmd_topic:="$([[ "$RECORD_ONLY" == 1 ]] && echo /cmd_vel || echo /cmd_vel_teleop)" \
     -p car:="${CAR:-$ROOT/hw/car.yaml}" -p v_fwd:="${AUTO_V:-0.15}" -p max_run_s:="${AUTO_MAX_S:-30.0}" \
     -p policy_ckpt:="${AUTO_POLICY:-outputs/policy/bc_v2/best.pt}"
   for _ in $(seq 1 60); do grep -q "就緒" "$RUN/auto_drive.log" 2>/dev/null && break; sleep 1; done
-  grep -q "就緒" "$RUN/auto_drive.log" || { echo "自動駕駛沒有啟動，看 $RUN/auto_drive.log" >&2; exit 1; }
-  echo "自動駕駛已就緒（待命，不會自己開）"
+  if grep -q "就緒" "$RUN/auto_drive.log"; then
+    echo "自動駕駛已就緒（待命，不會自己開）"
+  else
+    echo "自動駕駛沒有啟動，看 $RUN/auto_drive.log" >&2
+    [[ "$RECORD_ONLY" == 1 ]] && exit 1   # 只錄影模式就是為了它；建圖流程沒有它還能用搖桿開
+  fi
 fi
 if [[ "$RECORD_ONLY" == 1 ]]; then
   # 只錄感測器：遙控直接發 /cmd_vel（沒有 vio_guard）。回來後離線：MANIFEST=$RUN/car/car.json bash scripts/run_openvins.sh $RUN

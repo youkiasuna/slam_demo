@@ -609,3 +609,17 @@ def test_stall_boost():
     assert max(b.update(0.0, 0.6, None, 0.0, i * 0.05) for i in range(30)) == 1.0
     assert b.update(0.0, 0.6, None, 0.5, 2.0) == 0.0
     assert boost_duty(0.8, 1.0) == 1.0 and abs(boost_duty(-0.8, 0.5) + 0.9) < 1e-9 and boost_duty(0.0, 1.0) == 0.0
+
+
+def test_auto_drive_only_while_mapping():
+    """143：有流程狀態時只有建圖圈能開自動駕駛，避免和 Nav2 搶車。"""
+    from types import SimpleNamespace
+
+    from hw.teleop_web import TeleopWeb
+
+    t = TeleopWeb.__new__(TeleopWeb)
+    for phase, ok in ((None, True), ("mapping", True), ("review", False), ("navigating", False), ("exploring", False)):
+        t.dashboard = SimpleNamespace(phase=phase)
+        assert t.auto_allowed() is ok
+    t.dashboard = None
+    assert t.auto_allowed()
