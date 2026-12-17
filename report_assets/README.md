@@ -129,8 +129,7 @@ real_failures.png（155，[tools/plot_failure_cases.py](../tools/plot_failure_ca
 | state_flow.png | 操作流程的狀態圖（`run_real.sh`） |
 | state_guard.png | 安全監控 `vio_guard` 的狀態圖 |
 | state_autopilot.png | 自動駕駛開關的狀態圖（`drive/autopilot.py`） |
-
-`state_explore.png`（171）：自動建圖的行駛邏輯（沿左牆、左轉看、去灰色區域、回出發點）。
+| state_explore.png | 自動建圖的行駛邏輯：沿左牆、左轉看、去灰色區域、回出發點（171） |
 
 用 [tools/make_model_diagrams.py](../tools/make_model_diagrams.py) 畫（151）。
 
