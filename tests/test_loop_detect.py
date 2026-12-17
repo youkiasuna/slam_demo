@@ -112,7 +112,7 @@ def test_relocalizer_open_lap_posegraph_needs_enough_edges():
     kfs = [Keyframe(cam_matrix(*p), None, None, np.zeros((0, 3)), 0.3 * k, float(k), origin=(k == 0)) for k, p in enumerate(est)]
     logs = []
     fake = SimpleNamespace(keyframes=kfs, intr=np.eye(3), cfg={"loop_support_min": 1, "loop_open_min_edges": 2,
-                                                               "loop_edge_min_inliers": 100, "loop_vio_gate": False},
+                                                               "loop_edge_min_inliers": 100, "loop_vio_gate": False, "loop_depth_edges": False},
                            get_logger=lambda: SimpleNamespace(info=logs.append, warn=logs.append))
     fake.loop_edges = [(kfs[n_lap + 4], kfs[4], rel2(true[4], true[n_lap + 4]), 80)]
     assert Relocalizer.lap_posegraph(fake, None) is None   # 只有一條，也沒有相鄰的支持
