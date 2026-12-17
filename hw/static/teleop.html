@@ -11,10 +11,7 @@
   h1 { font-size: 1.2rem; margin: 0 0 12px; }
   .wrap { max-width: 720px; margin: 0 auto; }
   .card { background: var(--card); border-radius: 10px; padding: 12px; margin-bottom: 12px; }
-  .grid { display: grid; gap: 12px; grid-template-columns: 1fr; }
-  @media (min-width: 640px) { .grid { grid-template-columns: 1fr 1fr; } }
   .cams { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  #camCard { grid-column: 1 / -1; }
   #depth.old { opacity: 0.3; }
   #cam, #depth { width: 100%; aspect-ratio: 4 / 3; border-radius: 8px; background: #000; object-fit: contain; display: block; }
   #pad { position: relative; width: 100%; max-width: 280px; aspect-ratio: 1; margin: 0 auto; border-radius: 50%;
@@ -36,29 +33,30 @@
   .row { display: flex; gap: 8px; margin-top: 8px; } .row button { flex: 1; }
   button.blue { background: var(--accent); } button:disabled { opacity: 0.4; }
   .hidden { display: none; }
-  /* 橫向畫面（電腦、平板、手機轉橫）：左邊狀態和按鈕、中間地圖、右邊鏡頭和搖桿，不用一直往下捲 */
+  /* 橫向畫面（電腦、平板、手機轉橫）：左欄上面狀態和地圖、下面兩張畫面，右欄操控靠最上面，不用一直往下捲 */
   @media (orientation: landscape) and (min-width: 720px) {
     body { padding: 8px; }
     h1 { display: none; }
-    .wrap { max-width: 1500px; display: grid; gap: 8px; grid-template-columns: minmax(0, 2fr) minmax(320px, 1.2fr); align-items: start; }
+    .wrap { max-width: 1500px; display: grid; gap: 8px; grid-template-columns: minmax(0, 2fr) minmax(280px, 1fr); align-items: start; }
+    .col { display: grid; gap: 8px; align-content: start; min-width: 0; }
     .card { margin-bottom: 0; }
-    #navCard { grid-row: span 3; display: grid; column-gap: 12px; grid-template-columns: minmax(190px, 1fr) auto; align-content: start; }
+    #navCard { display: grid; column-gap: 12px; grid-template-columns: minmax(190px, 1fr) auto; align-content: start; }
     #navCard > * { grid-column: 1; min-width: 0; }
-    #navCard > #map { grid-column: 2; grid-row: 1 / span 9; width: min(calc(100vh - 40px), 36vw); }
+    #navCard > #map { grid-column: 2; grid-row: 1 / span 9; width: min(max(calc(100vh - 380px), 360px), 36vw); }
     #navCard button { font-size: 1rem; padding: 10px 6px; }
     #navCard .muted { font-size: 0.75rem; margin: 6px 0; }
-    .wrap > .grid { grid-column: 2; grid-template-columns: 1fr; gap: 8px; }
-    .wrap > .grid .muted { display: none; }
-    #cam, #depth { max-height: 34vh; }
-    .wrap > .grid #depthNote { display: block; margin: 4px 0 0; font-size: 0.75rem; }
-    #pad { max-width: min(220px, 36vh); }
-    #autoCard, .wrap > .card:last-of-type { grid-column: 2; }
+    .cams { max-width: calc(80vh + 8px); }
+    #camCard .muted { display: none; }
+    #camCard #depthNote { display: block; margin: 4px 0 0; font-size: 0.75rem; }
+    #padCard .muted { display: none; }
+    #pad { max-width: min(220px, 36vh); margin-bottom: 8px; }
   }
 </style>
 </head>
 <body>
 <div class="wrap">
 <h1>車子遙控</h1>
+<div class="col">
 <div class="card" id="navCard">
   <table>
     <tr><td>流程</td><td id="nPhase">—</td></tr>
@@ -77,18 +75,18 @@
   <div class="row"><button id="sendGoal" class="blue" disabled>送出目標</button><button id="fitMap" class="go">全圖 / 跟隨車子</button><button id="costBtn" class="go">隱藏會撞的範圍</button></div>
   <p class="muted">紫圈 = 建圖圈出發點（半徑 0.3 m，線是出發時的朝向）；紅 = 會撞（車子中心進去車身就碰到障礙物）、橘 = 靠近障礙物（越深越近，Nav2 規劃會避開）；地圖記住的障礙物加上即時深度看到的</p>
 </div>
-<div class="grid">
-  <div class="card" id="camCard">
+<div class="card" id="camCard">
     <div class="cams"><img id="cam" alt="車上手機的畫面"><img id="depth" alt="估計的深度"></div>
     <p class="muted" id="camNote">等待畫面…</p>
     <p class="muted" id="depthNote">右：等待深度…（深度節點有在跑、定位特徵點校正好比例後才有）</p>
   </div>
-  <div class="card">
+</div>
+<div class="col">
+  <div class="card" id="padCard">
     <div id="pad"><div class="hint">按住拖曳：上前進、左右轉彎</div><div id="knob"></div></div>
     <p class="muted">鍵盤：W / S 或 ↑ / ↓ 前後、A / D 或 ← / → 轉彎、空白鍵停車。放開就停。導航中推搖桿或按停車會取消導航、改由你控制。</p>
     <button id="stop">停車</button>
   </div>
-</div>
 <div class="card hidden" id="locateCard">
   <button id="locate" class="go">自動認位置</button>
   <p class="muted">車子一下一下原地轉，轉到認得出位置就停（最多 150 秒）。先清空車子四周；推搖桿、按停車、切分頁或關掉網頁會立刻停。</p>
@@ -115,6 +113,7 @@
     <tr><td>送出（v, w）</td><td id="sCmd">0.00, 0.00</td></tr>
     <tr><td>訊息</td><td id="sInfo">—</td></tr>
   </table>
+</div>
 </div>
 </div>
 <script>
