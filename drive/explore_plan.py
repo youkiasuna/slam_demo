@@ -27,12 +27,13 @@ UNKNOWN, FREE = -1, 0
 @dataclass
 class ExploreConfig:
     look_m: float = 0.9          # 左邊看多遠
-    spin_clear_m: float = 0.24   # 地圖上最近障礙比這遠才原地左轉
+    spin_clear_m: float = 0.35   # 地圖上最近障礙比這遠才原地左轉 / 轉一圈（167：0.24 時在窄處轉，VIO 失效）
+    min_width_m: float = 0.70    # 兩側障礙合起來比這窄的地方不進去（167）
     cooldown_m: float = 0.6      # 左轉之後至少走這麼遠才會再左轉
     visited_m: float = 0.35      # 走過的路多近算「走過了」
     stale_m: float = 2.0         # 走這麼遠，看過的格子增加不到 stale_cells → 改去找灰色區域
     stale_cells: int = 40
-    clear_m: float = 0.30        # 規劃路徑離障礙（車角半徑約 0.27 m）
+    clear_m: float = 0.35        # 規劃路徑離障礙（= 通道至少 0.7 m）
     min_frontier: int = 8        # 灰色邊界至少幾格才值得去
     reach_m: float = 0.3
     target_s: float = 40.0       # 一個目標最多花幾秒
@@ -60,7 +61,26 @@ def left_view(grid: np.ndarray, origin_xy, res: float, xy, yaw: float, range_m: 
     return "unknown" if unknown >= half else "open" if open_ >= half else "wall"
 
 
-def plan_path(grid: np.ndarray, origin_xy, res: float, xy, *, goal_xy=None, skip=(), clear_m: float = 0.30,
+def passage_width(grid: np.ndarray, origin_xy, res: float, xy, heading: float, near: float = 0.15,
+                  far: float = 0.8, side: float = 0.6) -> float:
+    """往 heading 方向 near–far 公尺這段，左右最近障礙合起來的寬度；有一側 side 內沒有障礙就回傳很大。"""
+    h, w = grid.shape
+    r = int((far + side) / res) + 1
+    ci, cj = int((xy[1] - origin_xy[1]) / res), int((xy[0] - origin_xy[0]) / res)
+    i0, j0 = max(ci - r, 0), max(cj - r, 0)
+    ii, jj = np.nonzero(grid[i0:max(ci + r + 1, 0), j0:max(cj + r + 1, 0)] == OCCUPIED)
+    dx = origin_xy[0] + (jj + j0 + 0.5) * res - xy[0]
+    dy = origin_xy[1] + (ii + i0 + 0.5) * res - xy[1]
+    x = math.cos(heading) * dx + math.sin(heading) * dy
+    y = -math.sin(heading) * dx + math.cos(heading) * dy
+    sel = (x >= near) & (x <= far) & (np.abs(y) <= side)
+    left, right = y[sel & (y >= 0)], -y[sel & (y < 0)]
+    if len(left) == 0 or len(right) == 0:
+        return 9.0
+    return float(left.min() + right.min())
+
+
+def plan_path(grid: np.ndarray, origin_xy, res: float, xy, *, goal_xy=None, skip=(), clear_m: float = 0.35,
               min_frontier: int = 8, reach_m: float = 0.3):
     """goal_xy 給定：走到那裡附近；沒給：走到最近的灰色區域邊界。回傳 (路徑點 [(x, y), …], 目標 (x, y)) 或 None。"""
     known = np.argwhere(grid != UNKNOWN)
@@ -248,12 +268,17 @@ class Explorer(WallFollower):
         if not front_blocked and not self.turning and self.travelled >= self.next_left and self._clearance_around() > ex.spin_clear_m:
             view = left_view(grid, origin, res, xy, yaw, ex.look_m)
             probe = (xy[0] + 0.6 * math.cos(yaw + math.pi / 2), xy[1] + 0.6 * math.sin(yaw + math.pi / 2))
-            if view == "unknown" or (view == "open" and not self._visited(probe)):
+            wide = passage_width(grid, origin, res, xy, yaw + math.pi / 2) >= ex.min_width_m
+            if wide and (view == "unknown" or (view == "open" and not self._visited(probe))):
                 self.mode, self.turned, self.look_deg = "look", 0.0, 85.0
                 self.state = "原地左轉看左邊"
                 return 0.0, c.turn_w
 
+        if passage_width(grid, origin, res, xy, yaw) < ex.min_width_m:      # 前面是窄縫：當成擋住
+            front_m = 0.0
         v, w = super().command(center, left_ahead, left_m, front_m)
+        if front_m == 0.0 and self.turning:
+            self.state = "前面太窄，右轉"
         if self.state == "左邊沒牆，往左繞" and self._visited((xy[0] + 0.6 * math.cos(yaw + math.pi / 2),
                                                         xy[1] + 0.6 * math.sin(yaw + math.pi / 2))):
             self.state = "左邊走過了，直走"

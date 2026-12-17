@@ -97,3 +97,16 @@ def test_plan_to_unknown_then_home_and_finish():
     assert e._go_explore() and e.mode == "home"
     e.command(2.0, 2.0, None, None)
     assert e.finished and e.command(2.0, 2.0, None, None) == (0.0, 0.0)
+
+
+def test_narrow_passage_is_not_entered():
+    from drive.explore_plan import Explorer, passage_width
+    g = np.zeros((80, 80), np.int8)
+    g[34, 40:80] = 100          # y = -0.275
+    g[46, 40:80] = 100          # y = 0.325：往 +x 是 0.6 m 寬的窄縫
+    assert passage_width(g, (-2, -2), 0.05, (0.0, 0.0), 0.0) < 0.7
+    assert passage_width(g, (-2, -2), 0.05, (0.0, 0.0), math.pi) > 0.7
+    e = Explorer()
+    e.observe(g, (-2, -2), 0.05, (0.0, 0.0), 0.0, 0.0)
+    v, w = e.command(2.0, 2.0, 0.3, None)
+    assert v == 0 and w < 0 and e.state == "前面太窄，右轉"
