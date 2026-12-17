@@ -55,6 +55,7 @@ class PilotConfig:
     release_m: float = 0.10   # 被擋住後，要比 stop_m 再遠這麼多才放行
     approach_m: float = 0.0   # > 0：前方中間比這個遠時直走，近了才照模型轉（0 = 完全照模型）
     side_min_m: float = 0.30  # 要轉的那一側這麼近有東西、另一側較空時改轉另一側
+    side_near_m: float = 0.0  # 141+：左或右比這近時不套用「前方空就直走」，照模型轉、且轉離近的那側（0 = 關，142）
     stuck_diff: float = 4.0   # 卡住偵測：0.5 s 前後畫面平均差（0–255）低於這個
     escape_s: float = 1.5     # 卡住後原地轉幾秒
 
@@ -205,21 +206,23 @@ class AutoPilot:
         self.escape_until = -1e9
         self.last_forward = False
 
-    def pick_side(self, want: float, cl: Clearance) -> float:
+    def pick_side(self, want: float, cl: Clearance, near_m: float | None = None) -> float:
         """想轉 want（+1 左、−1 右）；那一側 side_min_m 內有東西、另一側較空時改轉另一側。"""
         mine, other = (cl.left, cl.right) if want > 0 else (cl.right, cl.left)
-        return -want if mine < self.cfg.side_min_m and other > mine else want
+        return -want if mine < (self.cfg.side_min_m if near_m is None else near_m) and other > mine else want
 
     def approach(self, v: float, w: float, cls: int, cl: Clearance) -> tuple[float, float, bool]:
         """接近距離：回傳 (v, w, 是否把模型的轉彎改成直走)。"""
         limit = self.cfg.approach_m + (self.cfg.release_m if self.turn_side is not None else 0.0)
-        if cl.center >= limit:
+        near_m = self.cfg.side_near_m + (self.cfg.release_m if self.turn_side is not None else 0.0)
+        near = self.cfg.side_near_m > 0 and min(cl.left, cl.right) < near_m
+        if cl.center >= limit and not near:
             self.turn_side = None
             return self.cfg.v_fwd, 0.0, cls != 1
         if self.turn_side is None:
             if cls == 1:                    # 近了但模型說直走：照走，stop_m 由安全層接手
                 return v, w, False
-            self.turn_side = self.pick_side(1.0 if cls == 0 else -1.0, cl)
+            self.turn_side = self.pick_side(1.0 if cls == 0 else -1.0, cl, near_m if near else None)
         return self.cfg.turn_v, self.turn_side * self.cfg.turn_w, False
 
     def guard(self, v: float, w: float, cl: Clearance) -> tuple[float, float, bool]:

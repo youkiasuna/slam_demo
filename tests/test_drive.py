@@ -251,3 +251,18 @@ def test_spin_pulser_and_inactive_stuck():
     assert not any(ap.step(i / 10, img).stuck for i in range(30))       # 待命：畫面不動不算卡住
     ap.set_active(True)
     assert any(ap.step(3.0 + i / 10, img).stuck for i in range(20))     # 真的在開、畫面不動 → 卡住
+
+
+def test_autopilot_side_near_overrides_straight(monkeypatch):
+    """142：前方空但一側太近時不再強制直走，照模型轉，而且不會轉向近的那一側。"""
+    import drive.autopilot as A
+
+    probs = {"p": [0.05, 0.05, 0.9]}   # 模型說右
+    pilot = A.AutoPilot(lambda bgr: (int(np.argmax(probs["p"])), np.array(probs["p"])), None, G,
+                        A.PilotConfig(approach_m=0.6, side_near_m=0.45))
+    near_left = A.Clearance(left=0.3, center=2.0, right=2.0, scale=1.0)
+    assert pilot.approach(0.0, -0.5, 2, near_left) == (0.0, -0.5, False)
+    pilot.turn_side = None
+    assert pilot.approach(0.0, 0.5, 0, near_left) == (0.0, -0.5, False)     # 模型說左（近的那側）→ 改轉右
+    pilot.turn_side = None
+    assert pilot.approach(0.0, -0.5, 2, A.Clearance(left=0.8, center=2.0, right=2.0, scale=1.0)) == (0.15, 0.0, True)

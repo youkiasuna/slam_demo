@@ -56,6 +56,7 @@ class AutoDrive(Node):
         defaults = PilotConfig()
         for k in ("v_fwd", "turn_w", "turn_v", "ema_s", "margin", "stop_m", "release_m"):
             p(k, float(getattr(defaults, k)))
+        p("side_near_m", 0.45)   # 142：實車前方空但左側一路靠近到 0.24 m 仍直走而撞到；0.45 是起始值，沒有量測依據
         p("approach_m", 0.6)   # 實車第一次（074）模型離障礙很遠就一直原地轉；0 = 完全照模型
         p("spin_on_s", 0.3)    # 原地轉「轉 0.3 s、停 0.4 s」（074：畫面晚到讓連續轉多轉 20–40°）；spin_off_s 0 = 連續轉
         p("spin_off_s", 0.4)
@@ -65,7 +66,7 @@ class AutoDrive(Node):
         p("rate_hz", 20.0)
         p("torch_threads", 2)
         g = lambda name: self.get_parameter(name).value
-        cfg = PilotConfig(**{k: float(g(k)) for k in ("v_fwd", "turn_w", "turn_v", "ema_s", "margin", "stop_m", "release_m", "approach_m")})
+        cfg = PilotConfig(**{k: float(g(k)) for k in ("v_fwd", "turn_w", "turn_v", "ema_s", "margin", "stop_m", "release_m", "approach_m", "side_near_m")})
         import cv2
         import torch
         cv2.setNumThreads(1)
