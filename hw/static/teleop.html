@@ -13,7 +13,10 @@
   .card { background: var(--card); border-radius: 10px; padding: 12px; margin-bottom: 12px; }
   .grid { display: grid; gap: 12px; grid-template-columns: 1fr; }
   @media (min-width: 640px) { .grid { grid-template-columns: 1fr 1fr; } }
-  #cam { width: 100%; aspect-ratio: 4 / 3; border-radius: 8px; background: #000; object-fit: contain; display: block; }
+  .cams { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  #camCard { grid-column: 1 / -1; }
+  #depth.old { opacity: 0.3; }
+  #cam, #depth { width: 100%; aspect-ratio: 4 / 3; border-radius: 8px; background: #000; object-fit: contain; display: block; }
   #pad { position: relative; width: 100%; max-width: 280px; aspect-ratio: 1; margin: 0 auto; border-radius: 50%;
          background: var(--pad); touch-action: none; user-select: none; -webkit-user-select: none; }
   #knob { position: absolute; width: 30%; height: 30%; left: 35%; top: 35%; border-radius: 50%; background: var(--accent);
@@ -37,16 +40,17 @@
   @media (orientation: landscape) and (min-width: 720px) {
     body { padding: 8px; }
     h1 { display: none; }
-    .wrap { max-width: 1500px; display: grid; gap: 8px; grid-template-columns: minmax(0, 3fr) minmax(200px, 1fr); align-items: start; }
+    .wrap { max-width: 1500px; display: grid; gap: 8px; grid-template-columns: minmax(0, 2fr) minmax(320px, 1.2fr); align-items: start; }
     .card { margin-bottom: 0; }
     #navCard { grid-row: span 3; display: grid; column-gap: 12px; grid-template-columns: minmax(190px, 1fr) auto; align-content: start; }
     #navCard > * { grid-column: 1; min-width: 0; }
-    #navCard > #map { grid-column: 2; grid-row: 1 / span 9; width: min(calc(100vh - 40px), 45vw); }
+    #navCard > #map { grid-column: 2; grid-row: 1 / span 9; width: min(calc(100vh - 40px), 36vw); }
     #navCard button { font-size: 1rem; padding: 10px 6px; }
     #navCard .muted { font-size: 0.75rem; margin: 6px 0; }
     .wrap > .grid { grid-column: 2; grid-template-columns: 1fr; gap: 8px; }
     .wrap > .grid .muted { display: none; }
-    #cam { max-height: 34vh; }
+    #cam, #depth { max-height: 34vh; }
+    .wrap > .grid #depthNote { display: block; margin: 4px 0 0; font-size: 0.75rem; }
     #pad { max-width: min(220px, 36vh); }
     #autoCard, .wrap > .card:last-of-type { grid-column: 2; }
   }
@@ -74,9 +78,10 @@
   <p class="muted">紫圈 = 建圖圈出發點（半徑 0.3 m，線是出發時的朝向）；紅 = 會撞（車子中心進去車身就碰到障礙物）、橘 = 靠近障礙物（越深越近，Nav2 規劃會避開）；地圖記住的障礙物加上即時深度看到的</p>
 </div>
 <div class="grid">
-  <div class="card">
-    <img id="cam" alt="車上手機的畫面">
+  <div class="card" id="camCard">
+    <div class="cams"><img id="cam" alt="車上手機的畫面"><img id="depth" alt="估計的深度"></div>
     <p class="muted" id="camNote">等待畫面…</p>
+    <p class="muted" id="depthNote">右：等待深度…（深度節點有在跑、定位特徵點校正好比例後才有）</p>
   </div>
   <div class="card">
     <div id="pad"><div class="hint">按住拖曳：上前進、左右轉彎</div><div id="knob"></div></div>
@@ -115,18 +120,19 @@
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-let ws = null, joy = null, keys = new Set(), lastSent = [0, 0], camUrl = null, autoOn = false;
+let ws = null, joy = null, keys = new Set(), lastSent = [0, 0], camUrl = null, depthUrl = null, depthTimer = null, autoOn = false;
 const STATE_NAMES = { idle: "待命（手動）", running: "自動駕駛中", stale: "畫面中斷，已停車", done: "時間到，已停車" };
 const CLS_NAMES = ["左轉", "直走", "右轉"];
 
 function connect() {
   ws = new WebSocket(`ws://${location.host}/ws`);
-  ws.binaryType = "blob";
+  ws.binaryType = "arraybuffer";
   ws.onopen = () => { $("sConn").textContent = "已連線"; $("sConn").className = ""; };
   ws.onclose = () => { $("sConn").textContent = "已斷線，3 秒後重連"; $("sConn").className = "bad"; showAuto(false); setTimeout(connect, 3000); };
   ws.onmessage = (e) => {
     if (typeof e.data !== "string") {   // 車上手機的畫面（JPEG）
-      const url = URL.createObjectURL(e.data);
+      if (new Uint8Array(e.data, 0, 1)[0] === 0x44) { showDepth(e.data.slice(1)); return; }   // "D" 開頭是深度
+      const url = URL.createObjectURL(new Blob([e.data], { type: "image/jpeg" }));
       $("cam").src = url; if (camUrl) URL.revokeObjectURL(camUrl); camUrl = url;
       $("camNote").textContent = "車上手機的畫面（約 5 Hz、有延遲，只當參考）";
       return;
@@ -160,6 +166,14 @@ function connect() {
   };
 }
 
+function showDepth(buf) {
+  const url = URL.createObjectURL(new Blob([buf], { type: "image/jpeg" }));
+  $("depth").src = url; if (depthUrl) URL.revokeObjectURL(depthUrl); depthUrl = url;
+  $("depth").classList.remove("old");
+  $("depthNote").textContent = "右：模型估計的深度，紅 = 近（0.2 m）、藍 = 遠（4 m 以上）；估計值有誤差，和左圖的時間也可能略有落差";
+  clearTimeout(depthTimer);
+  depthTimer = setTimeout(() => { $("depth").classList.add("old"); $("depthNote").textContent = "右：深度已超過 2 秒沒有更新（畫面是舊的）"; }, 2000);
+}
 let locating = false;
 function showLocate(on) {
   locating = on;

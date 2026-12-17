@@ -623,3 +623,20 @@ def test_auto_drive_only_while_mapping():
         assert t.auto_allowed() is ok
     t.dashboard = None
     assert t.auto_allowed()
+
+
+def test_teleop_web_depth_jpeg_colors():
+    """深度上色（156）：近的偏紅、遠的偏藍、無效是黑色。"""
+    import cv2
+    import numpy as np
+    from types import SimpleNamespace
+    from hw.teleop_web import depth_jpeg
+
+    d = np.zeros((240, 320), np.float32)
+    d[:, :100], d[:, 100:200], d[:, 200:] = 0.3, 3.9, np.nan
+    img = cv2.imdecode(np.frombuffer(depth_jpeg(SimpleNamespace(data=d.tobytes(), height=240, width=320)), np.uint8), 1)
+    b, _, r = img[120, 50]
+    assert r > b
+    b, _, r = img[120, 150]
+    assert b > r
+    assert img[120, 270].max() < 20

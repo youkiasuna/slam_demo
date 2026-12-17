@@ -15,6 +15,7 @@
 不和自動駕駛搶。/auto_drive/status 轉給網頁顯示（模型判斷、前方距離、剩餘時間）；自動駕駛回報時間到時按鈕自己恢復。
 
 畫面：訂閱 /camera/image_raw，縮成 320×240、JPEG 傳給網頁（--preview-hz，0 表示不傳）。
+深度（156）：同時訂閱 /camera/depth_est（depth/live_depth_node.py），上色後和原圖並排；二進位訊息開頭多一個 b"D" 和相機畫面區分。
 導航儀表板（hw/nav_dashboard.py，101）：地圖、車子位姿、路線、流程階段、VIO 狀態每 0.5 s 傳給網頁；網頁點地圖送目標
 （/sim/goal_arrow → nav/goal_marker.py）、按「建圖圈完成」送 /app/command（run_real 等同按 Enter）。--no-dashboard 關掉。
 
@@ -34,6 +35,21 @@ from pathlib import Path
 from aiohttp import WSMsgType, web
 
 HERE = Path(__file__).resolve().parent
+DEPTH_NEAR_M, DEPTH_FAR_M = 0.2, 4.0    # 上色範圍（只影響顯示）：紅 = 近、藍 = 遠，超出的用兩端的顏色
+
+
+def depth_jpeg(msg) -> bytes | None:
+    """32FC1 深度影像 → 320×240 彩色 JPEG；沒有有效距離的像素是黑色。"""
+    import cv2
+    import numpy as np
+    d = np.frombuffer(msg.data, np.float32).reshape(msg.height, msg.width)
+    d = cv2.resize(d, (320, 240), interpolation=cv2.INTER_NEAREST)
+    valid = np.isfinite(d) & (d > 0)
+    near = 1.0 - (np.clip(np.where(valid, d, DEPTH_FAR_M), DEPTH_NEAR_M, DEPTH_FAR_M) - DEPTH_NEAR_M) / (DEPTH_FAR_M - DEPTH_NEAR_M)
+    color = cv2.applyColorMap((near * 255).astype(np.uint8), cv2.COLORMAP_TURBO)
+    color[~valid] = 0
+    ok, jpg = cv2.imencode(".jpg", color, [cv2.IMWRITE_JPEG_QUALITY, 70])
+    return jpg.tobytes() if ok else None
 
 
 class DriveState:
@@ -107,8 +123,12 @@ class TeleopWeb:
         self.active = None      # (WebSocketResponse, IP)：目前開車的網頁
         self.frame = None       # 最新的 /camera/image_raw（rclpy 執行緒寫入）
         self.frame_seq = 0
+        self.depth = None       # 最新的 /camera/depth_est
+        self.depth_seq = 0
         if preview_hz > 0:
+            from rclpy.qos import qos_profile_sensor_data
             node.create_subscription(Image, "/camera/image_raw", self.on_image, 2)
+            node.create_subscription(Image, "/camera/depth_est", self.on_depth, qos_profile_sensor_data)
         self.locator = Locator()            # 開機定位的自動原地轉
         self.auto = False                   # 網頁有沒有按開始自動駕駛
         self.auto_pub = node.create_publisher(Bool, "/auto_drive/enable", 10)
@@ -157,6 +177,9 @@ class TeleopWeb:
 
     def on_image(self, msg) -> None:
         self.frame, self.frame_seq = msg, self.frame_seq + 1
+
+    def on_depth(self, msg) -> None:
+        self.depth, self.depth_seq = msg, self.depth_seq + 1
 
     def admit(self, remote: str) -> str:
         """新連線怎麼處理：new（沒有人在開）、replace（同一個 IP 重連）、reject（別台裝置正在開）。"""
@@ -340,20 +363,31 @@ class TeleopWeb:
     async def preview_loop(self) -> None:
         import cv2
         import numpy as np
-        last = 0
+        last = last_depth = 0
         while True:
             await asyncio.sleep(1.0 / self.preview_hz)
-            msg, seq = self.frame, self.frame_seq
-            if self.active is None or msg is None or seq == last:
+            if self.active is None:
                 continue
-            last = seq
-            img = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step)[:, : msg.width * 3].reshape(msg.height, msg.width, 3)
-            ok, jpg = cv2.imencode(".jpg", cv2.resize(img, (320, 240)), [cv2.IMWRITE_JPEG_QUALITY, 60])
-            if ok and self.active is not None:
-                try:
-                    await self.active[0].send_bytes(jpg.tobytes())
-                except ConnectionResetError:
-                    pass
+            out = []
+            msg, seq = self.frame, self.frame_seq
+            if msg is not None and seq != last:
+                last = seq
+                img = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step)[:, : msg.width * 3].reshape(msg.height, msg.width, 3)
+                ok, jpg = cv2.imencode(".jpg", cv2.resize(img, (320, 240)), [cv2.IMWRITE_JPEG_QUALITY, 60])
+                if ok:
+                    out.append(jpg.tobytes())
+            msg, seq = self.depth, self.depth_seq
+            if msg is not None and seq != last_depth:
+                last_depth = seq
+                jpg = depth_jpeg(msg)
+                if jpg:
+                    out.append(b"D" + jpg)
+            for data in out:
+                if self.active is not None:
+                    try:
+                        await self.active[0].send_bytes(data)
+                    except ConnectionResetError:
+                        pass
 
 
 def local_ips() -> list[str]:
