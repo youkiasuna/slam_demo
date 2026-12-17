@@ -294,6 +294,12 @@ sed -i "s|      footprint: \".*\"\(.*\)$|      footprint: \"$FOOT\"\1|" "$RUN/na
 [[ -n "${GOAL_YAW_TOL:-}" ]] && sed -i "s|      yaw_goal_tolerance: 6.28 .*$|      yaw_goal_tolerance: $GOAL_YAW_TOL|" "$RUN/nav2_params.yaml"
 # RPP 原地轉的輸出被夾在「量到的角速度 ± max_angular_accel × 0.05 s」：實車轉得比指令快（指令 0.77 → 實際 0.90），
 # 2.0 時指令一路被拉高（0.77 → 1.07 → 1.38 rad/s），12-08 full093 原地轉 18% 超過 0.8、最大 2.02，第 5 次 VIO 失效前到 1.47（更新紀錄 096）
+# 148：實車的障礙物高度門檻（離地，公尺）。模擬設定是 0.08（collision monitor 在 base_link 座標 = 離地 12 cm，撞到辦公椅底座）。
+# 12-17 現場量一次：估出的地板在 -0.065～-0.049 m，0.8 m 內沒有地板點高過 0.02 m
+OBST_MIN_H="${OBST_MIN_H:-0.01}"
+MONITOR_MIN_H="$(python -c "import json; print(round($OBST_MIN_H - json.load(open('$M'))['base_height'], 3))")"
+sed -i "s|          min_obstacle_height: 0.08$|          min_obstacle_height: $OBST_MIN_H|; s|      min_height: 0.08$|      min_height: $MONITOR_MIN_H|" "$RUN/nav2_params.yaml"
+grep -q "      min_height: $MONITOR_MIN_H$" "$RUN/nav2_params.yaml" || { echo "nav2_params 的障礙物高度沒改到" >&2; exit 1; }
 sed -i "s|      max_angular_accel: 2.0$|      max_angular_accel: ${RPP_ANG_ACCEL:-20.0}|" "$RUN/nav2_params.yaml"
 grep -q "max_angular_accel: ${RPP_ANG_ACCEL:-20.0}$" "$RUN/nav2_params.yaml" || { echo "nav2_params 的 max_angular_accel 沒改到" >&2; exit 1; }
 sed -i "s|    cmd_vel_out_topic: cmd_vel$|    cmd_vel_out_topic: cmd_vel_safe|" "$RUN/nav2_params.yaml"

@@ -324,6 +324,10 @@ class LiveMapper(Node):
         self.map_load = self.declare_parameter("map_load", "").value
         scan_save = self.declare_parameter("scan_save", "").value   # 140：載入地圖後補掃，凍結時另存到這裡（不覆蓋 map_load）
         self.scan_save = ""
+        # 148：載入地圖後，未知的格子不等「位姿確認過」就照建圖時一樣寫（鎖住的已知格不會被改；原地圖檔不覆蓋）。
+        # 12-17 實車補掃 2 分鐘只寫了 22 張，灰色區域不會變
+        self.fill_unknown = self.declare_parameter("fill_unknown", True).value
+        self.anchored_once = False   # 開機定位（False → True）過了才補寫
         if self.map_load:
             self.load_map_package(self.map_load)
         self.scan_save = scan_save   # 載入時的那次凍結不存
@@ -351,6 +355,7 @@ class LiveMapper(Node):
         """slam_tf_bridge 的錨定狀態。重新錨定（False → True）後 anchor_settle_s 內時間戳的深度不整合。"""
         if msg.data and not self.anchored:
             self.settle_until = self.get_clock().now().nanoseconds * 1e-9 + self.anchor_settle_s
+            self.anchored_once = True
         self.anchored = msg.data
 
     def on_depth(self, msg: Image) -> None:
@@ -419,7 +424,8 @@ class LiveMapper(Node):
             self.write_registered(depth, t_map_cam, base, reg, stamp_s)
             return
         verified = stamp_s - self.verified_t <= self.verify_window_s
-        if self.scan_mode == 2 and self.mapper.locked is not None and not verified:
+        fill = bool(self.map_load) and self.fill_unknown and self.anchored and self.anchored_once
+        if self.scan_mode == 2 and self.mapper.locked is not None and not verified and not fill:
             self.stats["unverified"] += 1
             return
         t1 = time.monotonic()
