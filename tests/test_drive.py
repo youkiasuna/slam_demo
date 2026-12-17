@@ -266,3 +266,39 @@ def test_autopilot_side_near_overrides_straight(monkeypatch):
     assert pilot.approach(0.0, 0.5, 0, near_left) == (0.0, -0.5, False)     # 模型說左（近的那側）→ 改轉右
     pilot.turn_side = None
     assert pilot.approach(0.0, -0.5, 2, A.Clearance(left=0.8, center=2.0, right=2.0, scale=1.0)) == (0.15, 0.0, True)
+
+
+def test_frontier_direction_and_bias():
+    """146：往看得到最多 unknown 的方向偏；那一側不夠空就不偏。"""
+    import math
+
+    from drive.autopilot import AutoPilot, Clearance, PilotConfig
+    from drive.frontier import best_direction
+
+    grid = np.zeros((100, 100), np.int8)       # 5 × 5 m 全部已知空地
+    assert best_direction(grid, (0.0, 0.0), 0.05, (2.5, 2.5), 0.0) is None
+    grid[70:, 30:70] = -1                       # +y 方向（車頭朝 +x 時是左邊）有一塊沒看過
+    d = best_direction(grid, (0.0, 0.0), 0.05, (2.5, 2.5), 0.0)
+    assert d is not None and abs(d - math.pi / 2) < math.radians(31)
+    grid[60, :] = 100                           # 中間有牆擋住：看不到就不去
+    assert best_direction(grid, (0.0, 0.0), 0.05, (2.5, 2.5), 0.0) is None
+
+    pilot = AutoPilot(lambda bgr: (1, np.array([0.0, 1.0, 0.0])), None, G, PilotConfig(approach_m=0.6))
+    pilot.goal_heading = math.pi / 2
+    free = Clearance(left=2.0, center=2.0, right=2.0, scale=1.0)
+    assert pilot.approach(0.15, 0.0, 1, free) == (0.15, 0.3, False)
+    assert pilot.approach(0.15, 0.0, 1, Clearance(left=0.5, center=2.0, right=2.0, scale=1.0)) == (0.15, 0.0, False)
+
+
+def test_frontier_prefers_unseen_sides_over_far_ahead():
+    """146：正前方 1.5 m 以外沒看到、左側整片沒看過時，要往左而不是永遠直走。"""
+    import math
+
+    from drive.frontier import best_direction
+
+    grid = np.full((100, 100), -1, np.int8)
+    grid[35:65, 40:80] = 0                      # 車子周圍和前方 1.5 m 看過了
+    grid[65:, :] = -1                           # 左邊沒看過
+    grid[:35, :] = 100                          # 右邊是牆
+    d = best_direction(grid, (0.0, 0.0), 0.05, (2.5, 2.5), 0.0)
+    assert d is not None and d > math.radians(40)

@@ -166,7 +166,8 @@ function showAutoStatus(m) {
   $("aState").textContent = STATE_NAMES[s.state] || s.state;
   $("aState").className = s.state === "running" ? "" : (s.state === "idle" ? "" : "bad");
   if (s.p_smooth) {
-    $("aCls").textContent = `${CLS_NAMES[s.cls]}（${s.p_smooth.map((x) => x.toFixed(2)).join(" / ")}）`;
+    $("aCls").textContent = `${CLS_NAMES[s.cls]}（${s.p_smooth.map((x) => x.toFixed(2)).join(" / ")}）` +
+      (s.goal_deg != null ? `；未知區在${s.goal_deg >= 0 ? "左" : "右"} ${Math.abs(s.goal_deg)}°` : "");
     $("aCmd").textContent = `${s.v.toFixed(2)}, ${s.w.toFixed(2)}${s.blocked ? "（前方太近，不往前）" : ""}${s.held ? "（前方還空，先直走）" : ""}${s.stuck ? "（畫面不動，判定卡住，轉向脫困）" : ""}${s.sent ? "" : "　未送出"}`;
   }
   const c = s.clearance;

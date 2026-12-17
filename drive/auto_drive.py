@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 import threading
 import time
@@ -27,13 +28,17 @@ from pathlib import Path
 import numpy as np
 import rclpy
 from geometry_msgs.msg import Twist
+from nav_msgs.msg import OccupancyGrid
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, ReliabilityPolicy
+from rclpy.time import Time
+from tf2_ros import Buffer, TransformException, TransformListener
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
 from std_msgs.msg import Bool, String
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from drive.frontier import best_direction, wrap
 from drive.autopilot import PilotConfig, RunGate, SpinPulser, coast, load_pilot  # noqa: E402
 
 
@@ -57,6 +62,7 @@ class AutoDrive(Node):
         for k in ("v_fwd", "turn_w", "turn_v", "ema_s", "margin", "stop_m", "release_m"):
             p(k, float(getattr(defaults, k)))
         p("side_near_m", 0.45)   # 142：實車前方空但左側一路靠近到 0.24 m 仍直走而撞到；0.45 是起始值，沒有量測依據
+        p("explore_unknown", True)   # 146：有 /map 和 map → base_link 時（建圖圈），前方空就往未知區域偏
         p("approach_m", 0.6)   # 實車第一次（074）模型離障礙很遠就一直原地轉；0 = 完全照模型
         p("spin_on_s", 0.3)    # 原地轉「轉 0.3 s、停 0.4 s」（074：畫面晚到讓連續轉多轉 20–40°）；spin_off_s 0 = 連續轉
         p("spin_off_s", 0.4)
@@ -89,6 +95,13 @@ class AutoDrive(Node):
         self.create_subscription(Image, g("image_topic"), self.on_image, QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))
         self.create_subscription(Bool, "/auto_drive/enable", self.on_enable, 10)
         self.create_timer(1.0 / float(g("rate_hz")), self.tick)
+        self.grid, self.pose, self.goal_dir = None, None, None
+        if g("explore_unknown"):
+            latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+            self.create_subscription(OccupancyGrid, "/map", self.on_map, latched)
+            self.tf_buffer = Buffer()
+            self.tf_listener = TransformListener(self.tf_buffer, self)
+            self.create_timer(0.5, self.update_goal)
         self.last_state = "idle"
         self.last_status = -1e9
         self.get_logger().info(f"就緒：等待 /auto_drive/enable（直走 {cfg.v_fwd} m/s、轉彎 {cfg.turn_w} rad/s、"
@@ -101,6 +114,26 @@ class AutoDrive(Node):
 
     def on_enable(self, msg: Bool) -> None:
         self.gate.on_enable(msg.data, time.monotonic())
+
+    def on_map(self, msg: OccupancyGrid) -> None:
+        self.grid = msg
+
+    def update_goal(self) -> None:
+        """從目前的地圖找未知區域最多的方向，交給 pilot（沒有地圖或位姿就不偏）。"""
+        self.pilot.goal_heading = None
+        if self.grid is None:
+            return
+        try:
+            tf = self.tf_buffer.lookup_transform("map", "base_link", Time()).transform
+        except TransformException:
+            return
+        q, m = tf.rotation, self.grid
+        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        grid = np.asarray(m.data, np.int8).reshape(m.info.height, m.info.width)
+        self.goal_dir = best_direction(grid, (m.info.origin.position.x, m.info.origin.position.y), m.info.resolution,
+                                       (tf.translation.x, tf.translation.y), yaw, self.goal_dir)
+        if self.goal_dir is not None:
+            self.pilot.goal_heading = wrap(self.goal_dir - yaw)
 
     def publish_cmd(self, v: float, w: float) -> None:
         m = Twist()
@@ -136,6 +169,8 @@ class AutoDrive(Node):
             self.last_status = now
             st = {"state": state, "remaining_s": None if self.gate.remaining(now) is None else round(self.gate.remaining(now), 1),
                   "sent": state == "running", **(self.decision.as_dict() if self.decision else {})}
+            if self.pilot.goal_heading is not None:
+                st["goal_deg"] = round(math.degrees(self.pilot.goal_heading))
             self.status_pub.publish(String(data=json.dumps(st, ensure_ascii=False)))
 
 

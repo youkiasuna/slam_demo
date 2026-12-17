@@ -56,6 +56,7 @@ class PilotConfig:
     approach_m: float = 0.0   # > 0：前方中間比這個遠時直走，近了才照模型轉（0 = 完全照模型）
     side_min_m: float = 0.30  # 要轉的那一側這麼近有東西、另一側較空時改轉另一側
     side_near_m: float = 0.0  # 141+：左或右比這近時不套用「前方空就直走」，照模型轉、且轉離近的那側（0 = 關，142）
+    goal_w: float = 0.3       # 146：往未知區域偏的最大角速度（rad/s，邊走邊轉）；起始值，沒有量測依據
     stuck_diff: float = 4.0   # 卡住偵測：0.5 s 前後畫面平均差（0–255）低於這個
     escape_s: float = 1.5     # 卡住後原地轉幾秒
 
@@ -206,6 +207,15 @@ class AutoPilot:
         self.escape_until = -1e9
         self.last_forward = False
 
+    goal_heading: float | None = None   # 146：想去的方向相對車頭（rad，正 = 左）；None = 不偏，照舊直走
+
+    def goal_turn(self, cl: Clearance) -> float:
+        """前方空、要直走時往目標方向偏多少。那一側沒有 approach_m 的空間就不偏。"""
+        h = self.goal_heading
+        if h is None or abs(h) < math.radians(15) or (cl.left if h > 0 else cl.right) < self.cfg.approach_m:
+            return 0.0
+        return max(-self.cfg.goal_w, min(self.cfg.goal_w, 0.8 * h))
+
     def pick_side(self, want: float, cl: Clearance, near_m: float | None = None) -> float:
         """想轉 want（+1 左、−1 右）；那一側 side_min_m 內有東西、另一側較空時改轉另一側。"""
         mine, other = (cl.left, cl.right) if want > 0 else (cl.right, cl.left)
@@ -218,7 +228,7 @@ class AutoPilot:
         near = self.cfg.side_near_m > 0 and min(cl.left, cl.right) < near_m
         if cl.center >= limit and not near:
             self.turn_side = None
-            return self.cfg.v_fwd, 0.0, cls != 1
+            return self.cfg.v_fwd, self.goal_turn(cl), cls != 1
         if self.turn_side is None:
             if cls == 1:                    # 近了但模型說直走：照走，stop_m 由安全層接手
                 return v, w, False
