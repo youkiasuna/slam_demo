@@ -424,8 +424,7 @@ class LiveMapper(Node):
             self.write_registered(depth, t_map_cam, base, reg, stamp_s)
             return
         verified = stamp_s - self.verified_t <= self.verify_window_s
-        fill = bool(self.map_load) and self.fill_unknown and self.anchored and self.anchored_once
-        if self.scan_mode == 2 and self.mapper.locked is not None and not verified and not fill:
+        if self.scan_mode == 2 and self.mapper.locked is not None and not verified and not self.filling():
             self.stats["unverified"] += 1
             return
         t1 = time.monotonic()
@@ -441,6 +440,10 @@ class LiveMapper(Node):
             self.record.append((record_depth(depth), t_map_cam, xy, dist, stamp_s))
         self.history.maybe_snapshot(self.mapper, stamp_s, len(self.record))
 
+    def filling(self) -> bool:
+        """載入地圖、開機定位過、目前有錨定：未知格子不等位姿確認就寫（鎖住的已知格不會被改）。"""
+        return bool(self.map_load) and self.fill_unknown and self.anchored and self.anchored_once
+
     def write_registered(self, depth: np.ndarray, t_map_cam: np.ndarray, base: np.ndarray, reg, stamp_s: float) -> None:
         """map_write registered / registered_orb：比對完整通過就用修正後的位姿寫，否則（registered_orb）最近有小修正才用估計位姿寫。"""
         if reg is not None and (np.linalg.norm(reg[:2, 3] + reg[:2, :2] @ base[:2, 3] - base[:2, 3]) > self.write_reg_max_m
@@ -455,6 +458,8 @@ class LiveMapper(Node):
         elif self.map_write == "registered_orb" and stamp_s - self.small_corr_t <= 2.0:
             t_cam, t_base = t_map_cam, base
         elif self.map_write == "registered_verified" and stamp_s - self.verified_t <= self.verify_window_s:
+            t_cam, t_base = t_map_cam, base
+        elif self.filling():   # 148：實車走這條（map_write registered_verified）。只進 /map，比對參考（reg_mapper）不收
             t_cam, t_base = t_map_cam, base
         else:
             self.stats["unverified"] += 1
