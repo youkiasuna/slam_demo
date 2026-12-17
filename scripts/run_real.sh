@@ -194,6 +194,7 @@ MAP_WRITE=verified; NAV_LAYER=false
 [[ "$SCAN_MATCH" == 2 ]] && { MAP_WRITE=registered_verified; NAV_LAYER=true; }
 start mapper.log python nav/live_mapper.py --ros-args -p use_sim_time:=false -p depth_topic:=/camera/depth_est \
   -p freeze_mode:=known -p scan_match:="$SCAN_MATCH" -p map_write:="$MAP_WRITE" -p scan_nav_layer:="$NAV_LAYER" \
+  -p live_update:="$([[ "${LIVE_UPDATE:-1}" == 1 ]] && echo true || echo false)" \
   -p depth_dump:="$RUN/nav_depth.npz" -p lap_dump:="$RUN/lap_records.npz" -p max_range:="${MAP_MAX_RANGE:-1.5}" \
   -p origin_xy:="$MAP_ORIGIN" -p size_xy:="[$MAP_CELLS, $MAP_CELLS]" \
   ${MAP_SAVE:+-p map_save:="$MAP_SAVE/map.npz"} ${MAP_LOAD:+-p map_load:="$MAP_LOAD/map.npz"} \

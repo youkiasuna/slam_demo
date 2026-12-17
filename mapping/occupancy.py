@@ -172,6 +172,21 @@ class OccupancyMapper:
         self.locked_vals = self.logodds[self.locked].copy()
         return int(self.locked.sum())
 
+    def apply_seen(self, seen: np.ndarray, occupied_at: float, free_at: float) -> tuple[int, int]:
+        """鎖住的格子照 seen（這次另外累積的 log-odds）更新（160）：多次看到有東西（≥ occupied_at）的空地改成障礙，
+        多次看穿（≤ free_at）的障礙改成可通行。回傳（新增, 清掉）格數。沒鎖住的格子照一般整合更新。"""
+        if self.locked is None:
+            return 0, 0
+        p = self.params
+        occupied = self.logodds >= p.occupied_threshold
+        add = self.locked & ~occupied & (seen >= occupied_at)
+        remove = self.locked & occupied & (seen <= free_at)
+        if add.any() or remove.any():
+            self.logodds[add] = p.occupied_threshold + 0.1
+            self.logodds[remove] = p.free_threshold - 0.1
+            self.locked_vals = self.logodds[self.locked].copy()
+        return int(add.sum()), int(remove.sum())
+
     def restore_locked(self) -> None:
         if self.locked is not None:
             self.logodds[self.locked] = self.locked_vals
