@@ -223,7 +223,7 @@ if [[ "${GUARD:-1}" == 1 ]]; then
     -p openvins_match:="config_path:=$RUN/openvins/estimator_config.yaml" -p recovery_motion:="${RECOVERY_MOTION:-manual}" \
     -p input_topics:="/imu/data,/camera/camera_info" \
     -p startup_gap_m:="${STARTUP_GAP_M:-99.0}" -p start_unanchored:="$([[ -n "$MAP_LOAD" ]] && echo true || echo false)" \
-    "${STALL_ARGS[@]}"
+    "${STALL_ARGS[@]}" ${GUARD_PARAMS:-}
 else
   # GUARD=0（072）：不經過 vio_guard，遙控 / Nav2 指令直接給馬達；VIO 失效時不會停車、不會自己原地掃描，要有人看著
   start vio_guard.log python nav/cmd_passthrough.py
