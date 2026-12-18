@@ -208,6 +208,7 @@ if [[ "$RELOC" == 1 ]]; then
     -p depth_topic:=/camera/depth_est -p scan_anchor:="$SCAN_MATCH" -p keyframe_dump:="$RUN/lap_keyframes.pkl" \
     -p loop_posegraph:="$([[ "$LOOP_PG" == 1 ]] && echo true || echo false)" \
     ${LOOP_MAX_FRAC:+-p loop_max_frac:="$LOOP_MAX_FRAC"} \
+    ${RELOC_PARAMS:-} \
     ${BOOT_WINDOW_S:+-p boot_window_s:="$(printf %.1f "$BOOT_WINDOW_S")"} \
     ${MAP_SAVE:+-p map_save:="$MAP_SAVE/keyframes.pkl"} ${MAP_LOAD:+-p map_load:="$MAP_LOAD/keyframes.pkl"}
 fi
