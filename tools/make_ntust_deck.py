@@ -1,4 +1,4 @@
-"""專題報告簡報（台科大版型，18 頁）。版型背景取自以該範本製作的 PDF，不是原始 format.ppt。
+"""專題報告簡報（台科大版型，20 頁）。版型背景取自以該範本製作的 PDF，不是原始 format.ppt。
 
 需要 python-pptx（專案的 pixi 環境沒有，在別的環境跑）；先跑 pixi run python tools/plot_deck_figs.py。
 
@@ -150,7 +150,7 @@ def build_master(prs):
         ph._element.getparent().remove(ph._element)
 
     title, info = cover.placeholders[0], cover.placeholders[1]
-    place(title, 0.35, 3.4, 4.9, 1.15, MSO_ANCHOR.BOTTOM)
+    place(title, 0.35, 3.4, 5.4, 1.15, MSO_ANCHOR.BOTTOM)
     list_style(title, [(32, None, 0, 0, 0, True, "1F2F7A")])
     place(info, 0.35, 4.75, 4.6, 1.3)
     list_style(info, [(18, None, 0, 0, 0, False, "000000")])
@@ -314,7 +314,7 @@ def build() -> None:
 
     # 1 封面
     s = prs.slides.add_slide(cover)
-    s.shapes.title.text = "單目相機小車的\n建圖與自主導航"
+    s.shapes.title.text = "單目視覺慣性里程計之\n室內建圖與自主導航系統"
     fill_lines(s.placeholders[1].text_frame,
                [(0, "專題報告"), (0, "報告人：（請補）"), (0, "指導老師：（請補）　日期：（請補）")])
     s.notes_slide.notes_text_frame.text = "大家好，我們的題目是只用一顆手機鏡頭加 IMU，讓小車建圖並自己導航。"
@@ -335,6 +335,29 @@ def build() -> None:
     picture(s, ASSETS / "1_real/real_1214_iphone14_boxes_tag.jpg", FIG_X, TOP, FIG_W, BOTTOM - TOP)
     caption(s, "車上 iPhone 14 Plus 實際看到的畫面（本專題錄影，2026-12-14）")
 
+    # 4 相關研究
+    s = page("相關研究比較", note="和我們最接近的三篇：同樣用單目加 IMU 建 2D 地圖、同樣用深度模型建圖、同樣把手機裝在車上。")
+    table(s, 0.3, 1.2, [2.25, 1.55, 2.2, 1.95, 1.45], [
+        ["研究", "載具", "定位", "地圖", "實機導航"],
+        ["Ren et al., JFR 2025", "地面機器人", "VINS-Mono（單目＋IMU）", "特徵點→2D 格地圖", "模擬"],
+        ["MonoNav, ISER 2023", "37 g 無人機", "光流里程計", "深度模型→3D", "有，15 趟"],
+        ["Piggyback, arXiv 2025", "掃地機器人", "手機 IMU＋神經網路", "物品位置", "無"],
+        ["**本專題**", "差速小車", "OpenVINS（手機＋MPU6050）", "深度模型→2D 格地圖", "**有**（Nav2）"]],
+        row_h=0.7)
+    caption(s, "依各論文內文整理；載具、場地、感測器都不同，不比數字", x=0.3, w=9.4, y=5.3)
+
+    # 5 差異
+    s = page("和相關研究的差異", [
+        (0, "對 Ren 2025"), (1, "同樣 VIO→2D 地圖"), (1, "我們用**深度模型**補障礙"),
+        (0, "對 MonoNav"), (1, "我們用 VIO 定位"),
+        (0, "對 Piggyback"), (1, "我們讓車**自己導航**")],
+        "Ren 只用特徵點，畫面上沒特徵的牆和障礙容易漏；我們每個像素都有估距離。")
+    for name, x, label in (("ov_cam.png", FIG_X, "手機畫面"), ("ov_depth.png", FIG_X + 2.9, "本專題：每個像素的距離")):
+        px, py, pw, ph = picture(s, FIGS / name, x, 1.6, 2.7, 2.2)
+        text_box(s, px, py + ph + 0.05, pw, 0.3, [label], size=14, align=PP_ALIGN.CENTER)
+    text_box(s, FIG_X, 4.3, FIG_W, 0.8, ["載具、場地都不同，", "只比做法，不比數字"], size=18, align=PP_ALIGN.CENTER)
+    caption(s, "本專題實車錄影（2026-12-16）；Ren 2025 的地圖來自 VINS-Mono 的稀疏特徵點")
+
     # 4 Approach
     s = page("Approach：怎麼做", [
         (0, "手機傳畫面，**電腦運算**"),
@@ -353,6 +376,35 @@ def build() -> None:
     arrow(s, 7.9, TOP + 0.82 + 0.28, 8.35, TOP + 1.65, color=RED)
     arrow(s, 8.35, TOP + 2.8, 7.9, TOP + 4 * 0.82 + 0.28, color=RED)
     caption(s, "系統流程（本專題程式架構）")
+
+    # 7 操作流程圖
+    s = page("操作流程", [
+        (0, "先建圖"), (1, "繞房間一圈"), (1, "**迴環修正**漂移"),
+        (0, "再導航"), (1, "先**開機定位**"), (1, "在地圖上點目標"),
+        (0, "全部在網頁上操作")],
+        "建一次地圖之後就可以重複使用，每次開機要先認出自己在地圖哪裡。")
+    text_box(s, 4.3, 1.25, 2.3, 0.3, ["建新地圖"], size=18, bold=True, color=NAVY, align=PP_ALIGN.CENTER)
+    text_box(s, 7.25, 1.25, 2.3, 0.3, ["使用地圖"], size=18, bold=True, color=NAVY, align=PP_ALIGN.CENTER)
+    for i, t in enumerate(("繞房間一圈", "迴環修正", "存成地圖包")):
+        node(s, 4.3, 1.65 + i * 0.95, 2.3, 0.6, [t])
+        if i:
+            arrow(s, 5.45, 1.65 + i * 0.95 - 0.35, 5.45, 1.65 + i * 0.95)
+    node(s, 7.25, 1.65, 2.3, 0.6, ["載入地圖"])
+    node(s, 7.25, 2.6, 2.3, 0.6, ["開機定位"])
+    d = s.shapes.add_shape(MSO_SHAPE.DIAMOND, Inches(7.25), Inches(3.45), Inches(2.3), Inches(0.85))
+    d.fill.solid(); d.fill.fore_color.rgb = WHITE; d.line.color.rgb = NAVY; d.line.width = Pt(1.25); d.shadow.inherit = False
+    d.text_frame.margin_left = d.text_frame.margin_right = 0
+    fill_lines(d.text_frame, [(0, "認出位置？")], size=18, color=BLACK)
+    d.text_frame.paragraphs[0].alignment = PP_ALIGN.CENTER
+    node(s, 7.25, 4.6, 2.3, 0.6, ["點目標導航"])
+    arrow(s, 6.6, 3.55, 7.25, 1.95)
+    arrow(s, 8.4, 2.25, 8.4, 2.6)
+    arrow(s, 8.1, 3.2, 8.1, 3.45)
+    arrow(s, 9.0, 3.6, 9.0, 3.2, color=RED)
+    text_box(s, 9.1, 3.25, 0.6, 0.3, ["否"], size=18, color=RED)
+    arrow(s, 8.4, 4.3, 8.4, 4.6)
+    text_box(s, 8.45, 4.27, 0.5, 0.3, ["是"], size=18)
+    caption(s, "本專題網頁操作流程（hw/launcher.py）")
 
     # 5 Results and Impacts
     s = page("Results and Impacts：成果與影響", [
@@ -401,19 +453,10 @@ def build() -> None:
               title="9 次測試的成功次數", vmax=9.6, size=18)
     caption(s, "本專題模擬實測，9 次（更新紀錄 006）")
 
-    # 9 深度
-    s = page("深度：一顆鏡頭估距離", [
-        (0, "單張畫面估**每點距離**"), (1, "DA3 Metric Large"),
-        (0, "投到地面畫**障礙地圖**"),
-        (0, "實車用**原始輸出**"), (1, "不另做尺度校正")],
-        "只有一顆鏡頭沒有視差，所以用深度模型從單張畫面估距離。")
-    picture(s, ASSETS / "6_more/real_1208_depth_1.png", FIG_X, TOP, FIG_W, 1.98)
-    picture(s, ASSETS / "6_more/real_1208_depth_2.png", FIG_X, TOP + 2.0, FIG_W, 1.98)
-    caption(s, "實車錄影（2026-12-08）的原圖與模型深度")
-
     # 10 深度模型 模擬
     s = page("深度模型：老師與學生 (1/2)", [
-        (0, "用大模型教**小模型**"), (1, "知識蒸餾"),
+        (0, "單張估**每點距離**"),
+        (0, "大模型教小模型"),
         (0, "模擬誤差 AbsRel"), (1, "學生 **0.089**"), (1, "老師 0.095"),
         (0, "每張耗時"), (1, "15–21 ms 對 50 ms")],
         "模擬裡學生模型比老師快，平均誤差也略低。")
