@@ -8,10 +8,13 @@
 實車測試的文字整理：[12-16](實車測試_2026-12-16.md)、[12-17](實車測試_2026-12-17.md)。
 台科大版型的專題報告簡報（20 頁，附備忘稿）：`9_slides/專題報告.pptx`（`tools/make_ntust_deck.py`）。（請補）欄位要自己填。
 
-講稿：`講稿_專題簡報.md`（搭配網頁簡報 24 頁；逐頁講稿全部約 13 分 50 秒，跳過可跳過的頁約 11 分 35 秒、模型講解、問答準備）。
-書面報告：`11_report/專題書面報告.docx`（25 頁，由 `11_report/build_report.js` 產生）；交件檢查清單：`期末交件檢查清單.md`。
+講稿：`講稿_專題簡報.md`（搭配網頁簡報：主簡報 23 頁＋附錄 7 頁；逐頁講稿、模型講解、問答準備）。
+書面報告：`11_report/專題書面報告.docx`（30 頁，由 `11_report/build_report.js` 產生）；交件檢查清單：`期末交件檢查清單.md`。
 
 流程解析圖（`10_process/`，`tools/plot_process_figs.py`）：A 建圖流程時間軸、B 地圖與車上畫面對照（含迴環前後放大）、C 各模式運作矩陣、D 定位方法速度與誤差。
+
+實測環境與時序（`12_env/`）：`lab_map_obstacles.png` 實驗室地圖與手動框的障礙區 O1–O4、面積估計（`make_lab_map.py`）；`timing_sequence.png` 各資料流的時序圖（`make_timing.py`，數字由 `measure_latency.py` 從 12-16 nav1216d 的 bag 量出）。
+`6_more/launcher_page.png`：啟動頁截圖，IP 欄位已遮蔽。
 
 `2_mapping/1217_沿左牆路線.png`：12-17 沿左牆自動建圖的軌跡（建議章節：實車建圖）。
 
