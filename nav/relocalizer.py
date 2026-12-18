@@ -426,6 +426,22 @@ def plausible_anchor(anchor: np.ndarray, max_tilt_deg: float = 8.0, max_z_m: flo
     return tilt <= max_tilt_deg and abs(anchor[2, 3]) <= max_z_m and float(np.hypot(anchor[0, 3], anchor[1, 3])) <= max_xy_m
 
 
+def mv_fail_reasons(n_inl: int, total: int, rms: float, blocked: bool, uncertain: bool, cfg) -> list[str]:
+    """多視角錨點沒通過的條件（全部列出，空 = 通過）。更新紀錄 178：原本只寫第一個，
+    「位置在地圖的障礙物上」會蓋住內點比例太低（紀錄 177）。判斷條件和原本相同。"""
+    reasons = []
+    need = max(0.5 * total, 0.8 * cfg["mv_min_inliers"])
+    if n_inl < need:
+        reasons.append(f"內點 {n_inl} 低於門檻 {need:.0f}（{n_inl / max(total, 1):.0%}）")
+    if rms > cfg["mv_max_rms_px"]:
+        reasons.append(f"RMS {rms:.2f} px 超過 {cfg['mv_max_rms_px']:.1f}")
+    if blocked:
+        reasons.append("位置在地圖的障礙物上")
+    if uncertain:
+        reasons.append("不確定度太大")
+    return reasons
+
+
 def occupied_near(grid: np.ndarray, origin_xy, resolution: float, xy, radius: float) -> bool:
     """地圖（OccupancyGrid 的 data，H×W，100 = occupied）在 xy 半徑 radius 內有沒有 occupied 格。"""
     r = int(math.ceil(radius / resolution))
@@ -1108,10 +1124,9 @@ class Relocalizer(Node):
             if off > (10.0 if narrow else 30.0):
                 self.get_logger().info(f"{verdict}，朝向和失效前推算的 {math.degrees(predicted):.0f}° 差 {off:.0f}°，不接受")
                 return "朝向不符"
-        if (n_inl < max(0.5 * total, 0.8 * self.cfg["mv_min_inliers"]) or rms > self.cfg["mv_max_rms_px"] or blocked
-                or uncertain):
-            why = "位置在地圖的障礙物上" if blocked else ("不確定度太大" if uncertain else "不夠一致")
-            self.get_logger().info(f"{verdict}，{why}，繼續收集")
+        reasons = mv_fail_reasons(n_inl, total, rms, blocked, uncertain, self.cfg)
+        if reasons:
+            self.get_logger().info(f"{verdict}，{'、'.join(reasons)}，繼續收集")
             return "多視角不一致"
         self.get_logger().info(verdict + "，接受")
         self.publish_anchor(est[:2, 3], yaw_of(est[:3, :3]), stamp, narrow=narrow, nav_kf=not narrow)
