@@ -9,7 +9,7 @@ const {
 
 const A = path.join(__dirname, '..') + '/';
 const OUT = process.argv[2];
-const FONT = { ascii: 'Arial', hAnsi: 'Arial', eastAsia: 'Microsoft JhengHei', cs: 'Arial' };
+const FONT = { ascii: 'Times New Roman', hAnsi: 'Times New Roman', eastAsia: '標楷體', cs: 'Times New Roman' };
 const CW = 9638; // content width DXA (A4, 2 cm margins)
 
 // inline **bold** parser
@@ -20,14 +20,18 @@ function runs(text, opts = {}) {
     : new TextRun({ text: s, font: FONT, ...opts }));
 }
 const P = (t, o = {}) => new Paragraph({ children: runs(t, o.run || {}), spacing: { after: 120, line: 340 }, alignment: o.align, ...(o.p || {}) });
-const H1 = (t) => new Paragraph({ heading: HeadingLevel.HEADING_1, children: [new TextRun({ text: t, font: FONT })], pageBreakBefore: true });
-const H2 = (t) => new Paragraph({ heading: HeadingLevel.HEADING_2, children: [new TextRun({ text: t, font: FONT })] });
-const H3 = (t) => new Paragraph({ heading: HeadingLevel.HEADING_3, children: [new TextRun({ text: t, font: FONT })] });
+const CN = ['', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
+let chap = 0, h2k = 0, h3k = 0, sec = '', figK = 0, tabK = 0, figN = 0, tabN = 0;
+const H1 = (t) => { chap++; h2k = 0; h3k = 0; sec = String(chap); figK = 0; tabK = 0;
+  return new Paragraph({ heading: HeadingLevel.HEADING_1, children: [new TextRun({ text: `第${CN[chap]}章　${t}`, font: FONT })], pageBreakBefore: true }); };
+const H2 = (t) => { h2k++; h3k = 0; sec = `${chap}.${h2k}`; figK = 0; tabK = 0;
+  return new Paragraph({ heading: HeadingLevel.HEADING_2, children: [new TextRun({ text: `${sec}　${t}`, font: FONT })] }); };
+const H3 = (t) => { h3k++; return new Paragraph({ heading: HeadingLevel.HEADING_3, children: [new TextRun({ text: `${sec}.${h3k}　${t}`, font: FONT })] }); };
 const B = (t, lvl = 0) => new Paragraph({ numbering: { reference: 'bul', level: lvl }, children: runs(t), spacing: { after: 60, line: 320 } });
 const N = (t, ref = 'num') => new Paragraph({ numbering: { reference: ref, level: 0 }, children: runs(t), spacing: { after: 60, line: 320 } });
 const TODO = (t) => new Paragraph({ children: [new TextRun({ text: t, font: FONT, color: 'C2553F', bold: true })], spacing: { after: 120 } });
 
-const border = { style: BorderStyle.SINGLE, size: 4, color: 'BFC5CE' };
+const border = { style: BorderStyle.SINGLE, size: 4, color: '000000' };
 const borders = { top: border, bottom: border, left: border, right: border };
 function T(headers, rows, widths) {
   const sum = widths.reduce((a, b) => a + b, 0);
@@ -35,7 +39,7 @@ function T(headers, rows, widths) {
   w[w.length - 1] += CW - w.reduce((a, b) => a + b, 0);
   const cell = (txt, i, head) => new TableCell({
     width: { size: w[i], type: WidthType.DXA }, borders,
-    shading: head ? { fill: 'E8EBEF', type: ShadingType.CLEAR, color: 'auto' } : undefined,
+    shading: head ? { fill: 'D9D9D9', type: ShadingType.CLEAR, color: 'auto' } : undefined,
     margins: { top: 60, bottom: 60, left: 100, right: 100 },
     children: String(txt).split('\n').map(line => new Paragraph({ children: runs(line, { size: 20, bold: head || undefined }), spacing: { after: 0, line: 280 } })),
   });
@@ -45,44 +49,64 @@ function T(headers, rows, widths) {
       ...rows.map(r => new TableRow({ children: r.map((c, i) => cell(c, i, false)) }))],
   });
 }
-let figN = 0, tabN = 0;
-const TC = (t) => { tabN++; return new Paragraph({ children: [new TextRun({ text: `表 ${tabN}　${t}`, font: FONT, bold: true, size: 20 })], spacing: { before: 200, after: 80 }, keepNext: true }); };
-const tabRef = () => `表 ${tabN + 1}`;
+const TC = (t) => { tabK++; tabN++; return new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: `表 ${sec}-${tabK}　${t}`, font: FONT, bold: true, size: 22 })], spacing: { before: 200, after: 80 }, keepNext: true }); };
+const tabRef = () => `表 ${sec}-${tabK + 1}`;
+const figRef = () => `圖 ${sec}-${figK + 1}`;
 function F(file, cap, wpx = 600) {
-  figN++;
+  figK++; figN++;
   const p = A + file; const s = sizeOf(p);
   const h = Math.round(wpx * s.h / s.w);
   const type = p.endsWith('.jpg') ? 'jpg' : 'png';
   return [
     new Paragraph({ alignment: AlignmentType.CENTER, keepNext: true, spacing: { before: 160 }, children: [new ImageRun({ type, data: fs.readFileSync(p), transformation: { width: wpx, height: h }, altText: { title: cap, description: cap, name: path.basename(file) } })] }),
-    new Paragraph({ alignment: AlignmentType.CENTER, spacing: { after: 200 }, children: [new TextRun({ text: `圖 ${figN}　${cap}`, font: FONT, size: 20, color: '4A5568' })] }),
+    new Paragraph({ alignment: AlignmentType.CENTER, spacing: { after: 200 }, children: [new TextRun({ text: `圖 ${sec}-${figK}　${cap}`, font: FONT, size: 22 })] }),
   ];
+}
+// 甘特圖：每週一格，有紀錄的週塗色並寫筆數
+function GT(g, notes) {
+  const wItem = 2300, wNote = 2338, nW = g.weeks.length;
+  const wWeek = Math.floor((CW - wItem - wNote) / nW);
+  const widths = [wItem, ...Array(nW).fill(wWeek), CW - wItem - wNote - wWeek * nW + wNote];
+  const cell = (txt, i, opt = {}) => new TableCell({
+    width: { size: widths[i], type: WidthType.DXA }, borders,
+    shading: opt.fill ? { fill: opt.fill, type: ShadingType.CLEAR, color: 'auto' } : undefined,
+    margins: { top: 40, bottom: 40, left: 60, right: 60 },
+    children: String(txt).split('\n').map(line => new Paragraph({ alignment: opt.center ? AlignmentType.CENTER : undefined, children: runs(line, { size: 18, bold: opt.bold || undefined }), spacing: { after: 0, line: 260 } })),
+  });
+  const head = new TableRow({ tableHeader: true, children: [cell('工作項目', 0, { fill: 'D9D9D9', bold: true }),
+    ...g.weeks.map((w, k) => cell(`W${k + 1}\n${w}`, k + 1, { fill: 'D9D9D9', bold: true, center: true })),
+    cell('備註（相關紀錄）', nW + 1, { fill: 'D9D9D9', bold: true })] });
+  const rows = g.rows.map((r, j) => new TableRow({ children: [cell(r.name, 0),
+    ...r.counts.map((n, k) => cell(n ? String(n) : '', k + 1, { fill: n ? '9DC3E6' : undefined, center: true })),
+    cell(notes[j], nW + 1)] }));
+  return new Table({ width: { size: CW, type: WidthType.DXA }, columnWidths: widths, rows: [head, ...rows] });
 }
 const SP = () => new Paragraph({ children: [], spacing: { after: 60 } });
 
 const c = [];
+
 // ---------- cover ----------
-c.push(new Paragraph({ spacing: { before: 2400 }, alignment: AlignmentType.CENTER, children: [new TextRun({ text: '專題書面報告', font: FONT, size: 28, color: '4A5568' })] }));
-c.push(new Paragraph({ spacing: { before: 400, after: 200 }, alignment: AlignmentType.CENTER, children: [new TextRun({ text: '單目視覺慣性里程計之室內建圖與自主導航系統', font: FONT, size: 44, bold: true })] }));
-c.push(new Paragraph({ alignment: AlignmentType.CENTER, spacing: { after: 1600 }, children: [new TextRun({ text: 'Monocular Visual-Inertial Odometry for Indoor Mapping and Autonomous Navigation', font: FONT, size: 24, italics: true, color: '4A5568' })] }));
-for (const [k, v] of [['報告人', '高翊峰、蘇峰玄、許育銘'], ['指導老師', '（請補）'], ['系所', '（請補）'], ['日期', '2026 年 12 月 18 日']]) {
-  c.push(new Paragraph({ alignment: AlignmentType.CENTER, spacing: { after: 120 }, children: [new TextRun({ text: `${k}：`, font: FONT, size: 26, bold: true }), new TextRun({ text: v, font: FONT, size: 26, color: v.includes('請補') ? 'C2553F' : undefined })] }));
-}
-// ---------- abstract & toc ----------
-c.push(new Paragraph({ heading: HeadingLevel.HEADING_1, pageBreakBefore: true, children: [new TextRun({ text: '摘要', font: FONT })] }));
-c.push(P('本專題讓一台沒有光達、沒有深度相機、也沒有輪速編碼器的差速小車，只靠車上一支手機的單目相機與一顆 MPU6050 IMU，完成室內建圖、載入地圖後的開機定位，以及在地圖上指定目的地後的自主導航。車上只負責感測與驅動馬達，所有模型都在一台有 GPU 的電腦上執行，兩者以 WiFi 連線。'));
-c.push(P('這樣的硬體帶來四類問題：單目看不出尺度、單目沒有深度、誤差隨距離累積、無線傳輸有延遲。本專題分別以開源的 OpenVINS 視覺慣性里程計、單目公尺深度模型 DA3、自行實作的 ORB 特徵＋PnP 外觀迴環與位姿圖修正，以及安全監控節點因應，並以 Nav2 規劃路線。另以知識蒸餾訓練較快的學生深度模型，與 ResNet18 行為模仿組成「只看畫面自動駕駛」的模式。'));
-c.push(P('實車上，迴環修正把車子走過卻被畫成障礙的格子比例由 21.7% 降到 5.4%；開機定位有效的 12 次中成功 7 次；有紀錄的 7 個導航目標到達 3 個；模擬 28 個目標全部到達。主要的不穩定來源是實車導航中 VIO 被判失效。'));
-c.push(P('**關鍵詞**：單目視覺慣性里程計、單目深度估計、知識蒸餾、佔據格地圖、迴環修正、ROS 2、Nav2'));
-c.push(new Paragraph({ heading: HeadingLevel.HEADING_1, pageBreakBefore: true, children: [new TextRun({ text: '目錄', font: FONT })] }));
+const CV = (t, size, o = {}) => new Paragraph({ alignment: o.align || AlignmentType.CENTER, spacing: { before: o.before || 0, after: o.after || 160 }, indent: o.indent, children: runs(t, { size, bold: o.bold }) });
+c.push(CV('國立臺灣科技大學電機工程系', 32, { before: 1200 }));
+c.push(CV('115 學年度第 1 學期實務專題', 32, { after: 400 }));
+c.push(CV('專題成果報告', 36, { after: 600 }));
+c.push(CV('Monocular Visual-Inertial Odometry for Indoor Mapping and Autonomous Navigation', 40, { after: 200 }));
+c.push(CV('單目視覺慣性里程計之室內建圖與自主導航系統', 30, { after: 1400 }));
+const IND = { left: 1000 };
+c.push(new Paragraph({ indent: IND, spacing: { after: 160 }, children: [...runs('組　別：', { size: 26 }), new TextRun({ text: '（請補）', font: FONT, size: 26, color: 'C2553F' })] }));
+['高翊峰', '蘇峰玄', '許育銘'].forEach((n, i) => c.push(new Paragraph({ indent: IND, spacing: { after: 160 }, children: [
+  ...runs((i === 0 ? '組　員：' : '　　　　') + `姓名：${n}　　學號：`, { size: 26 }), new TextRun({ text: '（請補）', font: FONT, size: 26, color: 'C2553F' })] })));
+c.push(new Paragraph({ indent: IND, spacing: { before: 400, after: 600 }, children: runs('指導老師：＿＿＿＿＿＿＿＿＿＿＿＿（簽名）', { size: 26 }) }));
+c.push(CV('中華民國 115 年 12 月 18 日', 28));
+// ---------- toc ----------
+c.push(new Paragraph({ pageBreakBefore: true, alignment: AlignmentType.CENTER, spacing: { after: 240 }, children: runs('目錄', { size: 32, bold: true }) }));
 c.push(new TableOfContents('目錄', { hyperlink: true, headingStyleRange: '1-2' }));
-c.push(P('（在 Word 中按右鍵「更新功能變數」即可產生目錄頁碼。）', { run: { color: '6B7585', size: 20 } }));
 
 // ---------- 1 ----------
-c.push(H1('第 1 章　緒論與設計動機'));
-c.push(H2('1.1 專題目標與使用情境'));
+c.push(H1('緒論'));
+c.push(H2('研究背景'));
 c.push(P('本專題要回答的問題是：**只用一支手機的單目相機加上 IMU，小車能不能建出室內地圖，並自主導航到使用者指定的地點？** 使用方式是：先讓車子在室內繞一圈建出地圖並存檔；之後開機載入地圖，車子自己認出所在位置；使用者在網頁地圖上點目的地，車子規劃路線開過去。'));
-c.push(H2('1.2 為什麼只用單鏡頭＋IMU，並把運算放在電腦端'));
+c.push(H2('研究動機：為什麼只用單鏡頭＋IMU，並把運算放在電腦端'));
 c.push(H3('設計動機：不使用光達與深度相機的應用情境'));
 c.push(P('光達與深度相機是室內機器人建圖的常見感測器。本專題刻意不使用它們，目的是探討「只有一般相機與 IMU」時系統能做到什麼程度。以下情境都會遇到這個限制：'));
 c.push(B('**沿用已經有的手機**：手機本身就有相機，不必另外購買感測器。Piggyback [15] 也是把手機裝在既有的機器人上當感測器。'));
@@ -96,31 +120,10 @@ c.push(T(['考量', '依據（可追溯）'], [
   ['車上只做感測與驅動', '手機只負責經網頁傳影像；ESP32 只讀 IMU、收左右輪 duty（hw/esp32_bridge.py）'],
   ['換感測器只要重新校正', 'iPhone 11 換成 iPhone 14 Plus 時，只重做相機內參與相機–IMU 校正（紀錄 122），車上程式不變'],
   ['模型更新不必改車', '深度模型、行為模仿模型的更換都在電腦端完成（紀錄 089 把實車地圖改用教師模型）'],
-  ['代價：無線延遲', '影像從手機傳到電腦的延遲中位 56 ms、最慢的 10% 超過 454 ms（第 4.3 節）；第 2 章說明對策'],
+  ['代價：無線延遲', '影像從手機傳到電腦的延遲中位 56 ms、最慢的 10% 超過 454 ms（2.4 節）；1.3 節說明對策'],
 ], [1.3, 4.7]));
-c.push(H2('1.3 系統輸入、輸出與兩項任務'));
-c.push(TC('系統的輸入與輸出'));
-c.push(T(['項目', '內容'], [
-  ['輸入', '車上手機（iPhone 14 Plus）後鏡頭 640×480 影像，15 Hz；車上 ESP32 讀取的 MPU6050 IMU，約 200 Hz'],
-  ['輸出', '2D 佔據格地圖、車子在地圖上的位置與朝向、送給馬達的左右輪 duty'],
-  ['使用者操作', '啟動頁選擇建新地圖或載入舊地圖；遙控網頁可搖桿遙控、在地圖上點目標、停車'],
-], [1, 5]));
-c.push(N('**建圖**：車子（由搖桿或自動駕駛）在室內繞一圈，回到走過的地方時做迴環修正，產出地圖包（佔據格地圖與關鍵幀）。'));
-c.push(N('**指定目的地導航**：載入地圖包後開機定位，使用者在地圖上點目標，由 Nav2 規劃路線並控制車子到達。'));
-c.push(H2('1.4 範圍、假設與成功判準'));
-c.push(B('室內平地、2D 地圖；輪速編碼器與雙目只在模擬當對照組，實車不加裝。'));
-c.push(B('模擬（Gazebo）提供的真值只用於評分與資料收集時的駕駛，不進入定位或導航。'));
-c.push(TC('成功判準'));
-c.push(T(['任務', '判定方式', '限制'], [
-  ['導航到達', 'Nav2 判定車子距目標 ≤ 0.1 m（xy_goal_tolerance），不要求朝向', '實車用系統自估的位置，沒有外部真值'],
-  ['模擬導航精度', '以 Gazebo 真值計算停車位置距目標 ≤ 0.2 m', '只在模擬'],
-  ['開機定位成功', '重新定位模組在地圖上錨定（通過多視角一致性與深度核對）', '實車沒有真值核對錨定是否正確'],
-  ['建圖完成', '繞行一圈並完成迴環修正，產出地圖包', '地圖品質以「走過的格子被畫成障礙的比例」間接評估'],
-], [1.2, 2.6, 2.2]));
-
-// ---------- 2 ----------
-c.push(H1('第 2 章　硬體選擇帶來的問題與解決方法'));
-c.push(P('第 1 章的硬體選擇直接造成以下問題。'+tabRef()+'每一列由左到右是：硬體限制、造成的問題、本專題用的方法，以及實測結果；方法的細節在第 4 章，數據在第 6～8 章。'));
+c.push(H2('硬體限制帶來的問題與解決方法'));
+c.push(P('上述硬體選擇直接造成以下問題。'+tabRef()+'每一列由左到右是：硬體限制、造成的問題、本專題用的方法，以及實測結果；方法的細節在第二章，數據在第三章。'));
 c.push(TC('硬體限制 → 問題 → 方法 → 實測'));
 c.push(T(['硬體限制', '造成的問題', '解決方法', '實測結果'], [
   ['只有一顆鏡頭', '影像看不出移動了幾公尺（尺度）', '視覺慣性里程計 OpenVINS：用 IMU 加速度推出公尺尺度；建圖時讓車子加減速', '模擬強激勵 ATE 0.20–0.29 m；近等速時單目 3/3 發散（紀錄 058）'],
@@ -132,9 +135,7 @@ c.push(T(['硬體限制', '造成的問題', '解決方法', '實測結果'], [
   ['自動駕駛需要即時深度', 'DA3 每張 50 ms，不夠快', '知識蒸餾出學生模型（每張 15–21 ms），只用在安全層', '學生模型近處高估較多，所以地圖仍用 DA3（紀錄 089）'],
 ], [1.1, 1.5, 2.1, 1.7]));
 
-// ---------- 3 ----------
-c.push(H1('第 3 章　方法來源與本專題貢獻'));
-c.push(H2('3.1 相近研究的比較'));
+c.push(H2('文獻回顧'));
 c.push(TC('相近研究比較'));
 c.push(T(['研究', '載具', '定位', '地圖', '實機導航', '與本專題的關係'], [
   ['Ren et al., JFR 2025 [13]', '地面機器人', 'VINS-Mono（單目＋IMU）', '特徵點 → 2D 佔據格', '只在模擬', '題目最接近；地圖只用稀疏特徵點'],
@@ -143,7 +144,7 @@ c.push(T(['研究', '載具', '定位', '地圖', '實機導航', '與本專題�
   ['本專題', '小車＋手機', 'OpenVINS（單目＋IMU）', 'DA3 深度 → 2D 佔據格', '有', '—'],
 ], [1.5, 1, 1.4, 1.4, 0.8, 1.8]));
 c.push(P('研究內容依各論文本文整理（report_assets/同類論文圖表對照.md）；載具與場地不同，只比做法、不比數字。'));
-c.push(H2('3.2 別人做的：使用的開源程式與模型'));
+c.push(H2('使用的開源程式與模型（別人做的部分）'));
 c.push(P(tabRef()+'列出本專題直接使用、修改或作為起點的開源程式與預訓練模型。版本取自 third_party 目錄的 git commit 與 pixi.lock；授權取自各專案 LICENSE 或模型頁，標「未查」者尚未核對。'));
 c.push(TC('開源程式與模型'));
 c.push(T(['名稱', '作者／維護者', '網址', '版本', '授權', '本專題的用法'], [
@@ -158,7 +159,7 @@ c.push(T(['名稱', '作者／維護者', '網址', '版本', '授權', '本專�
   ['OpenCV', 'OpenCV 團隊', 'opencv.org', '4.x', '未查', 'ORB 特徵、PnP 求解函式'],
   ['ROS 2 Jazzy、RViz、Gazebo Harmonic', 'Open Robotics 等', 'ros.org、gazebosim.org', 'Jazzy / Harmonic', '未查', '通訊框架、視覺化、模擬'],
 ], [1.3, 1.3, 1.6, 1, 0.8, 1.6]));
-c.push(H2('3.3 我們做的：本專題的貢獻'));
+c.push(H2('專題貢獻（我們做的部分）'));
 c.push(TC('本專題自行完成的部分'));
 c.push(T(['類別', '項目', '程式', '紀錄'], [
   ['修改開源程式', 'OpenVINS 6 個補丁：ROS 2 Jazzy 移植、靜止提示、原地轉提示、零速輸出、偏差先驗、輪速輸入', 'patches/open_vins_*.patch', '—'],
@@ -174,20 +175,20 @@ c.push(T(['類別', '項目', '程式', '紀錄'], [
   ['自行開發', '模擬場景、評估與畫圖工具', 'sim/、tools/', '—'],
   ['實驗設計', '每個環節都在相同資料上比較兩種以上做法；實車用貼紙量距驗證深度', '—', '006、008、010、089'],
 ], [1, 2.8, 1.8, 0.8]));
-c.push(H2('3.4 團隊分工'));
-c.push(TC('團隊分工'));
-c.push(T(['成員', '負責模組', '具體工作', '可檢視的成果'], [
-  ['高翊峰', '（請補）', '（請補）', '（請補）'],
-  ['蘇峰玄', '（請補）', '（請補）', '（請補）'],
-  ['許育銘', '（請補）', '（請補）', '（請補）'],
-], [1, 1.5, 2.5, 2]));
-c.push(TODO('（請補：每位成員具體負責的模組與成果，例如對應的程式檔或更新紀錄編號。）'));
-c.push(H2('3.5 小結'));
 c.push(P('既有研究已證明「單目＋IMU 建 2D 地圖」與「單目深度建圖導航」各自可行，但 Ren 等人的地圖只用稀疏特徵點、導航只在模擬，MonoNav 的定位不是視覺慣性。開源的 OpenVINS、DA3 與 Nav2 提供了定位、深度與導航的基礎，但它們之間的整合、迴環修正、開機定位與安全監控沒有現成方案，這些是本專題自己完成的部分。'));
 
-// ---------- 4 ----------
-c.push(H1('第 4 章　系統架構'));
-c.push(H2('4.1 硬體'));
+// ---------- 2 ----------
+c.push(H1('系統架構'));
+c.push(H2('系統輸入、輸出與兩項任務'));
+c.push(TC('系統的輸入與輸出'));
+c.push(T(['項目', '內容'], [
+  ['輸入', '車上手機（iPhone 14 Plus）後鏡頭 640×480 影像，15 Hz；車上 ESP32 讀取的 MPU6050 IMU，約 200 Hz'],
+  ['輸出', '2D 佔據格地圖、車子在地圖上的位置與朝向、送給馬達的左右輪 duty'],
+  ['使用者操作', '啟動頁選擇建新地圖或載入舊地圖；遙控網頁可搖桿遙控、在地圖上點目標、停車'],
+], [1, 5]));
+c.push(N('**建圖**：車子（由搖桿或自動駕駛）在室內繞一圈，回到走過的地方時做迴環修正，產出地圖包（佔據格地圖與關鍵幀）。'));
+c.push(N('**指定目的地導航**：載入地圖包後開機定位，使用者在地圖上點目標，由 Nav2 規劃路線並控制車子到達。'));
+c.push(H2('硬體'));
 c.push(TODO('（請補：實車照片，標出手機、ESP32、MPU6050、L298N、馬達與電源的位置。）'));
 c.push(TC('硬體元件'));
 c.push(T(['位置', '元件', '用途'], [
@@ -200,7 +201,7 @@ c.push(T(['位置', '元件', '用途'], [
   ['網路', 'WiFi 路由器', '手機連 5 GHz、ESP32 連 2.4 GHz（docs/HARDWARE.md）'],
 ], [0.8, 2, 3.2]));
 c.push(P('車身範圍 0.265 × 0.16 m（手機左右端各離中線 8 cm）、輪距 0.245 m、後輪半徑 0.031 m（hw/car.yaml，實量）；規劃用的車寬左右各多留 3 cm（紀錄 150）。手機與 MPU6050 都剛性固定在車上，因為相機–IMU 之間的相對位置是固定參數。'));
-c.push(H2('4.2 軟體：各模型的功用'));
+c.push(H2('軟體：各模型的功用'));
 c.push(P('系統裡有五個模型或演算法核心，各自回答一個問題。'+tabRef()+'列出它們的功用、輸入輸出與來源；每個模組的細節接在表後。'));
 c.push(TC('各模型的功用'));
 c.push(T(['模型', '回答的問題', '輸入', '輸出', '來源'], [
@@ -211,30 +212,30 @@ c.push(T(['模型', '回答的問題', '輸入', '輸出', '來源'], [
   ['ResNet18 行為模仿', '沒有地圖時往哪走？', '影像', '左／直／右', '自行訓練'],
 ], [1.6, 1.3, 1.5, 1.6, 0.9]));
 const mod = (name, rows) => { c.push(H3(name)); c.push(T(['項目', '說明'], rows, [1, 5])); c.push(SP()); };
-mod('(1) OpenVINS：視覺慣性里程計', [
+mod('OpenVINS：視覺慣性里程計', [
   ['處理', 'MSCKF 濾波：追蹤影像特徵點，與 IMU 積分一起估計位置、速度、朝向與 IMU 偏差；每張影像更新一次，不回頭修改過去'],
   ['角色', '建圖、迴環與導航都依賴它的位姿'],
 ]);
-mod('(2) DA3 與佔據格建圖', [
+mod('DA3 與佔據格建圖', [
   ['處理', 'DA3 輸出標準焦距 300 px 下的深度，乘以 mean(fx, fy)/300 換成公尺；live_mapper 依「拍下這張影像時」的位姿，把每個像素投影到地面平面並更新佔據格的 log-odds（高於 0.6 為障礙、低於 −0.6 為空地）'],
   ['角色', '產生導航用的地圖；同時輸出前方障礙點雲給 Nav2 的區域代價地圖'],
 ]);
-mod('(3) 知識蒸餾：學生深度模型', [
+mod('知識蒸餾：學生深度模型', [
   ['教師／學生', '教師：DA3 Metric Large（每張約 50 ms）。學生：Depth-Anything-V2-Small（24.8 M 參數，輸入 392×294）'],
   ['資料與監督', '教師標註的 17764 張影像（模擬 16325、實車 1439）；損失為學生與教師輸出之間的 SILog（λ = 0.85）；不用 Gazebo 真值訓練'],
   ['動機與驗證', '學生每張 15–21 ms，與行為模仿合計約 23 ms，跟得上 15 fps；但實車 0.75 m 內高估 +79%（教師 +14%），因此只用在自動駕駛的安全層'],
 ]);
-mod('(4) 重新定位、外觀迴環與開機定位', [
+mod('重新定位、外觀迴環與開機定位', [
   ['關鍵幀', '每移動 0.3 m 或轉 15° 存一個：ORB 特徵 1000 點、深度、位姿'],
   ['迴環', '目前畫面與舊關鍵幀比對特徵，以 PnP（RANSAC，重投影誤差 3 px）求位姿；內點 ≥ 100 才接受。找到迴環後以位姿圖修正整條軌跡並重建地圖'],
   ['開機定位', '每 0.5 s 與所有關鍵幀比對；30 s 內累積多個視角，要求內點 ≥ 150、視角分布 ≥ 45°、重投影誤差 ≤ 2 px，並以深度核對避免認錯'],
 ]);
-mod('(5) 只看畫面自動駕駛與自動建圖', [
+mod('只看畫面自動駕駛與自動建圖', [
   ['處理', 'ResNet18 判斷左／直／右，學生模型深度構成安全層（前方太近不准前進）。自動建圖另有沿左牆模式：與左側障礙保持約 0.35 m、繞回原處自動停車，並前往最近的未掃描區域（門檻沒有量測依據）'],
   ['角色', '沒有地圖時讓車子自己開；指令同樣經過安全監控'],
 ]);
-c.push(H2('4.3 資料傳輸'));
-c.push(P('圖 1 是實車的資料流。車上的手機與 ESP32 透過 WiFi 把資料送到電腦，電腦上的 ROS 2 節點彼此以主題（topic）交換資料，最後的馬達指令再經 WiFi 送回 ESP32。'+tabRef()+'的頻率與延遲是從 12-16 實車錄影 nav1216d（約 880 s）的時間戳量測（report_assets/12_env/measure_latency.py）。'));
+c.push(H2('資料傳輸'));
+c.push(P(figRef()+' 是實車的資料流。車上的手機與 ESP32 透過 WiFi 把資料送到電腦，電腦上的 ROS 2 節點彼此以主題（topic）交換資料，最後的馬達指令再經 WiFi 送回 ESP32。'+tabRef()+'的頻率與延遲是從 12-16 實車錄影 nav1216d（約 880 s）的時間戳量測（report_assets/12_env/measure_latency.py）。'));
 c.push(...F('7_diagrams/system_dataflow.png', '實車系統資料流（橘：車上硬體；藍：定位；綠：建圖與導航；紅線：控制指令；虛線：監控）'));
 c.push(TC('各段資料傳輸（12-16 nav1216d 量測）'));
 c.push(T(['路段', '方式', '頻率', '延遲（時間戳到電腦收到）'], [
@@ -244,8 +245,8 @@ c.push(T(['路段', '方式', '頻率', '延遲（時間戳到電腦收到）'],
   ['電腦內部：Nav2 → 安全監控 → 橋接', '/cmd_vel_nav → /cmd_vel_safe → /cmd_vel', '20 Hz', '兩段合計中位約 1.8 ms'],
   ['電腦 → ESP32：馬達', 'UDP，16 bytes：序號＋左右輪 duty', '20 Hz', 'ESP32 超過 300 ms 沒收到就停車'],
 ], [1.6, 2.2, 1.3, 1.9]));
-c.push(H2('4.4 時序：每個模型需要哪些資料、什麼時候算'));
-c.push(P('圖 2 以 600 ms 為例畫出各模組的時間關係。相機每 67 ms 拍一張，傳到電腦約 56 ms；OpenVINS 結合同一段時間的 IMU 輸出位姿；DA3 不是每張都算，約每 0.2 s 取最新一張推論 50 ms；建圖用深度與「該影像時刻」的位姿更新格子；Nav2 每 50 ms 算一次速度，經安全監控後由橋接節點送出。'));
+c.push(H2('時序：每個模型需要哪些資料、什麼時候算'));
+c.push(P(figRef()+' 以 600 ms 為例畫出各模組的時間關係。相機每 67 ms 拍一張，傳到電腦約 56 ms；OpenVINS 結合同一段時間的 IMU 輸出位姿；DA3 不是每張都算，約每 0.2 s 取最新一張推論 50 ms；建圖用深度與「該影像時刻」的位姿更新格子；Nav2 每 50 ms 算一次速度，經安全監控後由橋接節點送出。'));
 c.push(...F('12_env/timing_sequence.png', '實車資料時序（頻率與傳輸延遲為 12-16 錄影量測；DA3 推論時間 50 ms 為模擬量測；建圖整合時機依程式邏輯繪製）'));
 c.push(TC('每個模組需要的資料'));
 c.push(T(['模組', '需要的資料', '更新時機', '輸出'], [
@@ -257,7 +258,7 @@ c.push(T(['模組', '需要的資料', '更新時機', '輸出'], [
   ['vio_guard', '速度指令、VIO、地板里程、各感測資料的到達時間', '每個指令；狀態 10 Hz', '放行或改送 0'],
   ['學生模型＋ResNet18', '最新一張影像', '每張約 23 ms', '左／直／右、前方距離'],
 ], [1.3, 2.2, 1.9, 1.2]));
-c.push(H2('4.5 ROS 2 與 RViz 的角色'));
+c.push(H2('ROS 2 與 RViz 的角色'));
 c.push(P('**ROS 2 Jazzy** 是整個系統的通訊框架：每個功能是一個節點，節點之間透過主題傳資料，座標關係由 TF 樹管理。TF 樹為 map → odom → base_link → 相機／IMU：odom → base_link 由 VIO 提供，map → odom 由重新定位的修正量決定，base_link 到相機、IMU 的固定關係由 hw/car.yaml 產生。'));
 c.push(TC('主要節點與主題'));
 c.push(T(['節點', '訂閱', '發布'], [
@@ -273,7 +274,7 @@ c.push(T(['節點', '訂閱', '發布'], [
 ], [1.8, 2.2, 2.2]));
 c.push(P('**RViz** 是 ROS 2 的視覺化工具，本專題用來即時檢查系統狀態（nav/config/slam_demo.rviz）：建圖結果（/map）、全域與區域代價地圖、全域路徑（/plan）與局部路徑、深度障礙點雲、SLAM 位姿（/slam/odom）、相機畫面、車體範圍與目標。'));
 c.push(...F('6_more/real_1214_replay_rviz.png', 'RViz 畫面（12-14 錄影重播時截取，只當介面示意）', 520));
-c.push(H2('4.6 送給馬達的訊號與軌跡呈現'));
+c.push(H2('送給馬達的訊號與軌跡呈現'));
 c.push(P('速度指令的路徑是：Nav2 控制器（或遙控網頁、自動駕駛）輸出前進速度 v 與轉向角速度 ω → vio_guard 檢查定位是否正常 → /cmd_vel → esp32_bridge 依差速運動學換成左右輪 duty（−1～1）→ UDP 封包送到 ESP32 → ESP32 輸出 PWM 給 L298N 驅動左右馬達。'));
 c.push(TC('指令換算'));
 c.push(T(['步驟', '內容'], [
@@ -282,17 +283,29 @@ c.push(T(['步驟', '內容'], [
   ['靜摩擦補償', '非零 duty 映射到 0.687～1（輪子剛開始轉的 duty，hw/car.yaml），指令接近 0 時直接給 0'],
   ['保護', 'esp32_bridge 超過 0.5 s 沒收到 /cmd_vel 就送 0；ESP32 超過 300 ms 沒收到封包就停車'],
 ], [1.2, 4.8]));
-c.push(P('**軌跡呈現**：OpenVINS 的位姿在 RViz 中顯示為車子沿途的位置箭頭，遙控網頁則把位姿畫在地圖上；每輪的估計軌跡另存成 TUM 格式（slam_base.tum），事後畫成軌跡圖（例如第 6 章的實車導航軌跡）。這些軌跡都是系統的估計值，實車沒有外部真值。'));
-c.push(H2('4.7 實際操作畫面與操作流程'));
+c.push(P('**duty 與 PWM**：duty 就是 PWM 的工作週期。ESP32 以 20 kHz、10 bit 的 PWM 輸出到 L298N 的 ENA／ENB 腳位（寫入值＝|duty|×1023），duty 的正負號決定 IN1／IN2（IN3／IN4）的高低，也就是馬達正轉或反轉（firmware/esp32_car/esp32_car.ino）。'));
+c.push(P('**軌跡呈現**：OpenVINS 的位姿在 RViz 中顯示為車子沿途的位置箭頭，遙控網頁則把位姿畫在地圖上；每輪的估計軌跡另存成 TUM 格式（slam_base.tum），事後畫成軌跡圖（例如 3.7 節的實車導航軌跡）。這些軌跡都是系統的估計值，實車沒有外部真值。'));
+c.push(H2('實際操作畫面與操作流程'));
 c.push(...F('6_more/launcher_page.png', '啟動頁：輸入 ESP32 位址，選擇建新地圖、載入建好的地圖或看畫面自動避障（IP 已遮蔽）', 520));
 c.push(...F('6_more/real_1214_replay_web_dashboard.png', '遙控網頁：定位狀態、地圖與規劃路線、車上畫面、搖桿與停車鍵（12-14 錄影重播時截取）', 300));
 c.push(...F('7_diagrams/system_workflow.png', '操作流程（網頁啟動）', 400));
 c.push(...F('10_process/C_模式運作矩陣.png', '各運作模式啟用的模組（深藍：運作；淺藍：部分運作；灰：不運作）'));
 
-// ---------- 5 ----------
-c.push(H1('第 5 章　實測環境'));
-c.push(H2('5.1 實驗室地圖與障礙區域'));
-c.push(P('實車測試都在同一間實驗室進行。圖 '+(figN+1)+' 是 12-17 建好的地圖（map_1217_1701_scan_1217_192029），橘框 O1–O4 是室內主要的障礙區域。以下面積由地圖格子計算（每格 0.05 m），是系統估計值；實際量測值待補。'));
+// ---------- 3 ----------
+c.push(H1('實驗數據'));
+c.push(H2('研究方法、範圍與成功判準'));
+c.push(B('室內平地、2D 地圖；輪速編碼器與雙目只在模擬當對照組，實車不加裝。'));
+c.push(B('模擬（Gazebo）提供的真值只用於評分與資料收集時的駕駛，不進入定位或導航。'));
+c.push(TC('成功判準'));
+c.push(T(['任務', '判定方式', '限制'], [
+  ['導航到達', 'Nav2 判定車子距目標 ≤ 0.1 m（xy_goal_tolerance），不要求朝向', '實車用系統自估的位置，沒有外部真值'],
+  ['模擬導航精度', '以 Gazebo 真值計算停車位置距目標 ≤ 0.2 m', '只在模擬'],
+  ['開機定位成功', '重新定位模組在地圖上錨定（通過多視角一致性與深度核對）', '實車沒有真值核對錨定是否正確'],
+  ['建圖完成', '繞行一圈並完成迴環修正，產出地圖包', '地圖品質以「走過的格子被畫成障礙的比例」間接評估'],
+], [1.2, 2.6, 2.2]));
+
+c.push(H2('實測環境：實驗室地圖與障礙區域'));
+c.push(P('實車測試都在同一間實驗室進行。'+figRef()+' 是 12-17 建好的地圖（map_1217_1701_scan_1217_192029），橘框 O1–O4 是室內主要的障礙區域。以下面積由地圖格子計算（每格 0.05 m），是系統估計值；實際量測值待補。'));
 c.push(...F('12_env/lab_map_obstacles.png', '實驗室地圖與主要障礙區域（系統估計；黑：障礙、白：空地、灰：沒看過；紅星：出發點）'));
 c.push(TC('場地面積'));
 c.push(T(['項目', '地圖估計', '實量'], [
@@ -309,7 +322,7 @@ c.push(T(['編號', '實物', '框的大小（地圖估計）', '框內障礙格
   ['O4', '（請補）', '1.40 × 1.30 m', '1.24 m²', '（請補）'],
 ], [0.7, 1.5, 1.7, 1.4, 1.5]));
 c.push(P('障礙區域的框是依地圖手動框選（report_assets/12_env/make_lab_map.py），不是自動偵測；請依實物修正框的位置與名稱。', { run: { color: '6B7585', size: 20 } }));
-c.push(H2('5.2 測試條件'));
+c.push(H2('測試條件'));
 c.push(TC('實車測試條件'));
 c.push(T(['日期', '手機', '內容', '紀錄'], [
   ['12-02', 'iPhone 11', '建圖錄影（迴環修正前後比較）', '080、081'],
@@ -320,27 +333,24 @@ c.push(T(['日期', '手機', '內容', '紀錄'], [
 ], [0.8, 1.2, 3, 1]));
 c.push(P('實車沒有外部定位系統；除另外註明「實量」者外，位置與誤差都是系統自己的估計。'));
 
-// ---------- 6 ----------
-c.push(H1('第 6 章　實體成果展示'));
-c.push(H2('6.1 建圖流程'));
-c.push(P('圖 '+(figN+1)+' 是實車建圖一圈的時間軸，每一列依序是相機畫面、DA3 深度、目前的路線與地圖。回到起點時位置已漂移 0.40 m；系統在第 249 s 認出起點，2.2 s 內完成修正，再用 1139 張深度重建整張地圖。'));
+c.push(H2('建圖流程'));
+c.push(P(''+figRef()+' 是實車建圖一圈的時間軸，每一列依序是相機畫面、DA3 深度、目前的路線與地圖。回到起點時位置已漂移 0.40 m；系統在第 249 s 認出起點，2.2 s 內完成修正，再用 1139 張深度重建整張地圖。'));
 c.push(...F('10_process/A_建圖流程時間軸.png', '實車建圖一圈的時間軸：相機畫面、DA3 深度、路線與地圖'));
-c.push(H2('6.2 外觀迴環偵測'));
-c.push(P('外觀迴環用的是第 4.2 節的 ORB＋PnP：車子經過走過的地方時，拿目前畫面和當時存的關鍵幀比對特徵點，求出兩者的相對位姿；內點夠多才接受。模擬中第一圈關鍵幀對第二圈畫面 200 組，成功率 99%、位置誤差中位 2.9 mm（紀錄 010）。'));
+c.push(H2('外觀迴環偵測'));
+c.push(P('外觀迴環用的是2.3 節的 ORB＋PnP：車子經過走過的地方時，拿目前畫面和當時存的關鍵幀比對特徵點，求出兩者的相對位姿；內點夠多才接受。模擬中第一圈關鍵幀對第二圈畫面 200 組，成功率 99%、位置誤差中位 2.9 mm（紀錄 010）。'));
 c.push(...F('10_process/B_地圖與畫面對照.png', '12-08 修正後的地圖與沿途畫面對照（路線顏色代表時間）'));
-c.push(H2('6.3 修正前後比較'));
+c.push(H2('修正前後比較'));
 c.push(P('12-02 實車錄影：修正前第二圈和第一圈錯開，車子走過的格子有 21.7% 被畫成障礙；修正後降到 5.4%（紀錄 080、081）。12-08 建圖修正後，終點與起點的距離由 0.36 m 修到 0.04 m（系統估計）。'));
 c.push(...F('2_mapping/real_1202_map_before_vs_after.png', '12-02 實車：迴環修正前（左）與修正後（右）', 520));
 c.push(...F('2_mapping/1216_地圖校正四版本.png', '12-16 第二次建圖的四個版本：不修正、迴環修正、迴環修正＋清除走過的路（離線重建）', 560));
 c.push(P('12-16 第二次建圖（243 個關鍵幀、約 53 m）以 2247 筆紀錄離線重建：走過的位置落在障礙格的比例，不修正 4.6%、迴環修正 1.6%；再清除走過的路為 0%，這是做法本身決定的，不代表地圖較準。'));
-c.push(H2('6.4 完成的地圖、自動建圖與自主導航'));
+c.push(H2('完成的地圖、自動建圖與自主導航'));
 c.push(P('12-17 沿左牆自動建圖：約 135 s、走 20.5 m 後回到出發點附近自己停車，停車處離出發點 0.49 m；和左側障礙的距離中位 0.33 m（目標 0.35 m，從地圖算）。'));
 c.push(...F('2_mapping/1217_沿左牆路線.png', '12-17 沿左牆自動建圖的行駛路線（藍：軌跡；紅點：停車處）', 320));
 c.push(P('12-16 自主導航：載入地圖並開機定位後，送出 4 個目標到達 3 個；回出發點時系統估計差 0.06 m，實量差 0.15 m、車頭偏約 90°。'));
 c.push(...F('3_trajectory/real_nav_1216.png', '12-16 實車自主導航的系統估計軌跡（nav1216、nav1216d）'));
 
-// ---------- 7 ----------
-c.push(H1('第 7 章　模型比較與選擇依據'));
+c.push(H2('模型比較與選擇依據'));
 c.push(P(tabRef()+'整理每個環節比較過的方案；各列的測試資料不同，數字只能在同一列內比較。'));
 c.push(TC('各環節的選擇與依據'));
 c.push(T(['環節', '採用', '對照', '依據（同一份資料）', '選擇理由'], [
@@ -363,9 +373,7 @@ c.push(...F('5_charts/01_sim_openvins_vs_orbslam3.png', '模擬：OpenVINS 與 O
 c.push(...F('10_process/D_定位速度與誤差.png', '單目、雙目、輪速編碼器在強／弱運動激勵下的誤差（模擬，紀錄 058；橫軸每張影像處理時間，縱軸誤差，對數刻度）'));
 c.push(...F('5_charts/08_real_depth_error.png', '實車貼紙量距（11 張貼紙、732 個樣本）：各距離區間的估計誤差中位數（紀錄 089）'));
 
-// ---------- 8 ----------
-c.push(H1('第 8 章　測試總表與失敗分析'));
-c.push(H2('8.1 開機定位逐次紀錄'));
+c.push(H2('開機定位逐次紀錄'));
 c.push(TC('實車開機定位'));
 c.push(T(['日期', '輪次', '結果', '耗時／備註', '紀錄'], [
   ['12-14', 'iPhone 14 Plus 首次', '成功', '354 s', '123'],
@@ -382,7 +390,7 @@ c.push(T(['日期', '輪次', '結果', '耗時／備註', '紀錄'], [
   ['12-17', '只用一致視角版本', '成功', '55 s', '151'],
 ], [0.7, 1.5, 0.6, 2.6, 1.1]));
 c.push(P('12-16 的 nav1216b、c 兩輪用錯鏡頭而中止，不列入。合計 12 次成功 7 次（58%）。'));
-c.push(H2('8.2 自主導航逐次紀錄'));
+c.push(H2('自主導航逐次紀錄'));
 c.push(TC('實車導航目標'));
 c.push(T(['日期', '目標', '結果', '說明', '紀錄'], [
   ['12-14', '(1.47, 2.96)', '中止', '約 20 s 後 VIO 被判失效', '123'],
@@ -394,7 +402,7 @@ c.push(T(['日期', '目標', '結果', '說明', '紀錄'], [
   ['12-16', '新地圖 (6.63, −0.29)', '中止', '原因沒有查', '130'],
 ], [0.7, 1.6, 0.6, 2.8, 0.6]));
 c.push(P('合計 7 個目標到達 3 個（43%）。12-17 以除錯為主，送出的目標沒有逐一記錄，不列入。'));
-c.push(H2('8.3 測試總表'));
+c.push(H2('測試總表'));
 c.push(TC('測試總次數、成功與失敗'));
 c.push(T(['測試', '條件', '總次數', '成功', '未成功', '成功率'], [
   ['模擬自主導航', '7 輪、4 個地圖包、3 個出發點', '28 個目標', '28', '0（碰撞 0）', '100%'],
@@ -403,7 +411,7 @@ c.push(T(['測試', '條件', '總次數', '成功', '未成功', '成功率'], 
   ['實車自主導航', '12-14～12-16', '7 個目標', '3', '4（3 次 VIO 失效、1 次未查）', '43%'],
   ['實車自動駕駛建圖', '12-17', '3', '2', '1（VIO 失效）', '67%'],
 ], [1.3, 1.9, 0.9, 0.6, 1.7, 0.7]));
-c.push(H2('8.4 失敗分析'));
+c.push(H2('失敗分析'));
 c.push(P('只寫紀錄中實際觀察到的現象；原因尚未證實者列為待驗證的假設。'));
 c.push(TC('失敗案例'));
 c.push(T(['現象', '實際觀察', '可能原因（待驗證）'], [
@@ -413,13 +421,22 @@ c.push(T(['現象', '實際觀察', '可能原因（待驗證）'], [
   ['窄處 VIO 失效', '失效前約 3 s 在窄處原地轉（只確認先後順序）', '已改為避開窄於 0.7 m 處，尚未實車驗證'],
   ['補掃撞上椅子底座', '底座低於防撞的高度門檻', '門檻已降低；一次測試在 0.15 m 停車，未確認是否碰到'],
 ], [1.3, 2.7, 2]));
-c.push(H2('8.5 展示影片'));
+c.push(H2('展示影片'));
 c.push(TODO('（請補：展示影片的檔名或連結、錄製日期與輪次。）'));
-c.push(P('建議順序：測試環境 → 建圖 → 在網頁地圖上點目的地 → 行駛到達。若只剪成功片段，字幕應註明總次數與成功率（見 8.3 節）。'));
+c.push(P('建議順序：測試環境 → 建圖 → 在網頁地圖上點目的地 → 行駛到達。若只剪成功片段，字幕應註明總次數與成功率（見 3.11 節）。'));
 
-// ---------- 9 ----------
-c.push(H1('第 9 章　成果自評與未來工作'));
-c.push(H2('9.1 對照原訂目標'));
+// ---------- 4 ----------
+c.push(H1('建議與結論'));
+c.push(H2('限制與改善建議'));
+c.push(B('實車沒有外部定位真值；實量只有回出發點一次。'));
+c.push(B('實車樣本數少：導航 7 個目標、開機定位 12 次、深度量距一個房間。'));
+c.push(B('定位、特徵比對與深度的比較多數只在模擬做過。'));
+c.push(B('學生模型模擬較好、實車近處較差，以及單目等速發散的原因，都沒有實驗證實。'));
+c.push(B('實驗室面積與障礙物大小目前只有地圖估計值。'));
+c.push(H2('結論'));
+c.push(P('本專題讓一台沒有光達、沒有深度相機、也沒有輪速編碼器的差速小車，只靠車上一支手機的單目相機與一顆 MPU6050 IMU，完成室內建圖、載入地圖後的開機定位，以及在地圖上指定目的地後的自主導航。車上只負責感測與驅動馬達，所有模型都在一台有 GPU 的電腦上執行，兩者以 WiFi 連線。'));
+c.push(P('這樣的硬體帶來四類問題：單目看不出尺度、單目沒有深度、誤差隨距離累積、無線傳輸有延遲。本專題分別以開源的 OpenVINS 視覺慣性里程計、單目公尺深度模型 DA3、自行實作的 ORB 特徵＋PnP 外觀迴環與位姿圖修正，以及安全監控節點因應，並以 Nav2 規劃路線。另以知識蒸餾訓練較快的學生深度模型，與 ResNet18 行為模仿組成「只看畫面自動駕駛」的模式。'));
+c.push(P('實車上，迴環修正把車子走過卻被畫成障礙的格子比例由 21.7% 降到 5.4%；開機定位有效的 12 次中成功 7 次；有紀錄的 7 個導航目標到達 3 個；模擬 28 個目標全部到達。主要的不穩定來源是實車導航中 VIO 被判失效。'));
 c.push(TC('目標完成程度'));
 c.push(T(['目標', '完成程度', '依據'], [
   ['只用手機建出室內地圖', '完成', '實車多次建圖並完成迴環修正；12-17 沿左牆自動繞行 20.5 m 後自己停下'],
@@ -430,21 +447,38 @@ c.push(T(['目標', '完成程度', '依據'], [
   ['每個環節比較後再選型', '完成', '定位、深度、特徵比對、行為模仿都有同資料的對照實驗'],
 ], [1.6, 0.9, 3.5]));
 c.push(P('完整流程（建圖 → 存圖 → 開機定位 → 點目標導航）已在實車上跑通，但穩定性不足以視為可靠的自主導航；實車次數少、沒有定位真值，以上結果只代表這些測試條件。'));
-c.push(H2('9.2 限制'));
-c.push(B('實車沒有外部定位真值；實量只有回出發點一次。'));
-c.push(B('實車樣本數少：導航 7 個目標、開機定位 12 次、深度量距一個房間。'));
-c.push(B('定位、特徵比對與深度的比較多數只在模擬做過。'));
-c.push(B('學生模型模擬較好、實車近處較差，以及單目等速發散的原因，都沒有實驗證實。'));
-c.push(B('實驗室面積與障礙物大小目前只有地圖估計值。'));
-c.push(H2('9.3 未來工作（依優先順序）'));
+// ---------- 5 ----------
+c.push(H1('未來發展方向'));
+c.push(P('依優先順序列出：'));
 c.push(N('**降低導航中的 VIO 失效**：先收集已標記「真發散／誤判」的資料，再決定改 VIO 或改判斷方式。', 'num2'));
 c.push(N('**同場地多次重測並實量**：同起點、同目標重複導航，以捲尺量測停車位置。', 'num2'));
 c.push(N('**開機定位的穩定性**：同一張地圖、同一起點重複測試，比較核對規則與學習式特徵在實車的差異。', 'num2'));
 c.push(N('**深度模型重新比較**：保留不參與訓練的實車錄影，重新比較教師與學生模型。', 'num2'));
 c.push(N('**自動建圖方式比較**：手動、沿左牆、加找未掃描區域各做多次，記錄覆蓋面積與 VIO 失效次數。', 'num2'));
 
-// ---------- refs ----------
-c.push(H1('參考文獻'));
+// ---------- 6 ----------
+c.push(H1('時間進度表（甘特圖 Gantt Chart）'));
+const G = JSON.parse(fs.readFileSync(path.join(__dirname, 'gantt.json'), 'utf8'));
+c.push(P('原訂計畫（docs/PLAN.md，紀錄 002）只列出六個階段與各自的通過條件，沒有排定日期，所以下表只有實際進度。'));
+c.push(P(`實際進度依 docs/updates 每份更新紀錄的日期與標題關鍵字統計（11_report/make_gantt.py）：格內數字是該週的紀錄筆數，塗色表示該週有進行。一筆紀錄可能同時算入多個項目；${G.n_records} 筆紀錄中有 ${G.n_unmatched} 筆沒有對到任何項目，沒有列入。`));
+c.push(TC('實際進度（每週更新紀錄筆數）'));
+c.push(GT(G, [
+  '完成（001–004）',
+  '選定 OpenVINS（006、056–058）',
+  '地圖用 DA3、安全層用學生模型（016、089）',
+  '外觀迴環與位姿圖修正（080–082）',
+  '模擬 28/28；實車 7 個到達 3（115、128、130）',
+  '實車 12 次成功 7（123–151）',
+  '換 iPhone 14 Plus（122）',
+  '沿左牆自動建圖（164–166）',
+  '網頁一鍵流程（134、135）',
+  '期末報告與簡報（172 起）',
+]));
+c.push(P('W1 為 10/19 起的一週，依此類推；11/09–11/15（W4）沒有更新紀錄。', { run: { size: 20 } }));
+c.push(TODO('（請補：若有學期初的預估進度，可加一列「原先預估」對照。）'));
+
+// ---------- 7 ----------
+c.push(H1('參考資料'));
 const refs = [
   'H. Lin, S. Chen, J. Liew, D. Y. Chen, Z. Li, G. Shi, J. Feng, B. Kang. Depth Anything 3: Recovering the Visual Space from Any Views. arXiv:2511.10647, 2025.',
   'L. Yang, B. Kang, Z. Huang, Z. Zhao, X. Xu, J. Feng, H. Zhao. Depth Anything V2. NeurIPS 2024. arXiv:2406.09414.',
@@ -465,15 +499,43 @@ const refs = [
 refs.forEach((r, i) => c.push(new Paragraph({ children: [new TextRun({ text: `[${i + 1}] ${r}`, font: FONT, size: 20 })], spacing: { after: 80 }, indent: { left: 440, hanging: 440 } })));
 c.push(P('註：[1]、[3]、[9]、[15] 的發表場合在讀到的頁面上沒有寫；[6]、[7] 只核對到書目資料。引用前請再確認。', { run: { size: 20, color: '6B7585' } }));
 
+// ---------- 8 ----------
+c.push(H1('工作分配'));
+c.push(TC('兩學期組員工作分配表'));
+c.push(T(['組員', '上學期分工', '本學期分工', '可檢視的成果（程式檔或紀錄編號）'], [
+  ['高翊峰', '（請補）', '（請補）', '（請補）'],
+  ['蘇峰玄', '（請補）', '（請補）', '（請補）'],
+  ['許育銘', '（請補）', '（請補）', '（請補）'],
+  ['全組', '（請補）', '（請補）', '—'],
+], [1, 2, 2, 2]));
+c.push(TODO('（請補：每位成員兩學期負責的模組與成果。）'));
+// ---------- 9 ----------
+c.push(H1('經費表'));
+c.push(P('本專題沒有保存採購紀錄，下表的單價與金額需由組員補上。軟體全部使用開源程式（1.5 節）；運算使用實驗室共用的 RTX 3090 電腦。'));
+c.push(TC('專題經費表'));
+c.push(T(['項目', '數量', '單價（元）', '金額（元）', '備註'], [
+  ['iPhone 14 Plus（車上相機）', '1', '（請補）', '（請補）', '（請補：新購或組員自有）'],
+  ['ESP32 開發板', '1', '（請補）', '（請補）', '讀 IMU、輸出馬達 PWM'],
+  ['MPU6050 IMU', '1', '（請補）', '（請補）', '—'],
+  ['L298N 馬達驅動板', '1', '（請補）', '（請補）', '—'],
+  ['TT 直流減速馬達', '（請補）', '（請補）', '（請補）', '—'],
+  ['18650 電池', '2', '（請補）', '（請補）', '馬達電源（紀錄 123）'],
+  ['行動電源', '1', '（請補）', '（請補）', 'ESP32 電源（紀錄 123）'],
+  ['車架、輪子、線材', '（請補）', '（請補）', '（請補）', '—'],
+  ['電腦（RTX 3090）', '1', '—', '0', '實驗室共用設備'],
+  ['軟體（ROS 2、OpenVINS、Nav2、PyTorch 等）', '—', '0', '0', '開源程式'],
+  ['合計', '', '', '（請補）', ''],
+], [2.4, 0.8, 1, 1, 2]));
+
 const numCfg = (ref) => ({ reference: ref, levels: [{ level: 0, format: LevelFormat.DECIMAL, text: '%1.', alignment: AlignmentType.LEFT, style: { paragraph: { indent: { left: 440, hanging: 360 } } } }] });
 const doc = new Document({
   creator: '高翊峰、蘇峰玄、許育銘', title: '單目視覺慣性里程計之室內建圖與自主導航系統',
   styles: {
     default: { document: { run: { font: FONT, size: 24 } } },
     paragraphStyles: [
-      { id: 'Heading1', name: 'Heading 1', basedOn: 'Normal', next: 'Normal', quickFormat: true, run: { font: FONT, size: 34, bold: true, color: '14213D' }, paragraph: { spacing: { before: 240, after: 240 }, keepNext: true, outlineLevel: 0 } },
-      { id: 'Heading2', name: 'Heading 2', basedOn: 'Normal', next: 'Normal', quickFormat: true, run: { font: FONT, size: 28, bold: true, color: '14213D' }, paragraph: { spacing: { before: 280, after: 120 }, keepNext: true, outlineLevel: 1 } },
-      { id: 'Heading3', name: 'Heading 3', basedOn: 'Normal', next: 'Normal', quickFormat: true, run: { font: FONT, size: 24, bold: true, color: 'B5541A' }, paragraph: { spacing: { before: 200, after: 80 }, keepNext: true, outlineLevel: 2 } },
+      { id: 'Heading1', name: 'Heading 1', basedOn: 'Normal', next: 'Normal', quickFormat: true, run: { font: FONT, size: 32, bold: true, color: '000000' }, paragraph: { spacing: { before: 240, after: 240 }, keepNext: true, outlineLevel: 0 } },
+      { id: 'Heading2', name: 'Heading 2', basedOn: 'Normal', next: 'Normal', quickFormat: true, run: { font: FONT, size: 28, bold: true, color: '000000' }, paragraph: { spacing: { before: 280, after: 120 }, keepNext: true, outlineLevel: 1 } },
+      { id: 'Heading3', name: 'Heading 3', basedOn: 'Normal', next: 'Normal', quickFormat: true, run: { font: FONT, size: 24, bold: true, color: '000000' }, paragraph: { spacing: { before: 200, after: 80 }, keepNext: true, outlineLevel: 2 } },
     ],
   },
   numbering: { config: [
@@ -487,4 +549,4 @@ const doc = new Document({
     children: c,
   }],
 });
-Packer.toBuffer(doc).then(b => { fs.writeFileSync(OUT, b); console.log('ok', OUT, figN, 'figs', tabN, 'tables'); });
+Packer.toBuffer(doc).then(b => { fs.writeFileSync(OUT, b); console.log('ok', OUT, figN, 'figs', tabN, 'tables', chap, 'chapters'); });

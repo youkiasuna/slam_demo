@@ -9,7 +9,7 @@
 台科大版型的專題報告簡報（20 頁，附備忘稿）：`9_slides/專題報告.pptx`（`tools/make_ntust_deck.py`）。（請補）欄位要自己填。
 
 講稿：`講稿_專題簡報.md`（搭配網頁簡報：主簡報 23 頁＋附錄 7 頁；逐頁講稿、模型講解、問答準備）。
-書面報告：`11_report/專題書面報告.docx`（30 頁，由 `11_report/build_report.js` 產生）；交件檢查清單：`期末交件檢查清單.md`。
+書面報告：`11_report/專題書面報告.docx`（32 頁，台科大電機系實務專題成果報告格式，由 `11_report/build_report.js` 產生；甘特圖資料由 `11_report/make_gantt.py` 從更新紀錄統計）；交件檢查清單：`期末交件檢查清單.md`。
 
 流程解析圖（`10_process/`，`tools/plot_process_figs.py`）：A 建圖流程時間軸、B 地圖與車上畫面對照（含迴環前後放大）、C 各模式運作矩陣、D 定位方法速度與誤差。
 
