@@ -1,0 +1,520 @@
+[
+ {
+  "no": 1,
+  "name": "1124_best_A",
+  "path": "outputs/real/auto1124_20261124_184520/offline_map/best_A",
+  "format": "map.pgm",
+  "date": "11-24",
+  "kind": "real",
+  "records": [
+   "074"
+  ],
+  "note": "11-24 錄影離線重跑，設定 A",
+  "width_m": 10.7,
+  "height_m": 6.05,
+  "occupied_m2": 1.1,
+  "free_m2": 30.3
+ },
+ {
+  "no": 2,
+  "name": "1124_best_B",
+  "path": "outputs/real/auto1124_20261124_184520/offline_map/best_B",
+  "format": "map.pgm",
+  "date": "11-24",
+  "kind": "real",
+  "records": [
+   "074"
+  ],
+  "note": "11-24 錄影離線重跑，設定 B",
+  "width_m": 11.0,
+  "height_m": 7.2,
+  "occupied_m2": 1.4,
+  "free_m2": 30.9
+ },
+ {
+  "no": 3,
+  "name": "1124_best_C",
+  "path": "outputs/real/auto1124_20261124_184520/offline_map/best_C",
+  "format": "map.pgm",
+  "date": "11-24",
+  "kind": "real",
+  "records": [
+   "074"
+  ],
+  "note": "11-24 錄影離線重跑，設定 C",
+  "width_m": 10.7,
+  "height_m": 5.85,
+  "occupied_m2": 1.6,
+  "free_m2": 28.7
+ },
+ {
+  "no": 4,
+  "name": "1202_r2_live",
+  "path": "outputs/real/calib1202_20261202_204955/offline_map/r2_live",
+  "format": "map.pgm",
+  "date": "12-02",
+  "kind": "real",
+  "records": [
+   "080",
+   "081"
+  ],
+  "note": "12-02 第 2 段錄影離線重跑",
+  "width_m": 15.45,
+  "height_m": 15.8,
+  "occupied_m2": 31.6,
+  "free_m2": 79.3
+ },
+ {
+  "no": 5,
+  "name": "1202_r2_r25",
+  "path": "outputs/real/calib1202_20261202_204955/offline_map/r2_r25",
+  "format": "map.pgm",
+  "date": "12-02",
+  "kind": "real",
+  "records": [
+   "080"
+  ],
+  "note": "12-02 第 2 段錄影離線重跑",
+  "width_m": 12.5,
+  "height_m": 13.25,
+  "occupied_m2": 20.3,
+  "free_m2": 44.5
+ },
+ {
+  "no": 6,
+  "name": "1202_r2_full",
+  "path": "outputs/real/calib1202_20261202_204955/offline_map/r2_full",
+  "format": "map.pgm",
+  "date": "12-02",
+  "kind": "real",
+  "records": [
+   "080",
+   "081",
+   "082"
+  ],
+  "note": "12-02 第 2 段錄影離線重跑",
+  "width_m": 13.6,
+  "height_m": 14.65,
+  "occupied_m2": 22.3,
+  "free_m2": 44.5
+ },
+ {
+  "no": 7,
+  "name": "1202_r2_full_vio",
+  "path": "outputs/real/calib1202_20261202_204955/offline_map/r2_full_vio",
+  "format": "map.pgm",
+  "date": "12-02",
+  "kind": "real",
+  "records": [
+   "080"
+  ],
+  "note": "12-02 第 2 段錄影離線重跑",
+  "width_m": 15.3,
+  "height_m": 12.55,
+  "occupied_m2": 24.2,
+  "free_m2": 63.4
+ },
+ {
+  "no": 8,
+  "name": "1202_r3_full",
+  "path": "outputs/real/calib1202_20261202_204955/offline_map/r3_full",
+  "format": "map.pgm",
+  "date": "12-02",
+  "kind": "real",
+  "records": [
+   "081"
+  ],
+  "note": "12-02 第 3 段錄影，迴環修正前",
+  "width_m": 12.1,
+  "height_m": 13.55,
+  "occupied_m2": 30.4,
+  "free_m2": 45.5
+ },
+ {
+  "no": 9,
+  "name": "1202_r3_loop081",
+  "path": "outputs/real/calib1202_20261202_204955/offline_map/r3_loop081",
+  "format": "map.pgm",
+  "date": "12-02",
+  "kind": "real",
+  "records": [
+   "081"
+  ],
+  "note": "12-02 第 3 段錄影，外觀迴環（081）",
+  "width_m": 11.35,
+  "height_m": 13.85,
+  "occupied_m2": 31.4,
+  "free_m2": 44.7
+ },
+ {
+  "no": 10,
+  "name": "1202_r3_loop081d",
+  "path": "outputs/real/calib1202_20261202_204955/offline_map/r3_loop081d",
+  "format": "map.pgm",
+  "date": "12-02",
+  "kind": "real",
+  "records": [
+   "081",
+   "082"
+  ],
+  "note": "12-02 第 3 段錄影，外觀迴環（081 d 版）",
+  "width_m": 13.5,
+  "height_m": 13.1,
+  "occupied_m2": 30.3,
+  "free_m2": 43.5
+ },
+ {
+  "no": 11,
+  "name": "1202_r3_082",
+  "path": "outputs/real/calib1202_20261202_204955/offline_map/r3_082",
+  "format": "map.pgm",
+  "date": "12-02",
+  "kind": "real",
+  "records": [
+   "082"
+  ],
+  "note": "12-02 第 3 段錄影，082 設定",
+  "width_m": 13.35,
+  "height_m": 13.25,
+  "occupied_m2": 31.4,
+  "free_m2": 41.4
+ },
+ {
+  "no": 12,
+  "name": "1208_A_stu_floor",
+  "path": "outputs/real/tags1208rec_20261208_150929/offline_map/A_stu_floor",
+  "format": "map.pgm",
+  "date": "12-08",
+  "kind": "real",
+  "records": [
+   "089"
+  ],
+  "note": "12-08 貼紙錄影，學生深度＋地板校正",
+  "width_m": 12.35,
+  "height_m": 11.5,
+  "occupied_m2": 28.2,
+  "free_m2": 36.3
+ },
+ {
+  "no": 13,
+  "name": "1208_D_da3_vio",
+  "path": "outputs/real/tags1208rec_20261208_150929/offline_map/D_da3_vio",
+  "format": "map.pgm",
+  "date": "12-08",
+  "kind": "real",
+  "records": [
+   "089"
+  ],
+  "note": "12-08 貼紙錄影，DA3 深度",
+  "width_m": 11.2,
+  "height_m": 10.3,
+  "occupied_m2": 31.5,
+  "free_m2": 12.0
+ },
+ {
+  "no": 14,
+  "name": "1208_E_default089",
+  "path": "outputs/real/tags1208rec_20261208_150929/offline_map/E_default089",
+  "format": "map.pgm",
+  "date": "12-08",
+  "kind": "real",
+  "records": [
+   "089"
+  ],
+  "note": "12-08 貼紙錄影，089 預設",
+  "width_m": 10.6,
+  "height_m": 10.2,
+  "occupied_m2": 13.4,
+  "free_m2": 24.7
+ },
+ {
+  "no": 15,
+  "name": "1208_full093",
+  "path": "outputs/day_1208/mappkg_full093",
+  "format": "map.npz",
+  "date": "12-08",
+  "kind": "real",
+  "records": [
+   "100",
+   "110",
+   "123",
+   "128",
+   "129",
+   "131",
+   "153",
+   "154",
+   "174"
+  ],
+  "note": "12-08 實車錄影重播存的地圖包",
+  "width_m": 10.3,
+  "height_m": 7.9,
+  "occupied_m2": 13.3,
+  "free_m2": 26.6
+ },
+ {
+  "no": 16,
+  "name": "1216_ip14",
+  "path": "outputs/day_1216/mappkg_ip14",
+  "format": "map.npz",
+  "date": "12-16",
+  "kind": "real",
+  "records": [
+   "130"
+  ],
+  "note": "12-16 建圖圈",
+  "width_m": 11.05,
+  "height_m": 8.6,
+  "occupied_m2": 15.3,
+  "free_m2": 29.7
+ },
+ {
+  "no": 17,
+  "name": "1216_ip14b",
+  "path": "outputs/day_1216/mappkg_ip14b",
+  "format": "map.npz",
+  "date": "12-16",
+  "kind": "real",
+  "records": [
+   "130"
+  ],
+  "note": "12-16 建圖圈＋探索",
+  "width_m": 12.45,
+  "height_m": 8.6,
+  "occupied_m2": 18.5,
+  "free_m2": 35.6
+ },
+ {
+  "no": 18,
+  "name": "1216_ip14b_cleared",
+  "path": "outputs/day_1216/mappkg_ip14b_cleared",
+  "format": "map.npz",
+  "date": "12-16",
+  "kind": "real",
+  "records": [
+   "130"
+  ],
+  "note": "12-16 ip14b 走過的路再清一次",
+  "width_m": 12.45,
+  "height_m": 8.6,
+  "occupied_m2": 18.4,
+  "free_m2": 35.8
+ },
+ {
+  "no": 19,
+  "name": "1216_2005",
+  "path": "outputs/maps/map_1216_2005",
+  "format": "map.npz",
+  "date": "12-16",
+  "kind": "real",
+  "records": [
+   "138",
+   "139",
+   "140"
+  ],
+  "note": "12-16 實車建圖",
+  "width_m": 11.9,
+  "height_m": 12.9,
+  "occupied_m2": 15.7,
+  "free_m2": 40.2
+ },
+ {
+  "no": 20,
+  "name": "1216_2005_fixed",
+  "path": "outputs/maps/map_1216_2005_fixed",
+  "format": "map.npz",
+  "date": "12-16",
+  "kind": "real",
+  "records": [
+   "139",
+   "140",
+   "147"
+  ],
+  "note": "12-16 地圖修正後",
+  "width_m": 12.05,
+  "height_m": 8.95,
+  "occupied_m2": 16.2,
+  "free_m2": 32.0
+ },
+ {
+  "no": 21,
+  "name": "1217_1638",
+  "path": "outputs/maps/map_1217_1638",
+  "format": "map.npz",
+  "date": "12-17",
+  "kind": "real",
+  "records": [
+   "144",
+   "152",
+   "155"
+  ],
+  "note": "12-17 建圖（途中 VIO 重啟）",
+  "width_m": 7.9,
+  "height_m": 7.6,
+  "occupied_m2": 7.4,
+  "free_m2": 12.2
+ },
+ {
+  "no": 22,
+  "name": "1217_1701",
+  "path": "outputs/maps/map_1217_1701",
+  "format": "map.npz",
+  "date": "12-17",
+  "kind": "real",
+  "records": [
+   "146",
+   "148",
+   "168",
+   "183",
+   "184"
+  ],
+  "note": "12-17 實車建圖",
+  "width_m": 10.95,
+  "height_m": 8.9,
+  "occupied_m2": 19.8,
+  "free_m2": 32.9
+ },
+ {
+  "no": 23,
+  "name": "1217_1701_scan_180638",
+  "path": "outputs/maps/map_1217_1701_scan_1217_180638",
+  "format": "map.npz",
+  "date": "12-17",
+  "kind": "real",
+  "records": [
+   "149",
+   "152",
+   "160",
+   "184"
+  ],
+  "note": "1701 地圖載入後補掃",
+  "width_m": 10.95,
+  "height_m": 8.9,
+  "occupied_m2": 19.9,
+  "free_m2": 32.9
+ },
+ {
+  "no": 24,
+  "name": "1217_1701_scan_192029",
+  "path": "outputs/maps/map_1217_1701_scan_1217_192029",
+  "format": "map.npz",
+  "date": "12-17",
+  "kind": "real",
+  "records": [
+   "163",
+   "176",
+   "177",
+   "179",
+   "183",
+   "184",
+   "185",
+   "189",
+   "190",
+   "195"
+  ],
+  "note": "1701 地圖補掃（報告主圖）",
+  "width_m": 10.95,
+  "height_m": 8.9,
+  "occupied_m2": 22.1,
+  "free_m2": 34.0
+ },
+ {
+  "no": 25,
+  "name": "1217_1701_scan_202547",
+  "path": "outputs/maps/map_1217_1701_scan_1217_202547",
+  "format": "map.npz",
+  "date": "12-17",
+  "kind": "real",
+  "records": [
+   "195"
+  ],
+  "note": "1701 地圖補掃",
+  "width_m": 10.95,
+  "height_m": 8.9,
+  "occupied_m2": 23.1,
+  "free_m2": 34.6
+ },
+ {
+  "no": 26,
+  "name": "1217_1741",
+  "path": "outputs/maps/map_1217_1741",
+  "format": "map.npz",
+  "date": "12-17",
+  "kind": "real",
+  "records": [
+   "166",
+   "168",
+   "195"
+  ],
+  "note": "12-17 沿左牆自動建圖",
+  "width_m": 6.95,
+  "height_m": 9.35,
+  "occupied_m2": 9.9,
+  "free_m2": 18.5
+ },
+ {
+  "no": 27,
+  "name": "sim_s42",
+  "path": "outputs/day_1208/mappkg_s42",
+  "format": "map.npz",
+  "date": "12-08",
+  "kind": "sim",
+  "records": [
+   "099"
+  ],
+  "note": "模擬 seed 42 建圖圈",
+  "width_m": 9.0,
+  "height_m": 8.95,
+  "occupied_m2": 3.3,
+  "free_m2": 50.7
+ },
+ {
+  "no": 28,
+  "name": "sim_pkg104_s42",
+  "path": "outputs/day_1208/pkg104_s42",
+  "format": "map.npz",
+  "date": "12-09",
+  "kind": "sim",
+  "records": [
+   "104",
+   "106"
+  ],
+  "note": "模擬 seed 42 探索後",
+  "width_m": 9.0,
+  "height_m": 9.0,
+  "occupied_m2": 4.5,
+  "free_m2": 58.3
+ },
+ {
+  "no": 29,
+  "name": "sim_rs9",
+  "path": "outputs/day_1208/mappkg_rs9",
+  "format": "map.npz",
+  "date": "12-10",
+  "kind": "sim",
+  "records": [
+   "113",
+   "114"
+  ],
+  "note": "模擬實際場地（realsim）",
+  "width_m": 10.95,
+  "height_m": 10.5,
+  "occupied_m2": 7.3,
+  "free_m2": 30.6
+ },
+ {
+  "no": 30,
+  "name": "sim_rs12a",
+  "path": "outputs/day_1208/mappkg_rs12a",
+  "format": "map.npz",
+  "date": "12-10",
+  "kind": "sim",
+  "records": [
+   "116"
+  ],
+  "note": "模擬實際場地（realsim）",
+  "width_m": 10.95,
+  "height_m": 10.45,
+  "occupied_m2": 7.8,
+  "free_m2": 49.7
+ }
+]

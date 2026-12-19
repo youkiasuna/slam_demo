@@ -17,6 +17,8 @@
 
 實車照片（`13_car/`）：`car_overview.jpg` 左前方全車、`car_esp32_mpu.jpg` 正前方 ESP32 與 MPU6050 近照，框出 L298N、ESP32、MPU6050（`make_car_photo_fig.py`；原始照片 12.jpg、13.jpg 不進 git，輸出不帶 EXIF）。
 
+圖庫（`14_gallery/`）：更新紀錄裡出現過的實車照片、車上畫面與 2D 地圖的總索引（[14_gallery/README.md](14_gallery/README.md)）；30 張地圖（實車 26、模擬 4）用同一畫法重畫成單張與總表（`make_gallery.py`）。
+
 `6_more/launcher_page.png`：啟動頁截圖，IP 欄位已遮蔽。
 
 `2_mapping/1217_沿左牆路線.png`：12-17 沿左牆自動建圖的軌跡（建議章節：實車建圖）。
