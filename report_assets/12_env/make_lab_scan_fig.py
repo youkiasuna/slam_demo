@@ -65,7 +65,7 @@ ax.text(bx + 0.5, by + 0.12, "1 m", ha="center", fontsize=11)
 ax.set_xlabel("（m）")
 ax.set_ylabel("（m）")
 ax.set_aspect("equal")
-ax.set_title(f"實驗室俯視（Polycam 掃描，去掉 {2.2:g} m 以上）\n天花板高 {summ.get('ceiling_m', 3.37):g} m；尺度未以捲尺核對", fontsize=11)
+ax.set_title("實驗室俯視圖", fontsize=18, fontweight="bold")  # 掃描來源、高度範圍、天花板高寫在圖說與表 3.2-3
 fig.tight_layout()
 fig.savefig(out / "lab_scan_topview.png")
 plt.close(fig)
