@@ -9,11 +9,14 @@
 台科大版型的專題報告簡報（20 頁，附備忘稿）：`9_slides/專題報告.pptx`（`tools/make_ntust_deck.py`）。（請補）欄位要自己填。
 
 講稿：`講稿_專題簡報.md`（搭配網頁簡報：主簡報 23 頁＋附錄 7 頁；逐頁講稿、模型講解、問答準備）。
-書面報告：`11_report/專題書面報告.docx`（36 頁，台科大電機系實務專題成果報告格式，由 `11_report/build_report.js` 產生；甘特圖資料由 `11_report/make_gantt.py` 從更新紀錄統計）；交件檢查清單：`期末交件檢查清單.md`。
+書面報告：`11_report/專題書面報告.docx`（37 頁，台科大電機系實務專題成果報告格式，由 `11_report/build_report.js` 產生；甘特圖資料由 `11_report/make_gantt.py` 從更新紀錄統計）；交件檢查清單：`期末交件檢查清單.md`。
 
 流程解析圖（`10_process/`，`tools/plot_process_figs.py`）：A 建圖流程時間軸、B 地圖與車上畫面對照（含迴環前後放大）、C 各模式運作矩陣、D 定位方法速度與誤差。
 
 實測環境與時序（`12_env/`）：`lab_map_obstacles.png` 實驗室地圖與手動框的障礙區 O1–O4、面積估計（`make_lab_map.py`）；`lab_scan_topview.png` Polycam 掃描的實驗室俯視圖、`map_vs_scan_overlay.png` 12-17 地圖對齊掃描的疊圖（`make_lab_scan_fig.py`；掃描資料由 `tools/lab_scan_plan.py`、`tools/eval_map_vs_scan.py` 產生，PLY 放在 outputs/lab_scan/ 不進 git）；`timing_sequence.png` 各資料流的時序圖（`make_timing.py`，數字由 `measure_latency.py` 從 12-16 nav1216d 的 bag 量出）。
+
+實車照片（`13_car/`）：`car_overview.jpg` 左前方全車、`car_esp32_mpu.jpg` 正前方 ESP32 與 MPU6050 近照，框出 L298N、ESP32、MPU6050（`make_car_photo_fig.py`；原始照片 12.jpg、13.jpg 不進 git，輸出不帶 EXIF）。
+
 `6_more/launcher_page.png`：啟動頁截圖，IP 欄位已遮蔽。
 
 `2_mapping/1217_沿左牆路線.png`：12-17 沿左牆自動建圖的軌跡（建議章節：實車建圖）。
@@ -147,6 +150,5 @@ real_failures.png（155，[tools/plot_failure_cases.py](../tools/plot_failure_ca
 
 | 缺什麼 | 怎麼產生 |
 | --- | --- |
-| 車子本體照片（全車、手機架、電路接線） | 你用另一支手機拍。建議正面、側面、上視各一張，加 ESP32／L298N／MPU6050 接線特寫 |
 | 手機網頁畫面（傳相機與 IMU、鏡頭選單） | 啟動 `scripts/run_real.sh` 後手機開網頁，按手機截圖。不用車子動 |
 | 實車自動導航成功的畫面或影片 | 目前沒有成功的紀錄可拍，要等車子問題解決後重測 |
