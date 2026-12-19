@@ -3,6 +3,7 @@
 輸入：tools/lab_scan_plan.py 的 plan_grid.npz、summary.json；tools/eval_map_vs_scan.py 的 aligned.npz、metrics.json。
 輸出：report_assets/12_env/lab_scan_topview.png、map_vs_scan_overlay.png
 用法：pixi run python report_assets/12_env/make_lab_scan_fig.py outputs/lab_scan/plan outputs/lab_scan/eval report_assets/12_env
+      最後加 --plain：報告版，不寫標題、圖例放大（標題由 tools/retitle_report_figs.py 加）
 """
 import json
 import sys
@@ -19,6 +20,7 @@ fm.fontManager.addfont("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
 plt.rcParams["font.family"] = "Noto Sans CJK JP"
 
 plan_dir, eval_dir, out = map(Path, sys.argv[1:4])
+PLAIN = "--plain" in sys.argv
 g = np.load(plan_dir / "plan_grid.npz")
 top, res, org = g["top"], float(g["res"]), g["origin"]
 summ = json.loads((plan_dir / "summary.json").read_text())
@@ -65,7 +67,8 @@ ax.text(bx + 0.5, by + 0.12, "1 m", ha="center", fontsize=11)
 ax.set_xlabel("（m）")
 ax.set_ylabel("（m）")
 ax.set_aspect("equal")
-ax.set_title("實驗室俯視圖", fontsize=18, fontweight="bold")  # 掃描來源、高度範圍、天花板高寫在圖說與表 3.2-3
+if not PLAIN:
+    ax.set_title("實驗室俯視圖", fontsize=18, fontweight="bold")  # 掃描來源、高度範圍、天花板高寫在圖說與表 3.2-3
 fig.tight_layout()
 fig.savefig(out / "lab_scan_topview.png")
 plt.close(fig)
@@ -91,13 +94,15 @@ ax.legend(handles=[
     Patch(color=(0.0, 0.25, 0.7), label="地圖障礙，掃描也是障礙（±1 格）"),
     Patch(color=(0.85, 0.1, 0.1), label="地圖障礙，掃描不是障礙"),
     Patch(color=(0.75, 0.88, 1.0), label="地圖空地，掃描也是空地"),
-    Patch(color=(1.0, 0.75, 0.3), label="地圖空地，掃描在 0.08–1.8 m 有東西（對照俯視圖多在桌子範圍）"),
+    Patch(color=(1.0, 0.75, 0.3), label="地圖空地，掃描在 0.08–1.8 m 有東西" + ("" if PLAIN else "（對照俯視圖多在桌子範圍）")),
     Patch(color=(0.6, 0.6, 0.6), label="掃描障礙，地圖沒有標"),
-], loc="upper center", bbox_to_anchor=(0.5, -0.1), fontsize=10, ncol=2, frameon=False)
+], loc="upper center", bbox_to_anchor=(0.5, -0.08), fontsize=18 if PLAIN else 10, ncol=1 if PLAIN else 2, frameon=False,
+   handlelength=2.0 if PLAIN else None, handleheight=1.0 if PLAIN else None)
 ax.set_aspect("equal")
 ax.set_xlabel("（m）")
 ax.set_ylabel("（m）")
-ax.set_title(f"12-17 地圖對齊掃描平面圖（地圖縮放 {met['scale']:.3f}、旋轉 {met['rot_deg']:.1f}°）", fontsize=11)
+if not PLAIN:
+    ax.set_title(f"12-17 地圖對齊掃描平面圖（地圖縮放 {met['scale']:.3f}、旋轉 {met['rot_deg']:.1f}°）", fontsize=11)
 fig.tight_layout()
 fig.savefig(out / "map_vs_scan_overlay.png", bbox_inches="tight", pad_inches=0.2)
 print("ok")

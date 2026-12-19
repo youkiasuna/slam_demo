@@ -272,7 +272,7 @@ c.push(P('外觀迴環用的是 2.3.4 節的 ORB '+cite('orb')+'＋PnP：車子�
 c.push(...F('10_process/B_地圖與畫面對照.png', '12-08 修正後的地圖與沿途畫面對照（路線顏色代表時間）'));
 c.push(H2('資料傳輸'));
 c.push(P(figRef()+' 是實車的資料流。車上的手機與 ESP32 透過 WiFi 把資料送到電腦，電腦上的 ROS 2 節點彼此以主題（topic）交換資料，最後的馬達指令再經 WiFi 送回 ESP32。'+tabRef()+'的頻率與延遲是從 12-16 實車錄影 nav1216d（約 880 s）的時間戳量測（report_assets/12_env/measure_latency.py）。'));
-c.push(...F('7_diagrams/system_dataflow.png', '實車系統資料流（橘：車上硬體；藍：定位；綠：建圖與導航；紅線：控制指令；虛線：監控）'));
+c.push(...F('7_diagrams/system_dataflow_zh.png', '實車系統資料流：車上硬體經 WiFi 與實驗室電腦的 ROS 2 節點交換資料', 640));
 c.push(TC('各段資料傳輸（12-16 nav1216d 量測）'));
 c.push(T(['路段', '方式', '頻率', '延遲（時間戳到電腦收到）'], [
   ['手機 → 電腦：影像', 'HTTPS／WebSocket，JPEG 品質 0.85（phone_bridge）', '15 Hz，約 1.1–1.6 MB/s', '中位 56 ms，最慢 10% 超過 454 ms'],

@@ -4,6 +4,7 @@
 並用 nav2.log 記的出發位置核對（印出差距）。
 
   pixi run python tools/plot_real_nav.py      # 輸出 report_assets/3_trajectory/real_nav_1216.png
+  pixi run python tools/plot_real_nav.py --plain OUT.png   # 報告版：不寫標題與備註、圖例放大（標題由 tools/retitle_report_figs.py 加）
 """
 import re
 import sys
@@ -105,15 +106,23 @@ def main() -> None:
     ax.set_aspect("equal")
     ax.set_xlabel("x（m）")
     ax.set_ylabel("y（m）")
-    ax.set_title("實車自主導航 4 個目標（2026-12-16，系統估計的軌跡）", fontsize=17)
+    plain = "--plain" in sys.argv
+    if not plain:
+        ax.set_title("實車自主導航 4 個目標（2026-12-16，系統估計的軌跡）", fontsize=17)
     ax.plot([], [], "o", color="#555555", label="出發位置")
     ax.plot([], [], "*", color="#555555", ms=14, label="目標")
     ax.plot([], [], "X", color="#555555", ms=11, label="中止位置")
-    ax.legend(fontsize=13, loc="upper left", bbox_to_anchor=(1.01, 1.0))
-    fig.text(0.99, 0.12, "出發位置不一定接在上一個目標後面：\n中間有遙控移動和重新定位。\n沒有定位真值。", ha="right", fontsize=11, color="#555555")
-    out = ROOT / "report_assets/3_trajectory/real_nav_1216.png"
+    if plain:
+        ax.legend(fontsize=22, loc="upper left", bbox_to_anchor=(1.01, 1.0), markerscale=1.3, handlelength=2.2)
+        ax.tick_params(labelsize=14)
+        ax.xaxis.label.set_size(16); ax.yaxis.label.set_size(16)
+        out = Path(sys.argv[sys.argv.index("--plain") + 1])
+    else:
+        ax.legend(fontsize=13, loc="upper left", bbox_to_anchor=(1.01, 1.0))
+        fig.text(0.99, 0.12, "出發位置不一定接在上一個目標後面：\n中間有遙控移動和重新定位。\n沒有定位真值。", ha="right", fontsize=11, color="#555555")
+        out = ROOT / "report_assets/3_trajectory/real_nav_1216.png"
     fig.tight_layout()
-    fig.savefig(out, dpi=150)
+    fig.savefig(out, dpi=150, **({"bbox_inches": "tight", "pad_inches": 0.15} if plain else {}))
     print(out)
 
 

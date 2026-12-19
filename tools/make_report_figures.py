@@ -257,7 +257,7 @@ def fig08() -> None:
     ref = a[:, c.index("z_pnp")]
     bins = [(0, .75), (.75, 1.25), (1.25, 2), (2, 3), (3, 6)]
     names = ["< 0.75", "0.75–1.25", "1.25–2", "2–3", "3–6"]
-    ser = [("DA3 原始（現在用的）", BLUE, "da3_raw"), ("DA3 + 地板校正", ORANGE, "da3_cal"), ("學生模型 + 地板校正（12-02 用的）", AQUA, "stu_cal")]
+    ser = [("DA3 原始（現在用的）", BLUE, "da3_raw"), ("DA3 + 地板校正", ORANGE, "da3_cal"), ("專題模型 + 地板校正", AQUA, "stu_cal")]
     fig, ax = plt.subplots(figsize=(9.5, 4.5))
     out = []
     for si, (_, color, col) in enumerate(ser):
