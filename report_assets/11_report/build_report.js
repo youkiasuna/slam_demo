@@ -82,6 +82,28 @@ function GT(g, notes) {
   return new Table({ width: { size: CW, type: WidthType.DXA }, columnWidths: widths, rows: [head, ...rows] });
 }
 const SP = () => new Paragraph({ children: [], spacing: { after: 60 } });
+// ---------- references (IEEE 格式，依文中第一次出現排序) ----------
+const REF = {
+  piggy: 'R. Yonetani, “Piggyback Camera: Easy-to-deploy visual surveillance by mobile sensing on commercial robot vacuums,” arXiv:2507.04910, 2025.',
+  mononav: 'N. Simon and A. Majumdar, “MonoNav: MAV navigation via monocular depth estimation and reconstruction,” in *Proc. Int. Symp. Exp. Robot. (ISER)*, 2023.',
+  ren: 'M. Ren, X. Zhang, B. Liu, and D. Gu, “Real-time monocular 2D occupancy grid mapping for autonomous navigation of ground robots,” *J. Field Robot.*, vol. 43, no. 3, pp. 1844–1860, 2025, doi: 10.1002/rob.70137.',
+  openvins: 'P. Geneva, K. Eckenhoff, W. Lee, Y. Yang, and G. Huang, “OpenVINS: A research platform for visual-inertial estimation,” in *Proc. IEEE Int. Conf. Robot. Autom. (ICRA)*, 2020, pp. 4666–4672, doi: 10.1109/ICRA40945.2020.9196524.',
+  orbslam3: 'C. Campos, R. Elvira, J. J. Gómez Rodríguez, J. M. M. Montiel, and J. D. Tardós, “ORB-SLAM3: An accurate open-source library for visual, visual–inertial, and multimap SLAM,” *IEEE Trans. Robot.*, vol. 37, no. 6, pp. 1874–1890, Dec. 2021, doi: 10.1109/TRO.2021.3075644.',
+  nav2: 'S. Macenski, F. Martín, R. White, and J. Ginés Clavero, “The Marathon 2: A navigation system,” in *Proc. IEEE/RSJ Int. Conf. Intell. Robots Syst. (IROS)*, 2020, pp. 2718–2725, doi: 10.1109/IROS45743.2020.9341207.',
+  da3: 'H. Lin *et al.*, “Depth Anything 3: Recovering the visual space from any views,” in *Proc. Int. Conf. Learn. Represent. (ICLR)*, 2026.',
+  dav2: 'L. Yang, B. Kang, Z. Huang, Z. Zhao, X. Xu, J. Feng, and H. Zhao, “Depth Anything V2,” in *Proc. Adv. Neural Inf. Process. Syst. (NeurIPS)*, vol. 37, 2024, doi: 10.52202/079017-0688.',
+  resnet: 'K. He, X. Zhang, S. Ren, and J. Sun, “Deep residual learning for image recognition,” in *Proc. IEEE Conf. Comput. Vis. Pattern Recognit. (CVPR)*, 2016, pp. 770–778, doi: 10.1109/CVPR.2016.90.',
+  imagenet: 'J. Deng, W. Dong, R. Socher, L.-J. Li, K. Li, and L. Fei-Fei, “ImageNet: A large-scale hierarchical image database,” in *Proc. IEEE Conf. Comput. Vis. Pattern Recognit. (CVPR)*, 2009, pp. 248–255, doi: 10.1109/CVPR.2009.5206848.',
+  disk: 'M. J. Tyszkiewicz, P. Fua, and E. Trulls, “DISK: Learning local features with policy gradient,” in *Proc. Adv. Neural Inf. Process. Syst. (NeurIPS)*, vol. 33, 2020.',
+  lightglue: 'P. Lindenberger, P.-E. Sarlin, and M. Pollefeys, “LightGlue: Local feature matching at light speed,” in *Proc. IEEE/CVF Int. Conf. Comput. Vis. (ICCV)*, 2023, pp. 17581–17592, doi: 10.1109/ICCV51070.2023.01616.',
+  orb: 'E. Rublee, V. Rabaud, K. Konolige, and G. Bradski, “ORB: An efficient alternative to SIFT or SURF,” in *Proc. IEEE Int. Conf. Comput. Vis. (ICCV)*, 2011, pp. 2564–2571, doi: 10.1109/ICCV.2011.6126544.',
+  eigen: 'D. Eigen, C. Puhrsch, and R. Fergus, “Depth map prediction from a single image using a multi-scale deep network,” in *Proc. Adv. Neural Inf. Process. Syst. (NIPS)*, vol. 27, 2014, pp. 2366–2374.',
+  hinton: 'G. Hinton, O. Vinyals, and J. Dean, “Distilling the knowledge in a neural network,” arXiv:1503.02531, 2015.',
+};
+const refOrder = [];
+const refNo = (k) => { if (!REF[k]) throw new Error('no ref ' + k); if (!refOrder.includes(k)) refOrder.push(k); return refOrder.indexOf(k) + 1; };
+const cite = (...ks) => ks.map(k => `[${refNo(k)}]`).join('、');
+
 
 const c = [];
 
@@ -109,8 +131,8 @@ c.push(P('本專題要回答的問題是：**只用一支手機的單目相機�
 c.push(H2('研究動機：為什麼只用單鏡頭＋IMU，並把運算放在電腦端'));
 c.push(H3('設計動機：不使用光達與深度相機的應用情境'));
 c.push(P('光達與深度相機是室內機器人建圖的常見感測器。本專題刻意不使用它們，目的是探討「只有一般相機與 IMU」時系統能做到什麼程度。以下情境都會遇到這個限制：'));
-c.push(B('**沿用已經有的手機**：手機本身就有相機，不必另外購買感測器。Piggyback [15] 也是把手機裝在既有的機器人上當感測器。'));
-c.push(B('**重量與體積受限的小型載具**：MonoNav [14] 的載具是 37 g 的小型無人機，只用一顆鏡頭估深度建圖。'));
+c.push(B('**沿用已經有的手機**：手機本身就有相機，不必另外購買感測器。Piggyback '+cite('piggy')+' 也是把手機裝在既有的機器人上當感測器。'));
+c.push(B('**重量與體積受限的小型載具**：MonoNav '+cite('mononav')+' 的載具是 37 g 的小型無人機，只用一顆鏡頭估深度建圖。'));
 c.push(B('**教學與快速原型**：車上只要手機、ESP32、IMU 與馬達驅動，零件少、接線簡單。'));
 c.push(P('本專題沒有記錄各項硬體的購買金額，因此不做成本的數字比較，只說明系統組成上的簡化。', { run: { color: '6B7585' } }));
 c.push(H3('為什麼運算放在電腦端'));
@@ -138,9 +160,9 @@ c.push(T(['硬體限制', '造成的問題', '解決方法', '實測結果'], [
 c.push(H2('文獻回顧'));
 c.push(TC('相近研究比較'));
 c.push(T(['研究', '載具', '定位', '地圖', '實機導航', '與本專題的關係'], [
-  ['Ren et al., JFR 2025 [13]', '地面機器人', 'VINS-Mono（單目＋IMU）', '特徵點 → 2D 佔據格', '只在模擬', '題目最接近；地圖只用稀疏特徵點'],
-  ['MonoNav, ISER 2023 [14]', '37 g 無人機', '光流里程計', '深度模型 → 3D', '有，15 趟', '同樣用單目深度建圖，定位方式不同'],
-  ['Piggyback, arXiv 2025 [15]', '掃地機器人', '手機 IMU＋神經網路', '物品位置', '無', '同樣把手機裝在機器人上'],
+  ['Ren et al., JFR 2025 '+cite('ren'), '地面機器人', 'VINS-Mono（單目＋IMU）', '特徵點 → 2D 佔據格', '只在模擬', '題目最接近；地圖只用稀疏特徵點'],
+  ['MonoNav, ISER 2023 '+cite('mononav'), '37 g 無人機', '光流里程計', '深度模型 → 3D', '有，15 趟', '同樣用單目深度建圖，定位方式不同'],
+  ['Piggyback, arXiv 2025 '+cite('piggy'), '掃地機器人', '手機 IMU＋神經網路', '物品位置', '無', '同樣把手機裝在機器人上'],
   ['本專題', '小車＋手機', 'OpenVINS（單目＋IMU）', 'DA3 深度 → 2D 佔據格', '有', '—'],
 ], [1.5, 1, 1.4, 1.4, 0.8, 1.8]));
 c.push(P('研究內容依各論文本文整理（report_assets/同類論文圖表對照.md）；載具與場地不同，只比做法、不比數字。'));
@@ -148,22 +170,22 @@ c.push(H2('使用的開源程式與模型（別人做的部分）'));
 c.push(P(tabRef()+'列出本專題直接使用、修改或作為起點的開源程式與預訓練模型。版本取自 third_party 目錄的 git commit 與 pixi.lock；授權取自各專案 LICENSE 或模型頁，標「未查」者尚未核對。'));
 c.push(TC('開源程式與模型'));
 c.push(T(['名稱', '作者／維護者', '網址', '版本', '授權', '本專題的用法'], [
-  ['OpenVINS', 'RPNG, University of Delaware', 'github.com/rpng/open_vins', 'commit 6948812', 'GPL-3.0', '修改：6 個補丁'],
-  ['ORB-SLAM3', 'UZ-SLAMLab, Universidad de Zaragoza', 'github.com/UZ-SLAMLab/ORB_SLAM3', 'commit 4452a3c', 'GPL-3.0', '對照組，加 1 個補丁'],
-  ['Nav2', 'Open Navigation', 'ros-jazzy-nav2-bringup', '1.3.13', '未查', '直接使用，參數自調'],
-  ['DA3 Metric Large', 'Depth Anything 3 團隊', 'Hugging Face depth-anything/DA3METRIC-LARGE', '預訓練權重', 'Apache-2.0', '直接推論（教師模型、實車地圖）'],
-  ['Depth Anything V2 Small', 'Depth Anything 團隊', 'Hugging Face depth-anything/Depth-Anything-V2-Small-hf', '預訓練權重', 'Apache-2.0', '學生模型的起點'],
+  ['OpenVINS '+cite('openvins'), 'RPNG, University of Delaware', 'github.com/rpng/open_vins', 'commit 6948812', 'GPL-3.0', '修改：6 個補丁'],
+  ['ORB-SLAM3 '+cite('orbslam3'), 'UZ-SLAMLab, Universidad de Zaragoza', 'github.com/UZ-SLAMLab/ORB_SLAM3', 'commit 4452a3c', 'GPL-3.0', '對照組，加 1 個補丁'],
+  ['Nav2 '+cite('nav2'), 'Open Navigation', 'ros-jazzy-nav2-bringup', '1.3.13', '未查', '直接使用，參數自調'],
+  ['DA3 Metric Large '+cite('da3'), 'Depth Anything 3 團隊', 'Hugging Face depth-anything/DA3METRIC-LARGE', '預訓練權重', 'Apache-2.0', '直接推論（教師模型、實車地圖）'],
+  ['Depth Anything V2 Small '+cite('dav2'), 'Depth Anything 團隊', 'Hugging Face depth-anything/Depth-Anything-V2-Small-hf', '預訓練權重', 'Apache-2.0', '學生模型的起點'],
   ['Depth Anything V2 Base / Large', '同上', '同上', '預訓練權重', 'CC-BY-NC-4.0', '只用於比較'],
-  ['ResNet18', 'torchvision', 'pytorch.org/vision', 'ImageNet 權重', '未查', '行為模仿的起點'],
-  ['kornia（DISK、LightGlue）', 'kornia 團隊', 'github.com/kornia/kornia', '0.8.2', '未查', '只做比較，沒有採用'],
-  ['OpenCV', 'OpenCV 團隊', 'opencv.org', '4.x', '未查', 'ORB 特徵、PnP 求解函式'],
+  ['ResNet18 '+cite('resnet'), 'torchvision', 'pytorch.org/vision', 'ImageNet 權重 '+cite('imagenet'), '未查', '行為模仿的起點'],
+  ['kornia（DISK '+cite('disk')+'、LightGlue '+cite('lightglue')+'）', 'kornia 團隊', 'github.com/kornia/kornia', '0.8.2', '未查', '只做比較，沒有採用'],
+  ['OpenCV', 'OpenCV 團隊', 'opencv.org', '4.x', '未查', 'ORB 特徵 '+cite('orb')+'、PnP 求解函式'],
   ['ROS 2 Jazzy、RViz、Gazebo Harmonic', 'Open Robotics 等', 'ros.org、gazebosim.org', 'Jazzy / Harmonic', '未查', '通訊框架、視覺化、模擬'],
 ], [1.3, 1.3, 1.6, 1, 0.8, 1.6]));
 c.push(H2('專題貢獻（我們做的部分）'));
 c.push(TC('本專題自行完成的部分'));
 c.push(T(['類別', '項目', '程式', '紀錄'], [
   ['修改開源程式', 'OpenVINS 6 個補丁：ROS 2 Jazzy 移植、靜止提示、原地轉提示、零速輸出、偏差先驗、輪速輸入', 'patches/open_vins_*.patch', '—'],
-  ['訓練模型', '學生深度模型：用 DA3 標註 17764 張（含實車 1439 張），SILog 損失蒸餾', 'depth/distill/train.py', '016、070'],
+  ['訓練模型', '學生深度模型：用 DA3 標註 17764 張（含實車 1439 張），以 SILog 損失 '+cite('eigen')+' 做知識蒸餾 '+cite('hinton'), 'depth/distill/train.py', '016、070'],
   ['訓練模型', '行為模仿：錄人遙控的畫面與按鍵，訓練 ResNet18 判斷左／直／右', 'drive/train_policy.py', '073、083'],
   ['自行開發', '重新定位、外觀迴環偵測、開機定位', 'nav/relocalizer.py', '081、100'],
   ['自行開發', '位姿圖最佳化（迴環修正）', 'nav/posegraph.py', '081'],
@@ -213,7 +235,7 @@ c.push(T(['模型', '回答的問題', '輸入', '輸出', '來源'], [
 ], [1.6, 1.3, 1.5, 1.6, 0.9]));
 const mod = (name, rows) => { c.push(H3(name)); c.push(T(['項目', '說明'], rows, [1, 5])); c.push(SP()); };
 mod('OpenVINS：視覺慣性里程計', [
-  ['處理', 'MSCKF 濾波：追蹤影像特徵點，與 IMU 積分一起估計位置、速度、朝向與 IMU 偏差；每張影像更新一次，不回頭修改過去'],
+  ['處理', 'MSCKF 濾波：追蹤影像特徵點，與 IMU 積分一起估計位置、速度、朝向與 IMU 偏差；滑動視窗濾波：只保留最近一段時間的相機位姿，較早的狀態移出視窗後不再修改'],
   ['角色', '建圖、迴環與導航都依賴它的位姿'],
 ]);
 mod('DA3 與佔據格建圖', [
@@ -479,25 +501,14 @@ c.push(TODO('（請補：若有學期初的預估進度，可加一列「原先�
 
 // ---------- 7 ----------
 c.push(H1('參考資料'));
-const refs = [
-  'H. Lin, S. Chen, J. Liew, D. Y. Chen, Z. Li, G. Shi, J. Feng, B. Kang. Depth Anything 3: Recovering the Visual Space from Any Views. arXiv:2511.10647, 2025.',
-  'L. Yang, B. Kang, Z. Huang, Z. Zhao, X. Xu, J. Feng, H. Zhao. Depth Anything V2. NeurIPS 2024. arXiv:2406.09414.',
-  'D. Eigen, C. Puhrsch, R. Fergus. Depth Map Prediction from a Single Image using a Multi-Scale Deep Network. arXiv:1406.2283, 2014.',
-  'G. Hinton, O. Vinyals, J. Dean. Distilling the Knowledge in a Neural Network. NIPS 2014 Deep Learning Workshop. arXiv:1503.02531.',
-  'K. He, X. Zhang, S. Ren, J. Sun. Deep Residual Learning for Image Recognition. arXiv:1512.03385, 2015.',
-  'J. Deng, W. Dong, R. Socher, L.-J. Li, K. Li, L. Fei-Fei. ImageNet: A Large-Scale Hierarchical Image Database. CVPR 2009, pp. 248–255.',
-  'E. Rublee, V. Rabaud, K. Konolige, G. Bradski. ORB: An Efficient Alternative to SIFT or SURF. ICCV 2011, pp. 2564–2571.',
-  'M. J. Tyszkiewicz, P. Fua, E. Trulls. DISK: Learning Local Features with Policy Gradient. NeurIPS 2020. arXiv:2006.13566.',
-  'P. Lindenberger, P.-E. Sarlin, M. Pollefeys. LightGlue: Local Feature Matching at Light Speed. arXiv:2306.13643, 2023.',
-  'P. Geneva, K. Eckenhoff, W. Lee, Y. Yang, G. Huang. OpenVINS: A Research Platform for Visual-Inertial Estimation. ICRA 2020. https://github.com/rpng/open_vins',
-  'C. Campos, R. Elvira, J. J. Gómez Rodríguez, J. M. M. Montiel, J. D. Tardós. ORB-SLAM3: An Accurate Open-Source Library for Visual, Visual-Inertial and Multi-Map SLAM. IEEE Transactions on Robotics 37(6):1874–1890, 2021.',
-  'S. Macenski, F. Martín, R. White, J. Ginés Clavero. The Marathon 2: A Navigation System. IROS 2020. arXiv:2003.00368.',
-  'Ren, Zhang, Liu, Gu. Real-Time Monocular 2D Occupancy Grid Mapping for Autonomous Navigation of Ground Robots. Journal of Field Robotics 43(3):1844–1860, 2025. doi:10.1002/rob.70137',
-  'N. Simon, A. Majumdar. MonoNav: MAV Navigation via Monocular Depth Estimation and Reconstruction. ISER 2023. arXiv:2311.14100.',
-  'R. Yonetani. Piggyback Camera. arXiv:2507.04910, 2025.',
-];
-refs.forEach((r, i) => c.push(new Paragraph({ children: [new TextRun({ text: `[${i + 1}] ${r}`, font: FONT, size: 20 })], spacing: { after: 80 }, indent: { left: 440, hanging: 440 } })));
-c.push(P('註：[1]、[3]、[9]、[15] 的發表場合在讀到的頁面上沒有寫；[6]、[7] 只核對到書目資料。引用前請再確認。', { run: { size: 20, color: '6B7585' } }));
+refOrder.forEach((key, i) => {
+  const parts = REF[key].split(/(\*[^*]+\*)/).filter(x => x);
+  c.push(new Paragraph({ children: [new TextRun({ text: `[${i + 1}] `, font: FONT, size: 20 }),
+    ...parts.map(p => p.startsWith('*') ? new TextRun({ text: p.slice(1, -1), italics: true, font: FONT, size: 20 }) : new TextRun({ text: p, font: FONT, size: 20 }))],
+    spacing: { after: 80 }, indent: { left: 440, hanging: 440 } }));
+});
+if (refOrder.length !== Object.keys(REF).length) throw new Error('未在文中引用：' + Object.keys(REF).filter(k => !refOrder.includes(k)).join(','));
+c.push(P(`註：${cite('disk')}、${cite('eigen')} 沒有取得原文，書目取自會議論文集網頁；其餘依原文 PDF 核對。DA3 Metric Large 是 ${cite('da3')} 團隊在 Hugging Face 發布的權重，ICLR 論文本文沒有描述 Metric 版本。`, { run: { size: 20, color: '6B7585' } }));
 
 // ---------- 8 ----------
 c.push(H1('工作分配'));
