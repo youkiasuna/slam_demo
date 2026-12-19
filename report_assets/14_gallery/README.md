@@ -34,8 +34,8 @@
 
 ## 3. 2D 地圖（同一畫法重畫）
 
-- 總表：[sheet_real.png](sheet_real.png)（實車 26 張）、[sheet_sim.png](sheet_sim.png)（模擬 4 張）。總表裡每一格用同一比例，可以直接比大小。
-- 單張：[maps/](maps/)，每公尺 40 px，附 1 m 比例尺。
+- 單張：[maps/](maps/)，檔名是「編號_日期_名稱」。圖上沒有任何文字或比例尺，只有地圖本身：每格 0.05 m 放大成 2 × 2 像素（每公尺 40 px），上方是 +y。
+- 總表：[sheet_real.png](sheet_real.png)（實車 26 張，每格邊長 15.8 m）、[sheet_sim.png](sheet_sim.png)（模擬 4 張，每格邊長 11.0 m）。每格同一比例，上方只標編號。
 - 每張的來源、日期、面積與紀錄：[地圖清單.md](地圖清單.md)（程式產生）、[maps.json](maps.json)。
 - 畫法：黑＝障礙、白＝空地、灰＝沒看過。map.npz 取 logodds ≥ 0.6 為障礙、≤ −0.6 為空地（同 tools/eval_map_vs_scan.py）；map.pgm 取 0／254／205。
 

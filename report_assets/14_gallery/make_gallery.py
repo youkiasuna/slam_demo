@@ -79,7 +79,7 @@ COPY = [
 ]
 
 GRAY = 0.62
-PX_PER_M = 40
+CELL_PX = 2  # 0.05 m 一格 → 每公尺 40 px
 
 
 def records_for(key):
@@ -132,11 +132,14 @@ def to_rgb(s):
     return rgb
 
 
-def draw(ax, s, res, org, title, size_font=11):
+def draw(ax, s, res, org, title, size_font=11, scale_bar=True):
     h, w = s.shape
     ext = [org[0], org[0] + w * res, org[1], org[1] + h * res]
     ax.imshow(to_rgb(s), origin="lower", extent=ext, interpolation="nearest")
     bx, by = ext[0] + 0.3, ext[2] + 0.3
+    if not scale_bar:
+        ax.set_title(title, fontsize=size_font); ax.set_xticks([]); ax.set_yticks([])
+        return
     ax.plot([bx, bx + 1], [by, by], color="#D9661F", lw=3)
     ax.text(bx + 0.5, by + 0.12, "1 m", ha="center", va="bottom", color="#D9661F", fontsize=size_font - 2)
     ax.set_title(title, fontsize=size_font)
@@ -145,6 +148,8 @@ def draw(ax, s, res, org, title, size_font=11):
 
 def main():
     (OUT / "maps").mkdir(parents=True, exist_ok=True)
+    for old in (OUT / "maps").glob("*.png"):
+        old.unlink()
     (OUT / "from_outputs").mkdir(exist_ok=True)
     info, loaded = [], []
     for i, (name, path, date, kind, key, note) in enumerate(MAPS, 1):
@@ -154,20 +159,17 @@ def main():
         s, res, org, fmt = load(path)
         s, org = crop(s, res, org)
         cell = res * res
-        st = dict(no=i, name=name, path=path, format=fmt, date=date, kind=kind, records=recs, note=note,
+        mmdd = date.replace("-", "")
+        fname = f"{i:02d}_{name if name.startswith(mmdd) else mmdd + '_' + name}.png"
+        st = dict(no=i, name=name, file=fname, path=path, format=fmt, date=date, kind=kind, records=recs, note=note,
                   width_m=round(s.shape[1] * res, 2), height_m=round(s.shape[0] * res, 2),
                   occupied_m2=round(float((s == 0).sum()) * cell, 1), free_m2=round(float((s == 2).sum()) * cell, 1))
         info.append(st)
         loaded.append((s, res, org))
-        h, w = s.shape
-        rtxt = "、".join(recs) if len(recs) <= 4 else "、".join(recs[:4]) + f" 等 {len(recs)} 筆（全部見 maps.json）"
-        # 地圖本身每公尺 40 px；圖寬至少 5 吋，放得下兩行標題
-        fw, fh = w * res * PX_PER_M / 100, h * res * PX_PER_M / 100
-        fig = plt.figure(figsize=(max(fw + 0.4, 5.0), fh + 1.0), dpi=100)
-        ax = fig.add_axes([(1 - fw / fig.get_figwidth()) / 2, 0.2 / fig.get_figheight(), fw / fig.get_figwidth(), fh / fig.get_figheight()])
-        draw(ax, s, res, org, f"{i:02d}　{name}\n{date}　紀錄 {rtxt}", 11)
-        fig.savefig(OUT / "maps" / f"{i:02d}_{name}.png")
-        plt.close(fig)
+        # 單張只存地圖格子本身，不加標題、比例尺或任何文字；每格放大成 CELL_PX × CELL_PX 像素
+        img = Image.fromarray((to_rgb(s)[::-1] * 255).astype(np.uint8))
+        img = img.resize((s.shape[1] * CELL_PX, s.shape[0] * CELL_PX), Image.NEAREST)
+        img.save(OUT / "maps" / st["file"])
         print(f"{i:02d} {name}: {st['width_m']}×{st['height_m']} m, 障礙 {st['occupied_m2']} m², 空地 {st['free_m2']} m², 紀錄 {recs}")
 
     for kind, fname, ncol in (("real", "sheet_real.png", 6), ("sim", "sheet_sim.png", 4)):
@@ -180,15 +182,12 @@ def main():
         for a, k in zip(axes.flat, idx):
             s, res, org = loaded[k]
             a.axis("on")
-            rc = info[k]["records"]
-            rtxt = "、".join(rc) if len(rc) <= 3 else "、".join(rc[:3]) + f" 等 {len(rc)} 筆"
-            draw(a, s, res, org, f"{info[k]['no']:02d} {info[k]['name']}\n{info[k]['date']}　紀錄 {rtxt}", 10)
+            draw(a, s, res, org, f"{info[k]['no']:02d}", 11, scale_bar=False)
             cx, cy = org[0] + s.shape[1] * res / 2, org[1] + s.shape[0] * res / 2
             a.set_xlim(cx - span / 2, cx + span / 2); a.set_ylim(cy - span / 2, cy + span / 2)
             a.set_facecolor((GRAY, GRAY, GRAY))
-        title = "實車 2D 地圖總表" if kind == "real" else "模擬 2D 地圖總表"
-        fig.suptitle(f"{title}（每格同一比例，邊長 {span:.1f} m；黑：障礙、白：空地、灰：沒看過）", fontsize=13)
-        fig.tight_layout(rect=[0, 0, 1, 1 - 0.55 / fig.get_figheight()], h_pad=1.5)
+        print(fname, "總表每格邊長", round(span, 1), "m")
+        fig.tight_layout(h_pad=1.0)
         fig.savefig(OUT / fname)
         plt.close(fig)
 
@@ -196,13 +195,14 @@ def main():
         shutil.copy2(ROOT / src, OUT / "from_outputs" / dst)
     (OUT / "maps.json").write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
     lines = ["# 2D 地圖清單（由 make_gallery.py 產生，不要手改）", "",
+             "單張圖只有地圖本身，沒有文字：每格 0.05 m 放大成 2 × 2 像素（每公尺 40 px），上方是 +y。黑＝障礙、白＝空地、灰＝沒看過。總表每格同一比例，上方數字是編號。",
              "面積是地圖格子數 × 0.05² m²，是系統估計值；寬高是看過的格子外框再外加 0.5 m。", ""]
     for kind, head in (("real", "實車"), ("sim", "模擬")):
         lines += [f"## {head}", "", "| 編號 | 圖 | 日期 | 說明 | 來源 | 寬 × 高 (m) | 障礙 m² | 空地 m² | 紀錄 |", "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
         for m in info:
             if m["kind"] != kind:
                 continue
-            f = f"maps/{m['no']:02d}_{m['name']}.png"
+            f = f"maps/{m['file']}"
             lines.append(f"| {m['no']:02d} | [{m['name']}]({f}) | {m['date']} | {m['note']} | `{m['path']}`（{m['format']}） | "
                          f"{m['width_m']} × {m['height_m']} | {m['occupied_m2']} | {m['free_m2']} | {'、'.join(m['records'])} |")
         lines.append("")
