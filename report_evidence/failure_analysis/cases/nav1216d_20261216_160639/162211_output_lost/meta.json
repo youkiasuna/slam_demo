@@ -1,0 +1,23 @@
+{
+ "run": "nav1216d_20261216_160639",
+ "event": "output_lost",
+ "epoch_s": 1797409331.8993838,
+ "local_time": "2026-12-16 16:22:11",
+ "message": "VIO 輸出中斷，判定 VIO 失效（第 3 次）：停車並重啟 OpenVINS",
+ "bag": "outputs/real/nav1216d_20261216_160639/bag",
+ "window_s": [
+  -6.0,
+  10.0
+ ],
+ "mean_cmd_in_abs_1p5s": 0.0,
+ "mean_vio_speed_1p5s": 0.012,
+ "mean_floor_speed_1p5s": -0.0,
+ "floor_over_cmd": null,
+ "vio_over_floor": null,
+ "cmd_out_moving_before_event": false,
+ "stop_latency_s": null,
+ "reanchored_after_s": null,
+ "has_floor_odom": true,
+ "has_cmd_in": true,
+ "frame_time_before_event_s": 1.05
+}

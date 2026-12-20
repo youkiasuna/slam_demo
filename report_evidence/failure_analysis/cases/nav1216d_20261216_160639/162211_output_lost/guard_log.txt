@@ -1,0 +1,6 @@
+[INFO] [1797409329.670320592] [vio_guard]: 已重新錨定，清除 global costmap，恢復導航
+[WARN] [1797409329.784843408] [vio_guard]: 車子靜止但 VIO 估計速度 0.03 m/s，啟用靜止提示（第 3 次）
+[WARN] [1797409331.897132940] [vio_guard]: recovery_motion=manual：停車等 VIO 重新初始化，期間不接受遙控、請不要碰車
+[ERROR] [1797409331.899383726] [vio_guard]: VIO 輸出中斷，判定 VIO 失效（第 3 次）：停車並重啟 OpenVINS
+[INFO] [1797409331.937849127] [vio_guard]: 已結束 OpenVINS 程序：[]
+[INFO] [1797409340.071157715] [vio_guard]: 失效次數 3，正常導航中啟用靜止提示 3 次，脫困（前進或倒退） 0 次、判定卡住 0 次

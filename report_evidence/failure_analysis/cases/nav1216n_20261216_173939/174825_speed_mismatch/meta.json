@@ -1,0 +1,23 @@
+{
+ "run": "nav1216n_20261216_173939",
+ "event": "speed_mismatch",
+ "epoch_s": 1797414505.8460555,
+ "local_time": "2026-12-16 17:48:25",
+ "message": "VIO 速度與指令不符，判定 VIO 失效（第 2 次）：停車並重啟 OpenVINS",
+ "bag": "outputs/real/nav1216n_20261216_173939/bag",
+ "window_s": [
+  -6.0,
+  10.0
+ ],
+ "mean_cmd_in_abs_1p5s": 0.006,
+ "mean_vio_speed_1p5s": 0.17,
+ "mean_floor_speed_1p5s": 0.099,
+ "floor_over_cmd": null,
+ "vio_over_floor": 1.72,
+ "cmd_out_moving_before_event": true,
+ "stop_latency_s": 0.09,
+ "reanchored_after_s": 19.8,
+ "has_floor_odom": true,
+ "has_cmd_in": true,
+ "frame_time_before_event_s": 0.07
+}

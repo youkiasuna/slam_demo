@@ -1,0 +1,23 @@
+{
+ "run": "new_map_1217_1638_20261217_165909",
+ "event": "output_lost",
+ "epoch_s": 1797498255.0024867,
+ "local_time": "2026-12-17 17:04:15",
+ "message": "VIO 輸出中斷，判定 VIO 失效（第 1 次）：停車並重啟 OpenVINS",
+ "bag": "outputs/real/new_map_1217_1638_20261217_165909/bag",
+ "window_s": [
+  -6.0,
+  10.0
+ ],
+ "mean_cmd_in_abs_1p5s": 0.0,
+ "mean_vio_speed_1p5s": 0.212,
+ "mean_floor_speed_1p5s": 0.182,
+ "floor_over_cmd": null,
+ "vio_over_floor": 1.16,
+ "cmd_out_moving_before_event": false,
+ "stop_latency_s": null,
+ "reanchored_after_s": 368.2,
+ "has_floor_odom": true,
+ "has_cmd_in": true,
+ "frame_time_before_event_s": 3.19
+}

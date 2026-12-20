@@ -1,0 +1,5 @@
+[WARN] [1797238671.624515440] [vio_guard]: recovery_motion=manual：停車等 VIO 重新初始化，期間不接受遙控、請不要碰車
+[ERROR] [1797238671.626760177] [vio_guard]: VIO 估的車速遠低於指令（尺度塌縮），判定 VIO 失效（第 3 次）：停車並重啟 OpenVINS
+[INFO] [1797238671.650795146] [vio_guard]: 已結束 OpenVINS 程序：[1643942, 1643956]
+[WARN] [1797238674.653192379] [vio_guard]: OpenVINS 程序 [1643956] 收到 SIGTERM 3 秒後仍未結束，已強制結束
+[WARN] [1797238678.024901219] [vio_guard]: VIO 已回來：恢復遙控（限速 0.12 m/s、0.5 rad/s），請慢慢開回走過的地方讓它重新錨定

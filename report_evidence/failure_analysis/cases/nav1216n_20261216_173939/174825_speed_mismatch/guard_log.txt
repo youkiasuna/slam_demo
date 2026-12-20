@@ -1,0 +1,6 @@
+[INFO] [1797414496.935965847] [vio_guard]: 已重新錨定，清除 global costmap，恢復導航
+[WARN] [1797414504.976649035] [vio_guard]: 車子靜止但 VIO 估計速度 0.07 m/s，啟用靜止提示（第 1 次）
+[WARN] [1797414505.840683046] [vio_guard]: recovery_motion=manual：停車等 VIO 重新初始化，期間不接受遙控、請不要碰車
+[ERROR] [1797414505.846055403] [vio_guard]: VIO 速度與指令不符，判定 VIO 失效（第 2 次）：停車並重啟 OpenVINS
+[INFO] [1797414505.872732535] [vio_guard]: 已結束 OpenVINS 程序：[2714372, 2714429]
+[WARN] [1797414514.740531131] [vio_guard]: VIO 已回來：恢復遙控（限速 0.12 m/s、0.5 rad/s），請慢慢開回走過的地方讓它重新錨定

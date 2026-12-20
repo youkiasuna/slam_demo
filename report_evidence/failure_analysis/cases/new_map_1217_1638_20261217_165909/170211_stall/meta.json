@@ -1,0 +1,23 @@
+{
+ "run": "new_map_1217_1638_20261217_165909",
+ "event": "stall",
+ "epoch_s": 1797498131.0007367,
+ "local_time": "2026-12-17 17:02:11",
+ "message": "指令在走、VIO 和 /wheel/odom 都說車子沒動：判定卡住（第 1 次），停車 2 秒、不重啟 VIO；一直發生時檢查馬達電源、輪子有沒有卡到",
+ "bag": "outputs/real/new_map_1217_1638_20261217_165909/bag",
+ "window_s": [
+  -6.0,
+  10.0
+ ],
+ "mean_cmd_in_abs_1p5s": 0.031,
+ "mean_vio_speed_1p5s": 0.021,
+ "mean_floor_speed_1p5s": 0.0,
+ "floor_over_cmd": null,
+ "vio_over_floor": null,
+ "cmd_out_moving_before_event": true,
+ "stop_latency_s": 0.1,
+ "reanchored_after_s": 492.2,
+ "has_floor_odom": true,
+ "has_cmd_in": true,
+ "frame_time_before_event_s": 0.01
+}

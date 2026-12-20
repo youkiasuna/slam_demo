@@ -1,0 +1,4 @@
+run,trajectory,poses,cells,obstacle_pct,unknown_pct,free_pct
+r3_full,tum,22811,7509,22.0,24.9,53.1
+r3_loop081d,tum,22717,7382,31.4,21.1,47.6
+r3_loop081d,lap,2345,7639,23.0,24.5,52.4

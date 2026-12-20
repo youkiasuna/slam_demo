@@ -1,0 +1,11 @@
+source_path,evidence_type,recording_or_source,duration_s,width,height,bytes,already_on_github,spot_check_s
+docs/report/video/sim_navigation_4x.mp4,gazebo_rviz_crop_4x,outputs/videos/s33_一般目標_4倍速.mp4,114.166667,1080,684,1482369,True,20
+outputs/policy/replay_v2/space_s2b_20261120_184938.mp4,real_camera_policy_offline_replay,space_s2b_20261120_184938,85.933333,640,480,23824563,False,20
+outputs/policy/replay_v2/space_s3_20261120_185547.mp4,real_camera_policy_offline_replay,space_s3_20261120_185547,231.333333,640,480,55229415,False,20
+outputs/policy/replay_v2_floorfit/space_s1b_20261120_183005.mp4,real_camera_policy_offline_replay,space_s1b_20261120_183005,362.266667,640,480,109084414,False,20
+outputs/policy/replay_v2_floorfit/space_s2b_20261120_184938.mp4,real_camera_policy_offline_replay,space_s2b_20261120_184938,85.933333,640,480,23902231,False,20
+outputs/videos/s33_一般目標_4倍速.mp4,gazebo_screen_recording,seed33/standard,114.200000,1920,1080,24455648,False,20
+outputs/videos/s33_一般目標_原始雙螢幕.mp4,gazebo_screen_recording,seed33/standard,456.500000,3840,1080,69483334,False,20
+outputs/videos/s33_穿縫路線_046掃描比對_6倍速.mp4,gazebo_screen_recording,seed33/gap_scan046,104.700000,1920,1080,18613113,False,20
+outputs/videos/s33_穿縫路線_6倍速.mp4,gazebo_screen_recording,seed33/gap,143.800000,1920,1080,19776137,False,20
+outputs/videos/s33_穿縫路線_原始雙螢幕.mp4,gazebo_screen_recording,seed33/gap,862.300000,3840,1080,100391588,False,20

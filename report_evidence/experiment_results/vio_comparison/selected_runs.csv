@@ -1,0 +1,22 @@
+method,label,recording,run,ate_se3_m,success,availability,scale
+OpenVINS,openvins,seed123_chassis_imu200_smooth,seed123_chassis_imu200_smooth_20261023_172913,0.3391,1,0.9998,1.073
+OpenVINS,openvins,seed42_chassis_imu200_smooth_plain,seed42_chassis_imu200_smooth_plain_20261023_174415,2218.7391,0,1.0,0.0
+OpenVINS,openvins,seed42_chassis_imu200_smooth_strong,seed42_chassis_imu200_smooth_strong_20261023_170143,0.2075,1,0.9999,1.058
+OpenVINS,openvins_r2,seed42_chassis_imu200_smooth_strong,seed42_chassis_imu200_smooth_strong_20261023_170143,0.274,1,0.9999,1.076
+OpenVINS,openvins_r3,seed42_chassis_imu200_smooth_strong,seed42_chassis_imu200_smooth_strong_20261023_170143,0.2209,1,0.9999,1.065
+OpenVINS,openvins,seed42_chassis_imu200_stopturn,seed42_chassis_imu200_stopturn_20261023_174911,0.2363,1,0.9998,1.061
+OpenVINS,openvins,seed42_phone_imu200_smooth,seed42_phone_imu200_smooth_20261023_173414,0.2777,1,0.9998,1.079
+OpenVINS,openvins,seed42_phone_imu60_smooth,seed42_phone_imu60_smooth_20261023_173915,0.1453,1,0.9999,0.986
+OpenVINS,openvins,seed7_chassis_imu200_smooth,seed7_chassis_imu200_smooth_20261023_172412,0.2493,1,0.9998,1.062
+ORB-SLAM3 即時位姿,orbslam3_rt,seed123_chassis_imu200_smooth,seed123_chassis_imu200_smooth_20261023_172913,0.2197,1,0.9627,1.072
+ORB-SLAM3 即時位姿,orbslam3_rt,seed42_chassis_imu200_smooth_strong,seed42_chassis_imu200_smooth_strong_20261023_170143,0.3226,1,0.3467,1.119
+ORB-SLAM3 即時位姿,orbslam3_r2_rt,seed42_chassis_imu200_smooth_strong,seed42_chassis_imu200_smooth_strong_20261023_170143,0.1014,1,0.103,1.07
+ORB-SLAM3 即時位姿,orbslam3_rt,seed42_chassis_imu200_stopturn,seed42_chassis_imu200_stopturn_20261023_174911,0.3677,1,0.3505,1.132
+ORB-SLAM3 即時位姿,orbslam3_rt,seed42_phone_imu200_smooth,seed42_phone_imu200_smooth_20261023_173414,0.2516,1,0.3457,1.09
+ORB-SLAM3 即時位姿,orbslam3_rt,seed42_phone_imu60_smooth,seed42_phone_imu60_smooth_20261023_173915,0.1952,1,0.8279,0.95
+ORB-SLAM3 最終軌跡,orbslam3_final,seed123_chassis_imu200_smooth,seed123_chassis_imu200_smooth_20261023_172913,0.2093,1,0.971,1.07
+ORB-SLAM3 最終軌跡,orbslam3_final,seed42_chassis_imu200_smooth_strong,seed42_chassis_imu200_smooth_strong_20261023_170143,0.3113,1,0.3552,1.113
+ORB-SLAM3 最終軌跡,orbslam3_r2_final,seed42_chassis_imu200_smooth_strong,seed42_chassis_imu200_smooth_strong_20261023_170143,0.0915,1,0.1115,1.07
+ORB-SLAM3 最終軌跡,orbslam3_final,seed42_chassis_imu200_stopturn,seed42_chassis_imu200_stopturn_20261023_174911,0.4154,1,0.358,1.153
+ORB-SLAM3 最終軌跡,orbslam3_final,seed42_phone_imu200_smooth,seed42_phone_imu200_smooth_20261023_173414,0.2683,1,0.3541,1.097
+ORB-SLAM3 最終軌跡,orbslam3_final,seed42_phone_imu60_smooth,seed42_phone_imu60_smooth_20261023_173915,0.2338,1,0.8366,0.931

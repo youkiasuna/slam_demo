@@ -1,0 +1,201 @@
+{
+ "args": {
+  "cmd": "train",
+  "out": "outputs/distill/student_real2",
+  "epochs": 20,
+  "batch": 16,
+  "lr": 5e-05,
+  "model": "small",
+  "hw": [
+   294,
+   392
+  ],
+  "seed": 0,
+  "lam": 0.85,
+  "batch_scale": false,
+  "teacher": "outputs/distill/teacher_r12",
+  "phone_aug": 0.0
+ },
+ "history": [
+  {
+   "epoch": 1,
+   "step": 1200,
+   "val_silog": 0.5958142429590225,
+   "val_absrel_vs_teacher": 0.051515657204523016,
+   "train_loss_last": 0.5324501395225525,
+   "elapsed_min": 1.9,
+   "paused_min": 0.0
+  },
+  {
+   "epoch": 2,
+   "step": 2400,
+   "val_silog": 0.5336903702856889,
+   "val_absrel_vs_teacher": 0.041323725342639346,
+   "train_loss_last": 0.46301770210266113,
+   "elapsed_min": 3.8,
+   "paused_min": 0.0
+  },
+  {
+   "epoch": 3,
+   "step": 3600,
+   "val_silog": 0.48065448652452497,
+   "val_absrel_vs_teacher": 0.036938808288480805,
+   "train_loss_last": 0.5303500294685364,
+   "elapsed_min": 5.6,
+   "paused_min": 0.0
+  },
+  {
+   "epoch": 4,
+   "step": 4800,
+   "val_silog": 0.4507729293250326,
+   "val_absrel_vs_teacher": 0.03551759973946792,
+   "train_loss_last": 0.4281458556652069,
+   "elapsed_min": 7.6,
+   "paused_min": 0.0
+  },
+  {
+   "epoch": 5,
+   "step": 6000,
+   "val_silog": 0.4399407641656363,
+   "val_absrel_vs_teacher": 0.03381700969454068,
+   "train_loss_last": 0.32642483711242676,
+   "elapsed_min": 9.8,
+   "paused_min": 0.0
+  },
+  {
+   "epoch": 6,
+   "step": 7200,
+   "val_silog": 0.4111377937135412,
+   "val_absrel_vs_teacher": 0.031357406471758636,
+   "train_loss_last": 0.34640011191368103,
+   "elapsed_min": 11.9,
+   "paused_min": 0.0
+  },
+  {
+   "epoch": 7,
+   "step": 8400,
+   "val_silog": 0.4005397373615806,
+   "val_absrel_vs_teacher": 0.03186400612788414,
+   "train_loss_last": 0.29816052317619324,
+   "elapsed_min": 13.7,
+   "paused_min": 0.0
+  },
+  {
+   "epoch": 8,
+   "step": 9600,
+   "val_silog": 0.37698413053555274,
+   "val_absrel_vs_teacher": 0.028523749963783505,
+   "train_loss_last": 0.3020751178264618,
+   "elapsed_min": 36.6,
+   "paused_min": 21.0
+  },
+  {
+   "epoch": 9,
+   "step": 10800,
+   "val_silog": 0.381627238397278,
+   "val_absrel_vs_teacher": 0.028774746207158957,
+   "train_loss_last": 0.3088756501674652,
+   "elapsed_min": 38.5,
+   "paused_min": 21.0
+  },
+  {
+   "epoch": 10,
+   "step": 12000,
+   "val_silog": 0.3588912689418935,
+   "val_absrel_vs_teacher": 0.026548041218419128,
+   "train_loss_last": 0.2449587732553482,
+   "elapsed_min": 40.4,
+   "paused_min": 21.0
+  },
+  {
+   "epoch": 11,
+   "step": 13200,
+   "val_silog": 0.3524625749507947,
+   "val_absrel_vs_teacher": 0.026889769638429827,
+   "train_loss_last": 0.27767521142959595,
+   "elapsed_min": 42.3,
+   "paused_min": 21.0
+  },
+  {
+   "epoch": 12,
+   "step": 14400,
+   "val_silog": 0.3455405960332102,
+   "val_absrel_vs_teacher": 0.02532312759100946,
+   "train_loss_last": 0.2620542347431183,
+   "elapsed_min": 44.1,
+   "paused_min": 21.0
+  },
+  {
+   "epoch": 13,
+   "step": 15600,
+   "val_silog": 0.3363361122892864,
+   "val_absrel_vs_teacher": 0.026080451690272163,
+   "train_loss_last": 0.2696349024772644,
+   "elapsed_min": 46.0,
+   "paused_min": 21.0
+  },
+  {
+   "epoch": 14,
+   "step": 16800,
+   "val_silog": 0.33446096573302997,
+   "val_absrel_vs_teacher": 0.025065072012870615,
+   "train_loss_last": 0.2294142246246338,
+   "elapsed_min": 47.9,
+   "paused_min": 21.0
+  },
+  {
+   "epoch": 15,
+   "step": 18000,
+   "val_silog": 0.32883746922016144,
+   "val_absrel_vs_teacher": 0.024067485385310294,
+   "train_loss_last": 0.2285596877336502,
+   "elapsed_min": 49.8,
+   "paused_min": 21.0
+  },
+  {
+   "epoch": 16,
+   "step": 19200,
+   "val_silog": 0.32622157771195937,
+   "val_absrel_vs_teacher": 0.023524119894006358,
+   "train_loss_last": 0.2193021923303604,
+   "elapsed_min": 51.6,
+   "paused_min": 21.0
+  },
+  {
+   "epoch": 17,
+   "step": 20400,
+   "val_silog": 0.32499164454082946,
+   "val_absrel_vs_teacher": 0.023457579703918145,
+   "train_loss_last": 0.22920779883861542,
+   "elapsed_min": 53.5,
+   "paused_min": 21.0
+  },
+  {
+   "epoch": 18,
+   "step": 21600,
+   "val_silog": 0.323968140046988,
+   "val_absrel_vs_teacher": 0.023280394152362844,
+   "train_loss_last": 0.19804587960243225,
+   "elapsed_min": 55.4,
+   "paused_min": 21.0
+  },
+  {
+   "epoch": 19,
+   "step": 22800,
+   "val_silog": 0.323317129776549,
+   "val_absrel_vs_teacher": 0.023222928046624163,
+   "train_loss_last": 0.25239694118499756,
+   "elapsed_min": 57.2,
+   "paused_min": 21.0
+  },
+  {
+   "epoch": 20,
+   "step": 24000,
+   "val_silog": 0.3231747337241671,
+   "val_absrel_vs_teacher": 0.02322709130178859,
+   "train_loss_last": 0.1890099048614502,
+   "elapsed_min": 59.1,
+   "paused_min": 21.0
+  }
+ ]
+}

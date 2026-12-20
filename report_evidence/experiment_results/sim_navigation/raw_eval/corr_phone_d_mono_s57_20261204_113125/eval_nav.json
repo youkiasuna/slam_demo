@@ -1,0 +1,48 @@
+{
+  "collision_samples": 0,
+  "samples_checked": 5319,
+  "min_clearance_m": 0.23597883245542706,
+  "goals_succeeded": 4,
+  "goals_total": 4,
+  "goals_replaced": 0,
+  "goals_within_0p2m": 3,
+  "goals": [
+    {
+      "goal": [
+        -0.15,
+        -0.15
+      ],
+      "status": "succeeded",
+      "duration_s": 29.81,
+      "goal_error_m": 0.174
+    },
+    {
+      "goal": [
+        1.75,
+        -1.75
+      ],
+      "status": "succeeded",
+      "duration_s": 3.6,
+      "goal_error_m": 0.228
+    },
+    {
+      "goal": [
+        -1.05,
+        1.75
+      ],
+      "status": "succeeded",
+      "duration_s": 47.61,
+      "goal_error_m": 0.138
+    },
+    {
+      "goal": [
+        -2.8,
+        -2.8
+      ],
+      "status": "succeeded",
+      "duration_s": 32.8,
+      "goal_error_m": 0.175
+    }
+  ],
+  "path_length_m": 19.3851603992615
+}

@@ -1,0 +1,23 @@
+{
+ "run": "nav1214_ip14p_20261214_164908",
+ "event": "scale_collapse",
+ "epoch_s": 1797238609.327495,
+ "local_time": "2026-12-14 16:56:49",
+ "message": "VIO 估的車速遠低於指令（尺度塌縮），判定 VIO 失效（第 2 次）：停車並重啟 OpenVINS",
+ "bag": "outputs/real/nav1214_ip14p_20261214_164908/bag",
+ "window_s": [
+  -6.0,
+  10.0
+ ],
+ "mean_cmd_in_abs_1p5s": 0.049,
+ "mean_vio_speed_1p5s": 0.044,
+ "mean_floor_speed_1p5s": 0.028,
+ "floor_over_cmd": null,
+ "vio_over_floor": null,
+ "cmd_out_moving_before_event": true,
+ "stop_latency_s": 0.1,
+ "reanchored_after_s": 27.6,
+ "has_floor_odom": true,
+ "has_cmd_in": true,
+ "frame_time_before_event_s": 0.01
+}

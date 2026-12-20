@@ -1,0 +1,4 @@
+[WARN] [1797414567.639808848] [vio_guard]: recovery_motion=manual：停車等 VIO 重新初始化，期間不接受遙控、請不要碰車
+[ERROR] [1797414567.641106374] [vio_guard]: VIO 速度與指令不符，判定 VIO 失效（第 3 次）：停車並重啟 OpenVINS
+[INFO] [1797414567.660778538] [vio_guard]: 已結束 OpenVINS 程序：[2790654, 2790670]
+[WARN] [1797414574.339913005] [vio_guard]: VIO 已回來：恢復遙控（限速 0.12 m/s、0.5 rad/s），請慢慢開回走過的地方讓它重新錨定

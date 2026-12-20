@@ -1,0 +1,4 @@
+recording,log,zero_keyframes
+seed7_chassis_imu200_smooth,outputs/runs/seed7_chassis_imu200_smooth_20261023_172412/run_orbslam3.log,True
+seed42_chassis_imu200_smooth_plain,outputs/runs/seed42_chassis_imu200_smooth_plain_20261023_174415/run_orbslam3.log,True
+seed42_chassis_imu200_smooth_strong,outputs/runs/seed42_chassis_imu200_smooth_strong_20261023_170143/slam/orbslam3_r3/orbslam3.log,True
